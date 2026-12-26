@@ -14,7 +14,9 @@ mod kvm;
 #[cfg_attr(target_arch = "x86_64", path = "monitor_x64.rs")]
 #[cfg_attr(target_arch = "aarch64", path = "monitor_a64.rs")]
 mod monitor;
+mod physical;
 mod policy;
+mod self_test;
 mod tables;
 #[cfg(windows)]
 mod whp;
@@ -29,20 +31,23 @@ use whp as platform;
 pub(crate) use monitor::{VcpuState, emit_call};
 pub(crate) use policy::Policy;
 pub(crate) use tables::Tables;
+use tables::{PAGE_BYTES, Rights};
 
-/// What `biased` flips in a host address: every bit above the canonical half's own, and on arm64
-/// one more. **Apply it with exclusive or, never or**, and take it off the same way.
+use crate::cpu::Cpu;
+
+/// What `biased` flips in a host address. **Apply it with exclusive or, never or**, and take it
+/// off the same way.
 ///
 /// The arm64 upper half has 48 bits, and so do Linux's user addresses there: the kernel puts the
 /// stack and every `mmap` within some 2 GiB of 2^48 by default, so setting the high bits would
 /// leave the library's memory where `BIAS_GUARD` allows none. Flipping bits 46 and 47 as well
 /// puts the ends of the biased half at the host addresses 3 << 46 (the first) and 1 << 46 (the
-/// last), where no operating system places anything. User addresses on x86-64 have 47 bits and
-/// stay further from their end, except without address space randomization (under a debugger):
-/// memory in the guard is then refused.
-#[cfg(target_arch = "x86_64")]
-pub(crate) const HOST_BIAS: u64 = 0xffff_8000_0000_0000;
-#[cfg(target_arch = "aarch64")]
+/// last), where no operating system places anything.
+///
+/// User addresses on x86-64 have 47 bits, so flipping bit 47 always sets it and the result is
+/// canonical. Bit 46 is flipped for the same reason as on arm64: without address space
+/// randomization `mmap` starts close below 2^47. The biased half begins and ends at the host
+/// address 1 << 46.
 pub(crate) const HOST_BIAS: u64 = 0xffff_c000_0000_0000;
 
 /// The address the library's memory at `host` has inside the VM.
@@ -59,12 +64,16 @@ pub(crate) const fn unbiased(address: u64) -> u64 {
     }
 }
 
-/// Nothing is mapped this close to either end of the biased half, so an address whose base has
-/// bit 63 clear cannot reach a mapping through a 32-bit displacement.
+/// Nothing is mapped this close to the end of the biased half, where a small base and a negative
+/// 32-bit displacement lead. The other way out of the guest's half, a large base and a positive
+/// displacement, leads just past 2^63, far below the biased half.
 pub(crate) const BIAS_GUARD: u64 = 1 << 31;
 
 /// Guest linear addresses the tables can hold are below this; the rest always recover.
 pub(crate) const GUEST_LINEAR_LIMIT: u64 = 1 << 47;
+
+/// The physical space of platforms that do not keep their own (`Platform::reserve`).
+static PHYSICAL: physical::PhysicalSpace = physical::PhysicalSpace::new();
 
 /// Why the VM cannot be had, for the machine's log.
 #[derive(Debug)]
@@ -96,6 +105,23 @@ pub(crate) trait Platform: Sized {
     /// Whether the hypervisor is there and usable by this process, and the bits of physical
     /// address its VMs have. Asked before anything is built.
     fn physical_bits() -> Result<u32, Unavailable>;
+
+    /// A place in the VM's physical space for `length` bytes (whole granules) at `host`, equal to
+    /// it modulo 2 MiB, which nothing else has until `release`. Before `new`, because the vCPU's
+    /// state has physical addresses.
+    fn reserve(host: u64, length: u64) -> Result<u64, Unavailable> {
+        let end = 1 << Self::physical_bits()?;
+        PHYSICAL.reserve(host, length, end).ok_or_else(|| {
+            Unavailable(format!(
+                "{length:#x} bytes do not fit the hypervisor's physical address space"
+            ))
+        })
+    }
+
+    /// Gives back what `reserve` returned, once it is unmapped.
+    fn release(physical: u64, length: u64) {
+        PHYSICAL.release(physical, length);
+    }
 
     /// A VM with one vCPU in the architectural state `state`, about to run at its entry point.
     /// Nothing is mapped yet.
@@ -173,8 +199,41 @@ pub(crate) struct Entry {
     pub valid: u64,
 }
 
+/// An exception of the VM's, as `monitor::fault` reads it from the mailbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fault {
+    /// Where the instruction is, in the VM.
+    pub pc: u64,
+    /// The address it accessed, if the CPU says.
+    pub address: Option<u64>,
+    pub write: bool,
+    /// Whether this is a data access that failed for its address or rights, which a `FaultSite`
+    /// may expect. Anything else is a bug.
+    pub is_access: bool,
+}
+
+/// The self-test's functions in the VM (biased), called like the trampoline.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Probes {
+    /// `(address)`: returns the 8 bytes there. Its first instruction is the access.
+    pub load: u64,
+    /// `(address, value)`: stores, and returns `DONE`. Its first instruction is the access.
+    pub store: u64,
+    /// `(function, a, b)`: returns what the host's `function(a, b)` does.
+    pub call: u64,
+    /// Uses every kind of vector register the JIT does; returns `DONE`.
+    pub vectors: u64,
+    /// Where a probe's fault goes on: returns `RECOVERED`.
+    pub recovery: u64,
+}
+
+impl Probes {
+    pub const DONE: u64 = 0x600d;
+    pub const RECOVERED: u64 = 0x4ec0;
+}
+
 /// What happened in the VM since the last `take_counts`, for `Policy` and `--debug`.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct Counts {
     pub runs: u64,
     pub calls: u64,
@@ -182,35 +241,291 @@ pub(crate) struct Counts {
     pub faults_recovered: u64,
 }
 
+/// Why the VM rang, with what goes with it.
+enum Ring {
+    Idle(u64),
+    Call(Call),
+    Fault(Fault),
+}
+
+#[derive(Clone, Copy)]
+struct Call {
+    function: u64,
+    arguments: [u64; ARGUMENTS],
+}
+
+impl Call {
+    /// # Safety
+    /// As calling `function` with these arguments.
+    unsafe fn call(self) -> u64 {
+        type Function = extern "C" fn(u64, u64, u64, u64) -> u64;
+        let [first, second, third, fourth] = self.arguments;
+        // SAFETY: the caller's. Helpers with fewer arguments do not look at the others.
+        let function: Function = unsafe { core::mem::transmute(self.function as usize) };
+        // The first is the `Cpu`, which has a biased address in the VM.
+        function(unbiased(first), second, third, fourth)
+    }
+}
+
+/// How often in a row, with nothing in between, the same access may fault on a page that was just
+/// mapped, before it takes its slow path (which always gets on). Once can happen: the translation
+/// the VM's TLB has is older than the mapping.
+const REPEATED_FAULTS: u32 = 3;
+
+/// Page-aligned zeroed host memory, which costs nothing until it is touched.
+struct Memory {
+    allocation: *mut u8,
+    layout: core::alloc::Layout,
+    base: *mut u8,
+}
+
+impl Memory {
+    fn new(bytes: usize) -> Memory {
+        const ALIGNMENT: usize = platform::Platform::MAP_GRANULE as usize;
+        // The allocator zeroes memory with a larger alignment by hand, which touches it all.
+        const ALLOCATION_ALIGNMENT: usize = 16;
+        let layout = core::alloc::Layout::from_size_align(
+            bytes.next_multiple_of(ALIGNMENT) + ALIGNMENT,
+            ALLOCATION_ALIGNMENT,
+        )
+        .expect("a small size");
+        // SAFETY: the size is not zero.
+        let allocation = unsafe { std::alloc::alloc_zeroed(layout) };
+        if allocation.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Memory {
+            allocation,
+            layout,
+            base: allocation.map_addr(|address| address.next_multiple_of(ALIGNMENT)),
+        }
+    }
+
+    fn base(&self) -> *mut u8 {
+        self.base
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // SAFETY: allocated with this layout.
+        unsafe { std::alloc::dealloc(self.allocation, self.layout) }
+    }
+}
+
+/// A region with its place in the VM's physical space, kept until this is dropped: after the
+/// region is unmapped, or the VM is gone.
+struct Reservation {
+    region: Region,
+}
+
+impl Reservation {
+    /// Fills in `region.physical`.
+    fn for_region(region: Region) -> Result<Reservation, Unavailable> {
+        let physical = <platform::Platform as Platform>::reserve(region.host, region.length)?;
+        Ok(Reservation {
+            region: Region { physical, ..region },
+        })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        <platform::Platform as Platform>::release(self.region.physical, self.region.length);
+    }
+}
+
+/// The distinct stretches of whole `granule`s that `pieces` are in, in order, each with the
+/// rights of all its pieces. `physical` is left 0. Memory from the allocator shares pages.
+fn rounded_out(pieces: &[Region], granule: u64) -> Vec<Region> {
+    let mut pieces: Vec<Region> = pieces
+        .iter()
+        .filter(|piece| piece.length != 0)
+        .map(|piece| {
+            let host = piece.host / granule * granule;
+            let end = (piece.host + piece.length).next_multiple_of(granule);
+            Region {
+                host,
+                length: end - host,
+                physical: 0,
+                ..*piece
+            }
+        })
+        .collect();
+    pieces.sort_unstable_by_key(|piece| piece.host);
+    let mut merged: Vec<Region> = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        match merged.last_mut() {
+            Some(last) if piece.host < last.host + last.length => {
+                let end = (last.host + last.length).max(piece.host + piece.length);
+                last.length = end - last.host;
+                last.writable |= piece.writable;
+                last.executable |= piece.executable;
+            }
+            _ => merged.push(piece),
+        }
+    }
+    merged
+}
+
 /// A vCPU's VM. In `Cpu::host_mmu` for as long as the vCPU has one, also while it runs: the
 /// helpers it calls reach `tables` through the `Cpu` to forget translations.
 pub(crate) struct HostMmu {
-    pub tables: Tables,
-    #[allow(dead_code)]
+    // First, so it is dropped before the memory it maps and the places that memory has.
     platform: platform::Platform,
+    pub tables: Tables,
+    /// The monitor's code, descriptors, mailbox and stacks.
+    _block: Memory,
+    _places: [Reservation; 2],
+    mailbox: *mut Mailbox,
+    /// What the last `set_regions` was given.
+    given: Vec<(HostMemory, u64, u64)>,
+    /// What it mapped: in the platform, by its granule, and in the tables, by page.
+    mapped: Vec<Reservation>,
+    pages: Vec<Region>,
+    ram_physical: u64,
+    /// The last fault whose page was mapped, and how often in a row.
+    last_fault: Option<Fault>,
+    repeated: u32,
+    counts: Counts,
 }
+
+// SAFETY: the pointers are to memory the value owns, and `Platform` is made, run and dropped on
+// the vCPU's thread, which takes the `Cpu` along with it.
+unsafe impl Send for HostMmu {}
 
 impl HostMmu {
     /// Makes the VM, checks it with a few accesses and faults of its own, and returns why not if
     /// anything is off. On the vCPU's thread.
     pub fn new() -> Result<HostMmu, Unavailable> {
         <platform::Platform as Platform>::physical_bits()?;
-        Err(Unavailable("not implemented".into()))
+        let place = |memory: &Memory, bytes: usize, executable| {
+            let piece = Region {
+                host: memory.base() as u64,
+                length: bytes as u64,
+                physical: 0,
+                writable: true,
+                executable,
+            };
+            Reservation::for_region(rounded_out(&[piece], platform::Platform::MAP_GRANULE)[0])
+        };
+        let table_memory = Memory::new(Tables::BYTES);
+        let table_place = place(&table_memory, Tables::BYTES, false)?;
+        let block = Memory::new(monitor::BLOCK_BYTES);
+        let block_place = place(&block, monitor::BLOCK_BYTES, true)?;
+        let mut tables = Tables::new(table_memory, table_place.region.physical);
+        // SAFETY: the block has that size, and is zeroed.
+        let monitor =
+            unsafe { monitor::build(block.base(), block_place.region.physical, &mut tables) }?;
+        tables.take_flush();
+        let mut platform = <platform::Platform as Platform>::new(&monitor.state)?;
+        platform.map(&table_place.region)?;
+        platform.map(&block_place.region)?;
+        let mut mmu = HostMmu {
+            platform,
+            tables,
+            _block: block,
+            _places: [table_place, block_place],
+            mailbox: monitor.mailbox,
+            given: Vec::new(),
+            mapped: Vec::new(),
+            pages: Vec::new(),
+            ram_physical: 0,
+            last_fault: None,
+            repeated: 0,
+            counts: Counts::default(),
+        };
+        // The idle loop starts by ringing.
+        match mmu.next_ring() {
+            Ok(Ring::Idle(_)) => {}
+            Ok(_) => return Err(Unavailable(format!("the VM's monitor: {}", mmu.describe()))),
+            Err(why) => return Err(Unavailable(why)),
+        }
+        self_test::run(&mut mmu, &monitor.probes)?;
+        mmu.counts = Counts::default();
+        Ok(mmu)
     }
 
     /// The host memory generated code uses, which may change between runs (a `Cpu` that moved,
-    /// a new jump cache). Cheap when nothing did.
-    pub fn set_regions(&mut self, _regions: &[(HostMemory, u64, u64)]) -> Result<(), Unavailable> {
-        unimplemented!()
+    /// a new jump cache), as `(what, address, bytes)`. Cheap when nothing did. After an error the
+    /// VM is of no use.
+    pub fn set_regions(&mut self, regions: &[(HostMemory, u64, u64)]) -> Result<(), Unavailable> {
+        if self.given == regions {
+            return Ok(());
+        }
+        self.given = regions.to_vec();
+        let pieces: Vec<Region> = regions
+            .iter()
+            .map(|&(what, host, length)| Region {
+                host,
+                length,
+                physical: 0,
+                writable: what != HostMemory::Code,
+                executable: what == HostMemory::Code,
+            })
+            .collect();
+        let wanted = rounded_out(&pieces, platform::Platform::MAP_GRANULE);
+        let is = |place: &Reservation, wanted: &Region| {
+            let region = Region {
+                physical: 0,
+                ..place.region
+            };
+            region == *wanted
+        };
+        for old in core::mem::take(&mut self.mapped) {
+            if wanted.iter().any(|region| is(&old, region)) {
+                self.mapped.push(old);
+            } else {
+                self.platform.unmap(&old.region)?;
+            }
+        }
+        for region in &wanted {
+            if !self.mapped.iter().any(|old| is(old, region)) {
+                let place = Reservation::for_region(*region)?;
+                self.platform.map(&place.region)?;
+                self.mapped.push(place);
+            }
+        }
+        let physical = |host: u64| {
+            let region = self
+                .mapped
+                .iter()
+                .map(|place| place.region)
+                .find(|region| (region.host..region.host + region.length).contains(&host))
+                .expect("every piece is in one of the regions it was rounded out to");
+            region.physical + (host - region.host)
+        };
+        let mut pages = rounded_out(&pieces, PAGE_BYTES);
+        for region in &mut pages {
+            region.physical = physical(region.host);
+        }
+        let ram = regions.iter().find(|region| region.0 == HostMemory::Ram);
+        let ram_physical = ram.map_or(0, |&(_, host, _)| physical(host));
+        for old in &self.pages {
+            if !pages.contains(old) {
+                self.tables.unmap_region(old);
+            }
+        }
+        for region in &pages {
+            if !self.pages.contains(region) {
+                self.tables.map_region(region)?;
+            }
+        }
+        self.pages = pages;
+        if ram_physical != self.ram_physical {
+            self.ram_physical = ram_physical;
+            self.tables.clear_guest();
+        }
+        Ok(())
     }
 
     /// The VM's physical address of guest physical 0.
     pub fn ram_physical(&self) -> u64 {
-        unimplemented!()
+        self.ram_physical
     }
 
     pub fn take_counts(&mut self) -> Counts {
-        Counts::default()
+        core::mem::take(&mut self.counts)
     }
 
     /// Runs direct code as the trampoline's function call does in the soft tier, and returns its
@@ -219,8 +534,125 @@ impl HostMmu {
     ///
     /// # Safety
     /// `cpu` is valid, has a `host_mmu` whose regions are set, and nothing else refers to it.
-    pub unsafe fn run(_cpu: *mut crate::cpu::Cpu, _entry: &Entry) -> u64 {
-        unimplemented!()
+    pub unsafe fn run(cpu: *mut Cpu, entry: &Entry) -> u64 {
+        // Helpers get the `Cpu` as `&mut` while this runs, so no reference into it, the `HostMmu`
+        // included, may live across a call.
+        let mmu = || -> &mut HostMmu {
+            // SAFETY: the caller's, and every use below ends before the next call or use.
+            let mmu = unsafe { shim::host_mmu(cpu) };
+            mmu.expect("the vCPU's VM went away while it ran")
+        };
+        let arguments = [cpu as u64, entry.code, entry.jump_cache, entry.valid];
+        mmu().enter(biased(entry.trampoline), arguments.map(biased));
+        loop {
+            let ring = mmu()
+                .next_ring()
+                .unwrap_or_else(|why| panic!("the host MMU's VM: {why}"));
+            match ring {
+                Ring::Idle(exit) => return exit,
+                Ring::Call(call) => {
+                    // SAFETY: generated code calls helpers as it would in the soft tier.
+                    let result = unsafe { call.call() };
+                    mmu().finish_call(result);
+                }
+                Ring::Fault(fault) => {
+                    // SAFETY: as for `mmu`.
+                    let recovery = unsafe { &(*cpu).jit }
+                        .as_ref()
+                        .filter(|_| fault.is_access)
+                        .and_then(|jit| shim::recovery_for(jit, unbiased(fault.pc)));
+                    let Some(recovery) = recovery else {
+                        panic!("generated code in the host MMU's VM: {}", mmu().describe());
+                    };
+                    let guest = fault
+                        .address
+                        .filter(|&address| address < GUEST_LINEAR_LIMIT)
+                        .filter(|_| mmu().may_retry(&fault));
+                    let mapped = guest.is_some_and(|address| {
+                        // SAFETY: as for `mmu`.
+                        shim::host_mmu_map(unsafe { &mut *cpu }, address, fault.write)
+                    });
+                    mmu().finish_fault(&fault, (!mapped).then_some(biased(recovery)));
+                }
+            }
+        }
+    }
+
+    /// Makes the VM call `function` (biased) with `arguments` when it goes on.
+    fn enter(&mut self, function: u64, arguments: [u64; 4]) {
+        self.counts.runs += 1;
+        self.last_fault = None;
+        // SAFETY: `mailbox` is in `_block`, and the VM does not run.
+        unsafe {
+            (&raw mut (*self.mailbox).enter).write_volatile(function);
+            (&raw mut (*self.mailbox).enter_arguments).write_volatile(arguments);
+        }
+    }
+
+    /// Runs the VM until it rings.
+    fn next_ring(&mut self) -> Result<Ring, String> {
+        const IDLE: u32 = Reason::Idle as u32;
+        const CALL: u32 = Reason::Call as u32;
+        const FAULT: u32 = Reason::Fault as u32;
+        let mailbox = self.mailbox;
+        // SAFETY: as in `enter`, here and below.
+        if self.tables.take_flush() {
+            unsafe { (&raw mut (*mailbox).flush).write_volatile(1) };
+        }
+        self.platform.run()?;
+        match unsafe { (&raw const (*mailbox).reason).read_volatile() } {
+            IDLE => Ok(Ring::Idle(unsafe {
+                (&raw const (*mailbox).result).read_volatile()
+            })),
+            CALL => Ok(Ring::Call(unsafe {
+                Call {
+                    function: (&raw const (*mailbox).function).read_volatile(),
+                    arguments: (&raw const (*mailbox).arguments).read_volatile(),
+                }
+            })),
+            FAULT => Ok(Ring::Fault(monitor::fault(&unsafe {
+                mailbox.read_volatile()
+            }))),
+            other => Err(format!("rang for no known reason, {other}")),
+        }
+    }
+
+    fn finish_call(&mut self, result: u64) {
+        self.counts.calls += 1;
+        self.last_fault = None;
+        // SAFETY: as in `enter`.
+        unsafe { (&raw mut (*self.mailbox).result).write_volatile(result) };
+    }
+
+    /// Whether the access of `fault` may run again if its page can be mapped.
+    fn may_retry(&mut self, fault: &Fault) -> bool {
+        if self.last_fault == Some(*fault) {
+            self.repeated += 1;
+        } else {
+            self.last_fault = Some(*fault);
+            self.repeated = 0;
+        }
+        self.repeated < REPEATED_FAULTS
+    }
+
+    /// Lets the interrupted code go on at `recovery` (biased), or where it was.
+    fn finish_fault(&mut self, fault: &Fault, recovery: Option<u64>) {
+        match recovery {
+            Some(_) => {
+                self.counts.faults_recovered += 1;
+                self.last_fault = None;
+            }
+            None => self.counts.faults_mapped += 1,
+        }
+        let pc = recovery.unwrap_or(fault.pc);
+        // SAFETY: as in `enter`.
+        unsafe { (&raw mut (*self.mailbox).fault_pc).write_volatile(pc) };
+    }
+
+    /// The last exception, for a message.
+    fn describe(&self) -> String {
+        // SAFETY: as in `enter`.
+        monitor::describe(&unsafe { self.mailbox.read_volatile() })
     }
 }
 
@@ -234,4 +666,18 @@ pub(crate) enum HostMemory {
     JumpCache,
     Valid,
     Returns,
+}
+
+/// Stand-ins for what `Cpu` and `Jit` will provide.
+mod shim {
+    use super::*;
+    pub unsafe fn host_mmu<'a>(_cpu: *mut Cpu) -> Option<&'a mut HostMmu> {
+        unimplemented!()
+    }
+    pub fn recovery_for(_jit: &crate::jit::Jit, _pc: u64) -> Option<u64> {
+        unimplemented!()
+    }
+    pub fn host_mmu_map(_cpu: &mut Cpu, _address: u64, _write: bool) -> bool {
+        unimplemented!()
+    }
 }
