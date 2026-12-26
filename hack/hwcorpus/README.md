@@ -3,7 +3,7 @@
 Records what a real x86 CPU does with generated instruction snippets and compiled C programs, and
 writes the results out as unit tests (`crates/uemulator/src/cpu/hwcorpus/`) that replay each case
 on the interpreter and the JIT. Design, categories, the bugs it found and the known failures:
-`docs/plans/37-hardware-corpus.md`.
+`docs/plans/37-hardware-corpus.md`. The file format: `docs/spec/hardware-corpus-format.md`.
 
 Needs an x86_64 Linux host with AVX-512 (F, BW, DQ, VL, VBMI, VBMI2, IFMA, VNNI,
 VPOPCNTDQ), GFNI, VAES, VPCLMULQDQ, SHA, ADX and AVX-VNNI, plus clang, gcc and binutils.
@@ -31,10 +31,18 @@ same cases; only the expected records could differ, where the vendors do.
       python3 hack/hwcorpus/hunt.py sweep64 --seed 7 --repeats 20
 - `tables.py`, `tables_spec.py`, `tables.c`: one instruction over all its inputs or a dense grid of
   them (`docs/plans/52-formal-corpus.md`, "Tables"), kept as hashes and, where small, in full.
+- `undefined.py`, `undefined_table.py`, `approx.py`, `host_only.py`, `provenance.py`: what the manuals
+  leave undefined or approximate, what only the recording host has, and which host that is
+  (`docs/plans/52-formal-corpus.md`).
 - `runner.c`, `enter.S`: run a case natively and print its record. `runner --derive-hash` prints
   the hash `state_derivation_matches_the_recorder` checks, which pins the state derivation the
   Rust side duplicates.
 - `programs/kernels.c`: the freestanding C kernels.
+- `coverage.py`: which of the encodings the host has are reached by a case, by which categories and
+  how often, why the rest are not, and which flags are never compared (`--missing` lists the forms;
+  `--counts` only counts the cases of each file). Its tables are in `docs/plans/52-formal-corpus.md`.
+- `lean.sh`: builds the Lean package in `lean/`, compares its reading of the corpus with the Python
+  one and runs its model on every case. It needs a Lean toolchain (elan, `PATH` or `LEAN_HOME`).
 - `known_failures.txt`: cases that fail by design, turned into `#[ignore]` tests.
 
 Run the tests with `cargo test --release -p uemulator --lib hwcorpus` (add `-- --ignored` for

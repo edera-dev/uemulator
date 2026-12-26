@@ -139,7 +139,7 @@ fn parse(text: &'static str, results: &'static [u8]) -> Vec<Table> {
                 }
                 "table" => table.name = rest,
                 "asm" => table.source = rest,
-                "code" | "note" => {}
+                "host" | "code" | "note" => {}
                 "mode" => table.compat32 = number(0) == 32,
                 "lanes" => table.lanes = number(0),
                 "in" | "out" => {

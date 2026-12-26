@@ -1,6 +1,6 @@
 // Runs hardware-corpus cases on the host CPU and records what the hardware did, so the
 // emulator's interpreter and JIT can be checked against real silicon rather than against each
-// other. gen.py drives it; the record format is read by crates/uemulator/src/hwcorpus/mod.rs.
+// other. gen.py drives it; the record format is docs/spec/hardware-corpus-format.md.
 //
 // Every case runs at the guest addresses the test harness uses (code at CODE_BASE, data at
 // SCRATCH, stack below STACK_TOP), so pointers left in registers compare equal. The initial
@@ -48,6 +48,9 @@
 // the same), 2 in 32-bit compatibility mode.
 #define OVERRIDE_MODE 19
 #define MODE_COMPAT32 2
+// 40 to 49 say what the replay must not compare; they mean nothing here.
+#define FIRST_LABEL_OVERRIDE 40
+#define LAST_LABEL_OVERRIDE 49
 
 
 #define PAGE_FAULT_VECTOR 14
@@ -90,8 +93,10 @@ static const uint64_t BOUNDARIES[16] = {
     0xffffffff00000000ull, 0x8000000000000001ull, 0x8080808080808080ull, 0x0101010101010101ull,
 };
 
+// Each draw is its own statement: C leaves the order of two calls in one expression open, and the
+// format (docs/spec/hardware-corpus-format.md) does not.
 static uint64_t interesting(void) {
-    uint64_t pick = next() % 16;
+    uint64_t pick = next() % 16, boundary;
     switch (pick) {
     case 0: return 0;
     case 1: return 1;
@@ -100,7 +105,9 @@ static uint64_t interesting(void) {
     case 4: return next() & 0xffff;
     case 5: return next() & 0xffffffff;
     case 6: return BOUNDARIES[next() % 16];
-    case 7: return BOUNDARIES[next() % 16] + (next() % 3) - 1;
+    case 7:
+        boundary = BOUNDARIES[next() % 16];
+        return boundary + (next() % 3) - 1;
     case 8: return (uint64_t)((int64_t)(next() % 512) - 256);
     default: return next();
     }
@@ -121,9 +128,11 @@ static const uint64_t DOUBLES[16] = {
 };
 
 static uint64_t vector_lane(void) {
-    uint64_t pick = next() % 8;
+    uint64_t pick = next() % 8, low;
     switch (pick) {
-    case 4: return (uint64_t)SINGLES[next() % 32] | (uint64_t)SINGLES[next() % 32] << 32;
+    case 4:
+        low = SINGLES[next() % 32];
+        return low | (uint64_t)SINGLES[next() % 32] << 32;
     case 5: return DOUBLES[next() % 16];
     case 6: return next() & 0x00ff00ff00ff00ffull;
     case 7: return interesting();
@@ -326,7 +335,7 @@ int main(int argc, char **argv) {
             else if (reg == OVERRIDE_MXCSR) memcpy(entry.fx + 24, &value, 4);
             else if (reg == OVERRIDE_FCW) memcpy(entry.fx + 0, &value, 2);
             else if (reg == OVERRIDE_MODE) entry.compat32 = value == MODE_COMPAT32;
-            else return 3;
+            else if (reg < FIRST_LABEL_OVERRIDE || reg > LAST_LABEL_OVERRIDE) return 3;
         }
         struct entry_state initial = entry;
         memset(code, 0, probe ? PROBE_CODE_BYTES : CODE_MAP);

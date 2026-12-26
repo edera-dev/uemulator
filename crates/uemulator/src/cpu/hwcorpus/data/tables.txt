@@ -1,3 +1,4 @@
+host GenuineIntel family 6 model 207 stepping 2
 set int16 0 1 2 3 7 a f 10 80 ff 100 101 7ffe 7fff 8000 8001 ff00 feff fff0 fffd fffe ffff 5555 aaaa f0f 7f 6bda b25e 41f1 a4bf 6ef1 4b40 2071 d68e
 set int32 0 1 2 3 7 a f 10 8000 ffff 10000 10001 7ffffffe 7fffffff 80000000 80000001 ffff0000 fffeffff fffffff0 fffffffd fffffffe ffffffff 55555555 aaaaaaaa f0f0f0f 7f 80 ff 9747d5ab 7d01ac18 ec992c2f 1ac4b3e6 c6bb9094 7be3c3c7 a7b75836 11412cde
 set int64 0 1 2 3 7 a f 10 80000000 ffffffff 100000000 100000001 7ffffffffffffffe 7fffffffffffffff 8000000000000000 8000000000000001 ffffffff00000000 fffffffeffffffff fffffffffffffff0 fffffffffffffffd fffffffffffffffe ffffffffffffffff 5555555555555555 aaaaaaaaaaaaaaaa f0f0f0f0f0f0f0f 7f 80 ff 9d90fcee805e2df4 ed57b552ab6dd0e4 ee516a32f0afa4cd cde064fe1abcd652 a2104fd14c331de5 7400ca47fda3638a 648b6fc037718d3e 3f1675b2ad190c83

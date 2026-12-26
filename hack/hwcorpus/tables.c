@@ -88,7 +88,9 @@ static void on_signal(int signal, siginfo_t *info, void *context) {
     (void)info;
     ucontext_t *uc = context;
     greg_t *regs = uc->uc_mcontext.gregs;
-    if ((uint64_t)regs[REG_RIP] == CODE_BASE + op_offset && fault_offset != ~0u) {
+    // #UD would only say that this processor lacks the instruction, which is no result.
+    if ((uint64_t)regs[REG_RIP] == CODE_BASE + op_offset && fault_offset != ~0u &&
+        signal != SIGILL) {
         uint64_t record = compat32 ? (uint32_t)regs[REG_RDI] : (uint64_t)regs[REG_R15];
         *(uint8_t *)(record + fault_offset) = FAULTED | regs[REG_TRAPNO];
         regs[REG_RIP] = CODE_BASE + resume_offset;

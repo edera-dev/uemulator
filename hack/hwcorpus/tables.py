@@ -23,6 +23,10 @@ from hwcorpus import ARITH, BUILD, Case, HERE, OUT, REPO, assemble
 TEXT = os.path.join(OUT, "data", "tables.txt")
 BINARY = os.path.join(OUT, "data", "tables.bin")
 CACHE = os.path.join(BUILD, "tables")
+# What /proc/cpuinfo calls the extensions some tables need beyond AVX-512 F, BW, DQ, VL and CD.
+EXTENSIONS = [(r"vgf2p8", "gfni"), (r"vpsh[lr]dv", "avx512_vbmi2"), (r"vpmadd52", "avx512ifma"),
+              (r"vpopcnt[bw]", "avx512_bitalg"), (r"vpopcntd", "avx512_vpopcntdq"),
+              (r"vpdp", "avx512_vnni"), (r"vdpbf16ps|vcvtneps2bf16", "avx512_bf16")]
 # Outputs are kept in full when they pack into this many bytes; otherwise only hashes are.
 KEEP_BYTES = 6000
 MIN_BLOCK, GOOD_BLOCK, MAX_BLOCK = 1 << 10, 1 << 13, 1 << 20
@@ -244,6 +248,25 @@ class Table:
         return "\n".join(lines) + "\n\n"
 
 
+def cpu():
+    """This host's description and the extensions it reports. They can change under a virtual
+    machine between two runs, so nothing here is remembered in a file."""
+    with open("/proc/cpuinfo") as f:
+        fields = dict(line.split(":", 1) for line in f.read().split("\n\n")[0].splitlines())
+    fields = {key.strip(): value.strip() for key, value in fields.items()}
+    name = f"{fields['vendor_id']} family {fields['cpu family']} model {fields['model']} " \
+           f"stepping {fields['stepping']}"
+    return name, set(fields["flags"].split())
+
+
+def missing(table, flags):
+    """The extension `table` needs and this host does not report, if any."""
+    for pattern, flag in EXTENSIONS:
+        if re.match(pattern, table.asm) and flag not in flags:
+            return flag
+    return None
+
+
 def recorder():
     os.makedirs(CACHE, exist_ok=True)
     binary = os.path.join(BUILD, "tables_recorder")
@@ -262,12 +285,12 @@ def run(job):
     return result.stdout
 
 
-def record(table, fresh=False):
+def record(table):
     """(hashes, packed results or None), from the cache if this exact job ran before."""
     what = PACKED if table.total * table.out_bytes // table.lanes <= 1 << 22 else HASHES
     job = table.job(0, table.total // table.block, what)
-    path = os.path.join(CACHE, hashlib.sha256(job).hexdigest()[:32])
-    if not fresh and os.path.exists(path):
+    path = os.path.join(CACHE, hashlib.sha256(cpu()[0].encode() + job).hexdigest()[:32])
+    if os.path.exists(path):
         with open(path, "rb") as f:
             data = f.read()
     else:
@@ -283,14 +306,18 @@ def record(table, fresh=False):
     return hashes, packed if packed is not None and len(packed) <= KEEP_BYTES else None
 
 
-def write(tables, text_path, binary_path, fresh=False):
+def write(tables, text_path, binary_path):
     """Records `tables` and writes the two files."""
+    host, flags = cpu()
+    lacking = {flag for flag in (missing(table, flags) for table in tables) if flag}
+    if lacking:
+        sys.exit(f"this host ({host}) does not report {', '.join(sorted(lacking))}")
     entries, binary = [], bytearray()
     used = {axis.name for t in tables for x in t.inputs for axis in x.axes if axis.kind == LIST}
     text = [f"set {name} " + " ".join(f"{v:x}" for v in axis.values) + "\n"
             for name, axis in SETS.items() if name in used]
     for table in tables:
-        hashes, packed = record(table, fresh)
+        hashes, packed = record(table)
         at = len(binary)
         binary += hashes
         where = (len(binary), len(packed)) if packed else None
@@ -299,11 +326,51 @@ def write(tables, text_path, binary_path, fresh=False):
         entries.append(table.text(at, where))
     os.makedirs(os.path.dirname(text_path), exist_ok=True)
     with open(text_path, "w") as f:
-        f.write("".join(text) + "\n" + "".join(entries))
+        f.write(f"host {host}\n" + "".join(text) + "\n" + "".join(entries))
     with open(binary_path, "wb") as f:
         f.write(binary)
     print(f"{len(tables)} tables, {sum(t.total for t in tables):,} inputs, "
           f"{os.path.getsize(text_path):,} + {len(binary):,} bytes")
+
+
+def check(tables, try_all):
+    """Records tables again, past the cache, and compares each with the committed files."""
+    host, flags = cpu()
+    with open(TEXT) as f:
+        paragraphs = f.read().split("\n\n")
+    with open(BINARY, "rb") as f:
+        binary = f.read()
+    print(f"recorded on {paragraphs[0].splitlines()[0][5:]}, checking on {host}")
+    committed = {p.split("\n", 1)[0][6:]: p for p in paragraphs if p.startswith("table ")}
+    same = different = 0
+    skipped = []
+    for table in tables:
+        flag = missing(table, flags)
+        if flag and not try_all:
+            skipped.append(f"{table.name} ({flag})")
+            continue
+        lines = dict(line.split(" ", 1) for line in committed[table.name].splitlines())
+        blocks = table.total // table.block
+        at, length = int(lines["hashes"]), HASH_BYTES * blocks
+        kept = [int(n) for n in lines.get("results", "0 0").split()]
+        try:
+            data = run(table.job(0, blocks, PACKED if kept[1] else HASHES))
+        except RuntimeError as error:
+            if not flag:
+                sys.exit(f"{table.name}: {error}")
+            skipped.append(f"{table.name} ({flag})")
+            continue
+        if data[:length] != binary[at:at + length]:
+            different += 1
+            print(f"{table.name}: DIFFERS")
+        elif kept[1] and data[length + 8:] != binary[kept[0]:kept[0] + kept[1]]:
+            different += 1
+            print(f"{table.name}: differs in bits that are not compared")
+        else:
+            same += 1
+    print(f"{same} identical, {different} different, {len(skipped)} this host cannot run: "
+          f"{', '.join(skipped)}")
+    return different
 
 
 def rows(table, first, count):
@@ -397,6 +464,9 @@ def main():
     parser.add_argument("--only", default="", help="regular expression of table names")
     parser.add_argument("--check", action="store_true",
                         help="record without the cache and compare with the committed data")
+    parser.add_argument("--try-all", action="store_true",
+                        help="with --check, also run what CPUID does not report: hypervisors hide "
+                        "extensions, and one that is really missing is still skipped")
     parser.add_argument("--print", metavar="TABLE", help="print rows from the host")
     parser.add_argument("--at", type=int, default=0, help="first input for --print")
     parser.add_argument("--count", type=int, default=16)
@@ -432,12 +502,7 @@ def main():
         write(tables, scratch, scratch[:-3] + "bin")
         difference(tables[0], options.block, options.test, scratch, options.count)
     elif options.check:
-        write(tables, scratch, scratch[:-3] + "bin", fresh=True)
-        if options.only:
-            sys.exit("--check compares whole files: leave out --only")
-        for ours, theirs in ((scratch, TEXT), (scratch[:-3] + "bin", BINARY)):
-            with open(ours, "rb") as a, open(theirs, "rb") as b:
-                print(f"{theirs}: {'identical' if a.read() == b.read() else 'DIFFERS'}")
+        sys.exit(bool(check(tables, options.try_all)))
     elif options.hunt is not None or options.only:
         write(tables, scratch, scratch[:-3] + "bin")
         sys.exit(replay(options.test, scratch, "cpu::hwcorpus::tables::replay_file"))

@@ -553,14 +553,19 @@ impl Cpu {
                     next,
                     OpShape::elementwise(element).unary(),
                     format,
-                    move |_, _, b, _| reciprocal(format, b, square_root),
+                    move |env, _, b, _| reciprocal_14(env, format, b, square_root),
                 )?;
             }
             (OPCODE_MAP_0F38, 0x4d | 0x4f, P66) => {
                 let square_root = opcode == 0x4f;
-                self.fp_scalar(i, next, format, Rounding::None, false, move |_, _, b, _| {
-                    reciprocal(format, b, square_root)
-                })?;
+                self.fp_scalar(
+                    i,
+                    next,
+                    format,
+                    Rounding::None,
+                    false,
+                    move |env, _, b, _| reciprocal_14(env, format, b, square_root),
+                )?;
             }
             (OPCODE_MAP_0F38, 0x42, P66) => {
                 let mut shape = OpShape::elementwise(element).unary();

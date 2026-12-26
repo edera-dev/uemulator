@@ -9,6 +9,12 @@ use super::sse::{
 };
 use core::cmp::Ordering;
 
+mod transcendental;
+
+pub(super) use transcendental::{
+    Trigonometric, arctangent, exponential_less_1, trigonometric, y_log2_x, y_log2_x_plus_1,
+};
+
 /// FSW (and FCW mask) bits of the six exceptions, and the stack fault that accompanies IE.
 pub(super) const EXCEPTION_INVALID: u16 = 1 << 0;
 pub(super) const EXCEPTION_DENORMAL: u16 = 1 << 1;
