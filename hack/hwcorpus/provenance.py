@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Who recorded: vendor, family, model, stepping, microcode and the CPUID leaves a result can depend
-on, as provenance.json, which goes with everything the corpus records.
+on, for each processor the corpus was recorded on, and which processor each data file is from. A
+cloud machine can wake up on another processor, so nothing here is assumed to last.
 
-    python3 hack/hwcorpus/provenance.py          # write provenance.json
-    python3 hack/hwcorpus/provenance.py --check  # whether this host is the one described
+    python3 hack/hwcorpus/provenance.py              # add this host to provenance.json
+    python3 hack/hwcorpus/provenance.py --check      # whether this host is a known one, and which files are its
+    python3 hack/hwcorpus/provenance.py claim FILE.. # say that this host recorded these data files
 """
 
 import json
@@ -104,31 +106,70 @@ def describe():
     }
 
 
-def identity():
-    """The short form other files carry."""
+IDENTITY = ("vendor", "brand", "family", "model", "stepping", "microcode")
+
+
+def host_name(host):
+    """What `files` calls a host: vendor, family, model and stepping."""
+    vendor = {"GenuineIntel": "intel", "AuthenticAMD": "amd"}.get(host["vendor"], host["vendor"])
+    return f"{vendor}-{host['family']}-{host['model']}-{host['stepping']}"
+
+
+def load():
     with open(OUTPUT) as f:
-        full = json.load(f)
-    return {key: full[key] for key in ("vendor", "brand", "family", "model", "stepping", "microcode")}
+        return json.load(f)
 
 
-def same_processor():
-    """Whether this host is the kind of processor provenance.json describes."""
+def save(known):
+    known["files"] = dict(sorted(known["files"].items()))
+    with open(OUTPUT, "w") as f:
+        json.dump(known, f, indent=1)
+        f.write("\n")
+
+
+def identity():
+    """The short form other files carry: the processor this runs on, not one written down."""
     here = describe()
-    return all(here[key] == value for key, value in identity().items())
+    return {key: here[key] for key in IDENTITY}
+
+
+def same_processor(recorded):
+    """Whether this host is the kind of processor `recorded`, an `identity`, describes."""
+    return identity() == recorded
+
+
+def claim(files):
+    """Notes that this host records `files` (names in the corpus's data directory), before they are
+    written. A file another processor recorded is refused: the two may lack each other's
+    instructions, which would be recorded as #UD, and differ where the manuals leave room."""
+    known, here = load(), describe()
+    name = host_name(here)
+    taken = {file: known["files"][file] for file in files if known["files"].get(file, name) != name}
+    if taken:
+        sys.exit(f"this is {name}; recorded by another processor: {taken}. Record to a file of "
+                 "another name, or delete its line in provenance.json to replace it")
+    known["hosts"].setdefault(name, here)
+    known["files"].update(dict.fromkeys(files, name))
+    save(known)
 
 
 def main():
-    here = describe()
+    here, known = describe(), load()
+    name = host_name(here)
     if "--check" in sys.argv[1:]:
-        with open(OUTPUT) as f:
-            recorded = json.load(f)
+        if name not in known["hosts"]:
+            sys.exit(f"{name} is not in {OUTPUT}")
+        recorded = known["hosts"][name]
         differences = [key for key in here if here[key] != recorded.get(key)]
-        print("the same processor" if not differences else f"differs in {', '.join(differences)}")
+        print(name, f"now differs in {', '.join(differences)}" if differences else "as described")
+        print("recorded", *(file for file, host in known["files"].items() if host == name))
         sys.exit(bool(differences))
-    with open(OUTPUT, "w") as f:
-        json.dump(here, f, indent=1)
-        f.write("\n")
-    print(f"{OUTPUT}: {here['brand']}, family {here['family']} model {here['model']}")
+    if sys.argv[1:2] == ["claim"]:
+        claim(sys.argv[2:])
+        return
+    known["hosts"].setdefault(name, {}).update(here)
+    save(known)
+    print(f"{OUTPUT}: {name}, {here['brand']}")
 
 
 if __name__ == "__main__":

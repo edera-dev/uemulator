@@ -31,7 +31,9 @@ same cases; only the expected records could differ, where the vendors do.
       python3 hack/hwcorpus/hunt.py sweep64 --seed 7 --repeats 20
 - `undefined.py`, `undefined_table.py`, `approx.py`, `host_only.py`, `provenance.py`: what the manuals
   leave undefined or approximate, what only the recording host has, and which host that is
-  (`docs/plans/52-formal-corpus.md`).
+  (`docs/plans/52-formal-corpus.md`). `provenance.json` says which processor recorded each data file.
+- `crosshost.py`: replays the recorded cases on this host and says where it differs from the one that
+  recorded them.
 - `smc_categories.py`: self-modifying code and bytes that decode two ways (`hunt.py smc`).
 - `litmus.py`: litmus tests of the memory ordering, on several processors at once. The tests are in
   `litmus_tests.py`, the x86-TSO model that says what they allow in `litmus_tso.py`, and
