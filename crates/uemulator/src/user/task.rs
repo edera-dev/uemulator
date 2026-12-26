@@ -238,8 +238,8 @@ pub(crate) const RLIMIT_NOFILE: usize = 7;
 pub(crate) const RLIMIT_AS: usize = 9;
 pub(crate) const UNLIMITED: u64 = u64::MAX;
 
-/// By `RLIMIT_*`. They are kept and inherited. TODO(files): RLIMIT_NOFILE should bound
-/// `FileTable`; until then its hard limit is what the table holds.
+/// By `RLIMIT_*`. They are kept and inherited. The soft RLIMIT_NOFILE is also in
+/// `FileTable`, and the memory ones in `AddressSpace`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits(pub [Limit; LIMIT_COUNT]);
 
@@ -249,8 +249,6 @@ impl Default for Limits {
         let mut limits = [limit(UNLIMITED, UNLIMITED); LIMIT_COUNT];
         limits[RLIMIT_STACK].soft = super::address_space::DEFAULT_STACK_LIMIT;
         limits[RLIMIT_CORE].soft = 0;
-        let descriptors = super::file::MAX_DESCRIPTORS as u64;
-        limits[RLIMIT_NOFILE] = limit(descriptors, descriptors);
         Limits(limits)
     }
 }

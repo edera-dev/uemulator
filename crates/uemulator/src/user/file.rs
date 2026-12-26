@@ -373,15 +373,26 @@ pub(crate) struct Descriptor {
     pub close_on_exec: bool,
 }
 
-/// The default of `RLIMIT_NOFILE`'s soft limit.
-pub(crate) const MAX_DESCRIPTORS: u32 = 1024;
+/// `fs.nr_open`: nobody gets more descriptors, not even root.
+pub(crate) const MOST_DESCRIPTORS: u64 = 1 << 20;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct FileTable {
     descriptors: BTreeMap<u32, Descriptor>,
+    /// The process's soft RLIMIT_NOFILE: new numbers are below it. It is here because threads that
+    /// add files hold only this lock; `sys_prlimit64` keeps it up to date.
+    pub limit: u32,
 }
 
 impl FileTable {
+    pub fn new(limit: u32) -> Self {
+        FileTable {
+            descriptors: BTreeMap::new(),
+            limit,
+        }
+    }
+
     pub fn get(&self, number: u32) -> Result<Arc<OpenFile>, Errno> {
         Ok(self.descriptor(number)?.file.clone())
     }
@@ -401,8 +412,11 @@ impl FileTable {
         close_on_exec: bool,
         lowest: u32,
     ) -> Result<u32, Errno> {
-        let number = (lowest..MAX_DESCRIPTORS)
-            .find(|number| !self.descriptors.contains_key(number))
+        let used = self.descriptors.range(lowest..).map(|(&number, _)| number);
+        let number = (lowest..)
+            .zip(used.map(Some).chain(core::iter::repeat(None)))
+            .find_map(|(number, used)| (used != Some(number)).then_some(number))
+            .filter(|&number| number < self.limit)
             .ok_or(Errno::EMFILE)?;
         self.replace(number, file, close_on_exec);
         Ok(number)

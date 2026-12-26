@@ -34,7 +34,6 @@ pub(crate) const CLONE_PTRACE: u64 = 0x2000;
 pub(crate) const CLONE_VFORK: u64 = 0x4000;
 pub(crate) const CLONE_PARENT: u64 = 0x8000;
 pub(crate) const CLONE_THREAD: u64 = 0x1_0000;
-pub(crate) const CLONE_NEWNS: u64 = 0x2_0000;
 pub(crate) const CLONE_SYSVSEM: u64 = 0x4_0000;
 pub(crate) const CLONE_SETTLS: u64 = 0x8_0000;
 pub(crate) const CLONE_PARENT_SETTID: u64 = 0x10_0000;
@@ -229,12 +228,6 @@ impl Kernel {
         self.kill_other_tasks(task);
         self.leave(task);
         self.finish_process(task.process, exit);
-    }
-
-    /// Ends a process that the running task is not in.
-    pub fn kill_process(&mut self, id: TaskId, exit: UserExit) {
-        self.kill_tasks(id, None);
-        self.finish_process(id, exit);
     }
 
     /// Ends the other tasks of the running task's process.

@@ -4,11 +4,12 @@ use alloc::collections::VecDeque;
 
 use super::UserExit;
 use super::errno::Errno;
-use super::signal::{
-    PendingSignals, SIGPIPE, SIGSEGV, SIGTERM, SIGUSR1, SignalHandlers, SignalInfo, SignalSet,
-};
+use super::signal::{PendingSignals, SIGPIPE, SIGSEGV, SignalHandlers, SignalInfo, SignalSet};
 use super::testkit::run_code;
 use super::timer::Countdown;
+
+const SIGUSR1: u8 = 10;
+const SIGTERM: u8 = 15;
 
 /// A handler gets its arguments, and the interrupted registers come back after it, x87 and
 /// upper vector halves included. The sender in `si_pid` is process 2.

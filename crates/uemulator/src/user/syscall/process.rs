@@ -10,7 +10,6 @@ use crate::user::UserExit;
 use crate::user::address_space::USER_END;
 use crate::user::errno::Errno;
 use crate::user::exec::{MAX_ARGUMENT_BYTES, ProgramRequest};
-use crate::user::file::MAX_DESCRIPTORS;
 use crate::user::host::FileKind;
 use crate::user::kernel::Kernel;
 use crate::user::memory::PAGE_BYTES;
@@ -257,8 +256,8 @@ impl Kernel {
             None => {
                 check_clone(request)?;
                 if request.flags & CLONE_PIDFD != 0 {
-                    let open = task.files.lock().unwrap().numbers().count();
-                    if open >= MAX_DESCRIPTORS as usize {
+                    let files = task.files.lock().unwrap();
+                    if files.numbers().count() >= files.limit as usize {
                         return Err(Errno::EMFILE.into());
                     }
                 }

@@ -23,7 +23,8 @@ use super::signal::{
 use super::socket::SocketRegistry;
 use super::syscall::{self, SyscallEnd};
 use super::task::{
-    Filesystem, Process, Resumed, Scheduling, Shared, Task, TaskId, Usage, Wait, shared, task_name,
+    Filesystem, Limit, Process, RLIMIT_NOFILE, Resumed, Scheduling, Task, TaskId, Usage, Wait,
+    shared, task_name,
 };
 use super::terminal::{TerminalControl, Terminals};
 use super::vfs::Caller;
@@ -199,7 +200,7 @@ impl Kernel {
                 let path = String::from_utf8_lossy(&config.path).into_owned();
                 Error::BadConfig(format!("cannot run {path}: error {}", errno.0))
             })?;
-        let mut files = FileTable::default();
+        let mut files = FileTable::new(config.descriptor_limits.0);
         for number in 0..3 {
             if let Some(stream) = kernel.host.standard_stream(number) {
                 let path = stream.path().unwrap_or_default();
@@ -230,6 +231,11 @@ impl Kernel {
         process.executable = image.executable;
         process.command_line = image.command_line;
         process.user = credentials.user.real;
+        let (soft, hard) = config.descriptor_limits;
+        process.limits.0[RLIMIT_NOFILE] = Limit {
+            soft: soft.into(),
+            hard: hard.into(),
+        };
         kernel.processes.insert(FIRST_PROCESS, process);
         let task = Task {
             id: FIRST_PROCESS,
@@ -699,10 +705,6 @@ impl Kernel {
             }
         }
         Err(Errno::ENAMETOOLONG)
-    }
-
-    pub fn files(&self, task: &Task) -> Shared<FileTable> {
-        task.files.clone()
     }
 }
 

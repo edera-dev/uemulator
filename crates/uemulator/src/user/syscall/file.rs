@@ -8,8 +8,7 @@ use crate::prelude::*;
 use crate::sync::Arc;
 use crate::user::errno::Errno;
 use crate::user::file::{
-    Generated, GeneratedSource, MAX_DESCRIPTORS, O_APPEND, O_CLOEXEC, O_NONBLOCK, O_PATH, O_TRUNC,
-    OpenFile,
+    Generated, GeneratedSource, O_APPEND, O_CLOEXEC, O_NONBLOCK, O_PATH, O_TRUNC, OpenFile,
 };
 use crate::user::host::{FileKind, Metadata, PollEvents, SeekOrigin};
 use crate::user::kernel::Kernel;
@@ -370,7 +369,7 @@ impl Kernel {
                 file.set_flags((file.flags() & !CHANGEABLE) | (argument as u32 & CHANGEABLE));
                 0
             }
-            F_DUPFD | F_DUPFD_CLOEXEC if argument >= MAX_DESCRIPTORS as u64 => {
+            F_DUPFD | F_DUPFD_CLOEXEC if argument >= files.limit as u64 => {
                 return Err(Errno::EINVAL.into());
             }
             F_DUPFD | F_DUPFD_CLOEXEC => {

@@ -5,8 +5,7 @@ use super::SyscallResult;
 use crate::prelude::*;
 use crate::sync::Arc;
 use crate::user::address_space::{
-    AccessFault, AddressSpace, Backing, Destination, MapRequest, OnFork, Protection, USER_END,
-    page_up,
+    AccessFault, Backing, Destination, MapRequest, OnFork, Protection, USER_END, page_up,
 };
 use crate::user::errno::Errno;
 use crate::user::file::{O_ACCMODE, O_RDWR, O_WRONLY, OpenFile};
@@ -14,7 +13,7 @@ use crate::user::host::FileKind;
 use crate::user::kernel::Kernel;
 use crate::user::memory::{PAGE_BYTES, PAGE_MASK};
 use crate::user::memory_file::{MemoryFile, SEAL_WRITE};
-use crate::user::task::{Shared, Task};
+use crate::user::task::Task;
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -495,13 +494,6 @@ impl Kernel {
         for space in others.chain([&task.address_space]) {
             let mut space = space.lock().unwrap();
             space.forget_file_pages(&mut self.memory, identity, first);
-        }
-    }
-
-    /// A task has stopped using `space`: the last one gives its memory back.
-    pub fn leave_address_space(&mut self, space: Shared<AddressSpace>) {
-        if let Some(space) = Arc::into_inner(space) {
-            space.lock().unwrap().destroy(&mut self.memory);
         }
     }
 }

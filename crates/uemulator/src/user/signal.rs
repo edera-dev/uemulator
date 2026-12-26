@@ -21,16 +21,12 @@ pub(crate) const SIGINT: u8 = 2;
 pub(crate) const SIGQUIT: u8 = 3;
 pub(crate) const SIGILL: u8 = 4;
 pub(crate) const SIGTRAP: u8 = 5;
-pub(crate) const SIGABRT: u8 = 6;
 pub(crate) const SIGBUS: u8 = 7;
 pub(crate) const SIGFPE: u8 = 8;
 pub(crate) const SIGKILL: u8 = 9;
-pub(crate) const SIGUSR1: u8 = 10;
 pub(crate) const SIGSEGV: u8 = 11;
-pub(crate) const SIGUSR2: u8 = 12;
 pub(crate) const SIGPIPE: u8 = 13;
 pub(crate) const SIGALRM: u8 = 14;
-pub(crate) const SIGTERM: u8 = 15;
 pub(crate) const SIGCHLD: u8 = 17;
 pub(crate) const SIGCONT: u8 = 18;
 pub(crate) const SIGSTOP: u8 = 19;
@@ -87,12 +83,10 @@ mod number {
     pub const SENDFILE: u64 = 40;
     pub const SENDTO: u64 = 44;
     pub const SENDMSG: u64 = 46;
-    pub const WAIT4: u64 = 61;
     pub const RT_SIGTIMEDWAIT: u64 = 128;
     pub const RT_SIGSUSPEND: u64 = 130;
     pub const CLOCK_NANOSLEEP: u64 = 230;
     pub const EPOLL_WAIT: u64 = 232;
-    pub const WAITID: u64 = 247;
     pub const PSELECT6: u64 = 270;
     pub const FUTEX: u64 = 202;
     pub const PPOLL: u64 = 271;
@@ -620,14 +614,12 @@ impl Kernel {
             // Only `sigqueue` promises to deliver every one.
             return queued;
         }
-        let takes = |task: &&Task| {
-            task.signals.awaited.contains(number) || !task.blocked_signals.contains(number)
-        };
-        let taker = candidates
-            .iter()
-            .filter_map(|task| self.tasks.get(task).map(Box::as_ref))
-            .find(takes)
-            .map(|task| (task.id, task.signals.awaited.contains(number)));
+        let taker = candidates.iter().find_map(|id| {
+            let task = self.tasks.get(id)?;
+            let is_awaited = task.signals.awaited.contains(number);
+            let takes = is_awaited || !task.blocked_signals.contains(number);
+            takes.then_some((task.id, is_awaited))
+        });
         if let Some((task, is_awaited)) = taker {
             // Does nothing to one that is not asleep: it looks before it runs.
             self.resume(

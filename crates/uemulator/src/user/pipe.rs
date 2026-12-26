@@ -115,10 +115,6 @@ impl PipeEnd {
         Arc::ptr_eq(&self.pipe, &other.pipe)
     }
 
-    pub fn reads(&self) -> bool {
-        self.reads
-    }
-
     pub fn writes(&self) -> bool {
         self.writes
     }

@@ -446,6 +446,7 @@ impl Kernel {
     }
 
     /// `open` with Linux's flags. The umask is already applied to `permissions`.
+    #[cfg(test)]
     pub fn open_path(
         &mut self,
         base: &[u8],

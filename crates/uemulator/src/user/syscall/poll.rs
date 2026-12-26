@@ -8,9 +8,7 @@ use crate::sync::Arc;
 use crate::user::epoll::{Epoll, can_be_polled};
 use crate::user::errno::Errno;
 use crate::user::event_files::{EventCounter, Timer};
-use crate::user::file::{
-    FileObject, FileTable, MAX_DESCRIPTORS, O_CLOEXEC, O_NONBLOCK, O_RDWR, OpenFile,
-};
+use crate::user::file::{FileObject, FileTable, O_CLOEXEC, O_NONBLOCK, O_RDWR, OpenFile};
 use crate::user::host::{ClockKind, PollEvents};
 use crate::user::kernel::Kernel;
 use crate::user::task::{Resumed, Task, Wait};
@@ -180,7 +178,7 @@ impl Kernel {
         timeout: Timeout,
     ) -> SyscallResult {
         let count = count as u32;
-        if count > MAX_DESCRIPTORS {
+        if count > task.files.lock().unwrap().limit {
             return Err(Errno::EINVAL.into());
         }
         let deadline = self.give_up_at(task, timeout)?;

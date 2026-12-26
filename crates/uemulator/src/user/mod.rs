@@ -7,9 +7,6 @@
 //! One vCPU runs every task in turn (`kernel.rs`). What the program sees of the host goes through
 //! `UserHost` (`host.rs`), which the embedder implements.
 
-// TODO(user): goes once processes and signals use what is there for them.
-#![allow(dead_code)]
-
 pub(crate) mod address_space;
 pub(crate) mod context;
 pub(crate) mod credentials;
@@ -93,6 +90,7 @@ pub struct UserConfig {
     pub(crate) environment: Vec<Vec<u8>>,
     pub(crate) working_directory: Vec<u8>,
     pub(crate) umask: u16,
+    pub(crate) descriptor_limits: (u32, u32),
     pub(crate) memory_mib: u32,
     pub(crate) jit: JitMode,
     /// Times code is interpreted before it is compiled.
@@ -101,6 +99,8 @@ pub struct UserConfig {
 
 const DEFAULT_MEMORY_MIB: u32 = 2048;
 const DEFAULT_UMASK: u16 = 0o022;
+/// What Linux gives the first process.
+const DEFAULT_DESCRIPTOR_LIMITS: (u32, u32) = (1024, 4096);
 /// Of 0 to 250, 16 to 64 started programs fastest, and long runs did not mind
 /// (`docs/plans/52-user-mode.md`, "Measurements").
 const DEFAULT_COLD_RUNS: u8 = 16;
@@ -116,6 +116,7 @@ impl UserConfig {
             environment: Vec::new(),
             working_directory: b"/".to_vec(),
             umask: DEFAULT_UMASK,
+            descriptor_limits: DEFAULT_DESCRIPTOR_LIMITS,
             memory_mib: DEFAULT_MEMORY_MIB,
             jit: JitMode::Auto,
             cold_runs: DEFAULT_COLD_RUNS,
@@ -137,6 +138,14 @@ impl UserConfig {
     /// own should be 0.
     pub fn umask(mut self, umask: u16) -> Self {
         self.umask = umask & 0o777;
+        self
+    }
+
+    /// The soft and the hard limit of open files that the program starts with. Every process has its
+    /// own, but most of their files are also open in this one, whose limit they share.
+    pub fn descriptor_limits(mut self, soft: u64, hard: u64) -> Self {
+        let hard = hard.min(file::MOST_DESCRIPTORS) as u32;
+        self.descriptor_limits = (soft.min(hard as u64) as u32, hard);
         self
     }
 

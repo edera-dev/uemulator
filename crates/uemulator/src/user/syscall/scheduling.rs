@@ -5,6 +5,7 @@ use super::process::usage_bytes;
 use crate::user::credentials::CAP_SYS_RESOURCE;
 use crate::user::errno::Errno;
 use crate::user::exec::CLOCK_TICKS_PER_SECOND;
+use crate::user::file::MOST_DESCRIPTORS;
 use crate::user::kernel::Kernel;
 use crate::user::memory::PAGE_BYTES;
 use crate::user::task::{
@@ -18,9 +19,6 @@ const NS_PER_TICK: u64 = NS_PER_SECOND / CLOCK_TICKS_PER_SECOND;
 const MASK_WORD_BYTES: u64 = 8;
 /// There is one vCPU.
 const PROCESSORS: u64 = 1;
-
-/// `fs.nr_open`: nobody gets more descriptors, not even root.
-const MOST_DESCRIPTORS: u64 = 1 << 20;
 
 const RUSAGE_SELF: i32 = 0;
 const RUSAGE_CHILDREN: i32 = -1;
@@ -160,11 +158,15 @@ impl Kernel {
             *limit = wanted;
             let tasks = process.tasks.iter().filter_map(|id| self.tasks.get(id));
             let own = (id == task.process).then_some(task);
-            if let Some(member) = own.into_iter().chain(tasks.map(|task| &**task)).next() {
+            // The running task is not in `tasks`.
+            for member in own.into_iter().chain(tasks.map(|task| &**task)) {
                 let limits = &mut member.address_space.lock().unwrap().limits;
                 match resource {
                     RLIMIT_DATA => limits.data = wanted.soft,
                     RLIMIT_STACK => limits.stack = wanted.soft,
+                    RLIMIT_NOFILE => {
+                        member.files.lock().unwrap().limit = wanted.soft as u32;
+                    }
                     RLIMIT_AS => limits.address_space = wanted.soft,
                     _ => {}
                 }

@@ -531,7 +531,7 @@ fn a_process_that_waits_for_a_lock_wakes_when_the_other_ends() {
         .kernel
         .open_path(b"/", b"file", O_RDWR, 0, Lookup::FOLLOW)
         .expect("there");
-    let mut files = FileTable::default();
+    let mut files = FileTable::new(fd as u32 + 1);
     files.replace(fd as u32, file, false);
     let mut other = Box::new(fixture.task.clone());
     other.id = OTHER;
@@ -588,4 +588,29 @@ fn a_pseudo_terminal_has_a_path_without_the_hosts_help() {
     assert!(fixture.with_path(ACCESS, "/dev/pts", &[0]).is_ok());
     let entries = fixture.kernel.list(b"/dev/pts").expect("a directory");
     assert!(entries.iter().any(|entry| entry.name == b"0"));
+}
+
+#[test]
+fn the_soft_limit_bounds_descriptor_numbers_and_can_be_raised() {
+    const RLIMIT_NOFILE: u64 = 7;
+    const MANY: u64 = 3000;
+    let mut fixture = Fixture::new(|host| host.add_file("/file", b""));
+    let set_limit = |fixture: &mut Fixture, soft: u64| {
+        let limits = [soft.to_le_bytes(), 4096u64.to_le_bytes()].concat();
+        fixture
+            .kernel
+            .write(&fixture.task, RESULT, &limits)
+            .expect("mapped");
+        fixture.call(SETRLIMIT, &[RLIMIT_NOFILE, RESULT])
+    };
+    let first = fixture.open("/file", RDWR).expect("below 1024");
+    assert_eq!(fixture.call(DUP2, &[first, 1024]), Err(Errno::EBADF));
+    set_limit(&mut fixture, first + 2).expect("lower");
+    assert_eq!(fixture.call(DUP, &[first]), Ok(first + 1));
+    assert_eq!(fixture.call(DUP, &[first]), Err(Errno::EMFILE));
+    set_limit(&mut fixture, MANY).expect("up to the hard limit");
+    assert_eq!(fixture.call(DUP2, &[first, MANY - 1]), Ok(MANY - 1));
+    assert_eq!(fixture.call(DUP, &[first]), Ok(first + 2));
+    fixture.call(CLOSE, &[first + 1]).expect("open");
+    assert_eq!(fixture.call(DUP, &[first]), Ok(first + 1));
 }

@@ -6,9 +6,7 @@ use super::file::{MAX_TRANSFER, MAX_VECTORS, or_wait};
 use crate::prelude::*;
 use crate::sync::Arc;
 use crate::user::errno::Errno;
-use crate::user::file::{
-    FileTable, MAX_DESCRIPTORS, O_ACCMODE, O_CLOEXEC, O_PATH, O_RDWR, O_WRONLY, OpenFile,
-};
+use crate::user::file::{FileTable, O_ACCMODE, O_CLOEXEC, O_PATH, O_RDWR, O_WRONLY, OpenFile};
 use crate::user::host::{FileAllocation, FileKind, PollEvents};
 use crate::user::kernel::Kernel;
 use crate::user::lock::{END_OF_FILE, Lock, LockFamily, LockOwner, lock_identity};
@@ -105,11 +103,11 @@ impl Kernel {
         if flags & !(O_CLOEXEC as u64) != 0 || from as u32 == to {
             return Err(Errno::EINVAL.into());
         }
-        if to >= MAX_DESCRIPTORS {
-            return Err(Errno::EBADF.into());
-        }
         let replaced = {
             let mut files = task.files.lock().unwrap();
+            if to >= files.limit {
+                return Err(Errno::EBADF.into());
+            }
             let file = files.get(from as u32)?;
             let replaced = files.get(to).ok();
             files.replace(to, file, flags != 0);

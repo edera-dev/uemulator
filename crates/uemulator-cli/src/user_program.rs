@@ -102,6 +102,11 @@ pub fn run(args: ProgramArgs) -> Result<u8, Box<dyn std::error::Error>> {
         } else {
             JitMode::Auto
         });
+    #[cfg(unix)]
+    let config = match raise_descriptor_limit() {
+        Some((soft, hard)) => config.descriptor_limits(soft, hard),
+        None => config,
+    };
     let exit = run_user_program(config).map_err(|error| {
         let reason = args
             .host()
@@ -113,6 +118,26 @@ pub fn run(args: ProgramArgs) -> Result<u8, Box<dyn std::error::Error>> {
         UserExit::Exited(status) => status,
         UserExit::Signaled(signal) => SIGNAL_EXIT_BASE + signal,
     })
+}
+
+/// The limits this process was started with, which are the program's. All the program's processes
+/// have their files open here, so the soft one goes up to the hard one if the host lets it.
+#[cfg(unix)]
+fn raise_descriptor_limit() -> Option<(u64, u64)> {
+    let mut limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limits` is a live structure of the right type.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } != 0 {
+        return None;
+    }
+    let started_with = (limits.rlim_cur, limits.rlim_max);
+    limits.rlim_cur = limits.rlim_max;
+    // macOS refuses more than OPEN_MAX, and then nothing changes.
+    // SAFETY: as above.
+    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits) };
+    Some(started_with)
 }
 
 #[cfg(test)]
