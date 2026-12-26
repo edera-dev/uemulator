@@ -19,6 +19,8 @@ use crate::user::task::{Task, Wait};
 const PIPE_DEVICE: u64 = 14;
 const PIPE_PERMISSIONS: u16 = 0o600;
 
+const PIPE_CHUNK: u64 = 128 << 10;
+
 const SPLICE_F_MOVE: u64 = 1;
 const SPLICE_F_NONBLOCK: u64 = 2;
 const SPLICE_F_MORE: u64 = 4;
@@ -34,6 +36,20 @@ fn sleep_for(files: Vec<(Arc<OpenFile>, PollEvents)>) -> SyscallEnd {
         files,
         deadline_ns: None,
     })
+}
+
+/// Writes `bytes` in as many pieces as the file wants and counts them in `moved`, up to an error
+/// or a wait. Returns whether the file took nothing, which ends the call.
+fn write_all(file: &Arc<OpenFile>, bytes: &[u8], moved: &mut u64) -> Result<bool, SyscallEnd> {
+    let mut rest = bytes;
+    loop {
+        let count = or_wait(file.write(rest), file, PollEvents::OUT)?;
+        *moved += count as u64;
+        rest = &rest[count.min(rest.len())..];
+        if rest.is_empty() || count == 0 {
+            return Ok(count == 0);
+        }
+    }
 }
 
 /// One side of a `splice`: a pipe, or a file with where in it, which came from the call's
@@ -188,16 +204,21 @@ impl Kernel {
             .iter()
             .fold(0, |sum: u64, &(_, size)| sum.saturating_add(size))
             .min(LONGEST);
+        // A sleeping write copies what it has not moved again: not much more than a pipe takes.
+        let chunk = if file.object_as::<PipeEnd>().is_some() {
+            PIPE_CHUNK
+        } else {
+            MAX_TRANSFER
+        };
         let mut moved = task.transferred;
         loop {
             let result = self
-                .gather(task, vectors, moved, (total - moved).min(MAX_TRANSFER))
+                .gather(task, vectors, moved, (total - moved).min(chunk))
                 .map_err(SyscallEnd::from)
-                .and_then(|bytes| or_wait(file.write(&bytes), &file, PollEvents::OUT));
+                .and_then(|bytes| write_all(&file, &bytes, &mut moved));
             match result {
-                Ok(count) => {
-                    moved += count as u64;
-                    if moved >= total || count == 0 {
+                Ok(is_done) => {
+                    if is_done || moved >= total {
                         return Ok(moved);
                     }
                 }
