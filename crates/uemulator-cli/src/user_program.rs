@@ -76,9 +76,16 @@ pub fn run(args: ProgramArgs) -> Result<u8, Box<dyn std::error::Error>> {
     let encoded = |argument: &OsString| argument.as_encoded_bytes().to_vec();
     arguments.extend(args.command[1..].iter().map(encoded));
     let environment = host.environment();
+    // The kernel applies the program's umask itself, and it starts with ours.
+    #[cfg(unix)]
+    // SAFETY: only this process's own umask, before any thread creates files.
+    let umask = unsafe { libc::umask(0) } as u16;
+    #[cfg(not(unix))]
+    let umask = 0o022;
     let config = UserConfig::new(Box::new(host), &path, arguments)
         .environment(environment)
         .working_directory(&directory)
+        .umask(umask)
         .memory_mib(args.memory)
         .jit(if args.no_jit {
             JitMode::Off

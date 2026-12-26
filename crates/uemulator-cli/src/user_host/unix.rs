@@ -1,22 +1,26 @@
 //! Linux and macOS.
 
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions as StdOpenOptions};
+use std::fs::{File, Permissions};
 use std::io::{self, Read, Write};
-use std::os::fd::BorrowedFd;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use uemulator::{
-    ClockKind, Errno, FileKind, HostFile, HostToken, Metadata, OpenOptions, PollEvents,
-    PollRequest, UserHost,
+    ClockKind, DirectoryEntry, Errno, FileAccess, FileAllocation, FileKind, FilesystemStatistics,
+    HostFile, Metadata, OpenOptions, PollRequest, RenameMode, SeekOrigin, UserHost,
 };
 
+use super::stream::StreamFile;
+use super::terminal::SavedTerminals;
 use super::unix_errors::errno;
 use super::unix_poll::poll;
 use super::{clock_ns, fill_random};
+use crate::user_files;
 
 /// Where people keep their files, which the program sees beside the `--sysroot`'s directories.
 #[cfg(target_vendor = "apple")]
@@ -25,43 +29,72 @@ const HOST_DIRECTORIES: &[&[u8]] = &[b"Users", b"Volumes", b"private"];
 const HOST_DIRECTORIES: &[&[u8]] = &[b"home", b"root", b"mnt", b"media", b"tmp"];
 
 pub struct StdHost {
+    tree: Arc<Tree>,
+    debug: bool,
+    started: Instant,
+    terminals: SavedTerminals,
+}
+
+/// Where the program's paths lead.
+pub(super) struct Tree {
     root: PathBuf,
     /// Paths go to the host as they are.
     is_host_root: bool,
     /// What is not in `HOST_DIRECTORIES` comes from here.
     sysroot: Option<PathBuf>,
-    debug: bool,
-    started: Instant,
 }
 
-impl StdHost {
-    pub fn new(root: Option<PathBuf>, debug: bool) -> io::Result<Self> {
-        Ok(StdHost {
-            is_host_root: root.is_none(),
-            root: root.map_or_else(|| Ok(PathBuf::from("/")), |root| root.canonicalize())?,
-            sysroot: None,
-            debug,
-            started: Instant::now(),
-        })
-    }
-
-    pub fn sysroot(mut self, directory: &Path) -> io::Result<Self> {
-        self.sysroot = Some(directory.canonicalize()?);
-        Ok(self)
-    }
-
+impl Tree {
     /// Whether the top-level directory of `relative` is the host's.
     fn is_host_path(&self, relative: &[u8]) -> bool {
         let top = relative.split(|&byte| byte == b'/').next();
         self.sysroot.is_none() || top.is_some_and(|top| HOST_DIRECTORIES.contains(&top))
     }
 
+    fn host_path(&self, path: &[u8]) -> PathBuf {
+        let relative = relative(path);
+        let root = match &self.sysroot {
+            Some(sysroot) if !self.is_host_path(relative) => sysroot,
+            _ => &self.root,
+        };
+        root.join(OsStr::from_bytes(relative))
+    }
+
+    /// The program's name for the host's `path`, if it can see it.
+    pub fn guest_path(&self, path: &Path) -> Option<Vec<u8>> {
+        let path = path.as_os_str().as_bytes();
+        (self.is_host_root && self.is_host_path(relative(path))).then(|| path.to_vec())
+    }
+}
+
+impl StdHost {
+    pub fn new(root: Option<PathBuf>, debug: bool) -> io::Result<Self> {
+        Ok(StdHost {
+            tree: Arc::new(Tree {
+                is_host_root: root.is_none(),
+                root: root.map_or_else(|| Ok(PathBuf::from("/")), |root| root.canonicalize())?,
+                sysroot: None,
+            }),
+            debug,
+            started: Instant::now(),
+            terminals: SavedTerminals::default(),
+        })
+    }
+
+    pub fn sysroot(mut self, directory: &Path) -> io::Result<Self> {
+        self.tree = Arc::new(Tree {
+            root: self.tree.root.clone(),
+            is_host_root: self.tree.is_host_root,
+            sysroot: Some(directory.canonicalize()?),
+        });
+        Ok(self)
+    }
+
     /// Where the program starts: here, unless it cannot see here.
     pub fn working_directory(&self) -> Vec<u8> {
         let directory = std::env::current_dir().ok();
         directory
-            .map(|directory| directory.as_os_str().as_bytes().to_vec())
-            .filter(|path| self.is_host_root && self.is_host_path(relative(path)))
+            .and_then(|directory| self.tree.guest_path(&directory))
             .unwrap_or_else(|| b"/".to_vec())
     }
 
@@ -74,7 +107,7 @@ impl StdHost {
         let variables = std::env::vars_os()
             .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()));
         #[cfg(target_vendor = "apple")]
-        return super::environment::from_macos(variables, self.is_host_root);
+        return super::environment::from_macos(variables, self.tree.is_host_root);
         #[cfg(not(target_vendor = "apple"))]
         variables
             .map(|(name, value)| [name.as_slice(), b"=", &value].concat())
@@ -82,12 +115,7 @@ impl StdHost {
     }
 
     fn host_path(&self, path: &[u8]) -> Result<PathBuf, Errno> {
-        let relative = relative(path);
-        let root = match &self.sysroot {
-            Some(sysroot) if !self.is_host_path(relative) => sysroot,
-            _ => &self.root,
-        };
-        Ok(root.join(OsStr::from_bytes(relative)))
+        Ok(self.tree.host_path(path))
     }
 }
 
@@ -106,28 +134,25 @@ impl UserHost for StdHost {
     }
 
     fn standard_stream(&mut self, number: u32) -> Option<Box<dyn HostFile>> {
-        Some(Box::new(StandardStream { number }))
+        Some(Box::new(StreamFile::standard(
+            number,
+            self.tree.clone(),
+            self.terminals.clone(),
+        )))
     }
 
     fn open(&mut self, path: &[u8], options: &OpenOptions) -> Result<Box<dyn HostFile>, Errno> {
-        let path = self.host_path(path)?;
-        let mut open = StdOpenOptions::new();
-        open.read(options.read || !options.write)
-            .write(options.write)
-            .truncate(options.truncate && options.write)
-            .create(options.create && options.write)
-            .create_new(options.create && options.write && options.exclusive);
-        let mut flags = 0;
-        if options.directory {
-            flags |= libc::O_DIRECTORY;
+        let file = user_files::open(&self.host_path(path)?, options).map_err(errno)?;
+        let kind = file.metadata().map_err(errno)?.file_type();
+        if !kind.is_file() && !kind.is_dir() {
+            let stream = StreamFile::owned(file, self.tree.clone(), self.terminals.clone());
+            return Ok(Box::new(stream));
         }
-        if options.no_follow {
-            flags |= libc::O_NOFOLLOW;
-        }
-        open.mode(options.permissions as u32).custom_flags(flags);
-        let file = open.open(path).map_err(errno)?;
-        let seekable = file.metadata().map_err(errno)?.is_file();
-        Ok(Box::new(DiskFile { file, seekable }))
+        Ok(Box::new(DiskFile {
+            file,
+            seekable: kind.is_file(),
+            tree: self.tree.clone(),
+        }))
     }
 
     fn metadata(&mut self, path: &[u8], follow: bool) -> Result<Metadata, Errno> {
@@ -143,6 +168,66 @@ impl UserHost for StdHost {
     fn read_link(&mut self, path: &[u8]) -> Result<Vec<u8>, Errno> {
         let target = std::fs::read_link(self.host_path(path)?).map_err(errno)?;
         Ok(target.as_os_str().as_encoded_bytes().to_vec())
+    }
+
+    fn read_directory(&mut self, path: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
+        user_files::read_directory(&self.host_path(path)?).map_err(errno)
+    }
+    fn create_directory(&mut self, path: &[u8], permissions: u16) -> Result<(), Errno> {
+        user_files::create_directory(&self.host_path(path)?, permissions).map_err(errno)
+    }
+    fn create_special(
+        &mut self,
+        path: &[u8],
+        kind: FileKind,
+        permissions: u16,
+        device: u64,
+    ) -> Result<(), Errno> {
+        user_files::create_special(&self.host_path(path)?, kind, permissions, device).map_err(errno)
+    }
+    fn remove_directory(&mut self, path: &[u8]) -> Result<(), Errno> {
+        std::fs::remove_dir(self.host_path(path)?).map_err(errno)
+    }
+    fn remove_file(&mut self, path: &[u8]) -> Result<(), Errno> {
+        std::fs::remove_file(self.host_path(path)?).map_err(errno)
+    }
+    fn rename(&mut self, from: &[u8], to: &[u8], mode: RenameMode) -> Result<(), Errno> {
+        user_files::rename(&self.host_path(from)?, &self.host_path(to)?, mode).map_err(errno)
+    }
+    fn link(&mut self, from: &[u8], to: &[u8]) -> Result<(), Errno> {
+        std::fs::hard_link(self.host_path(from)?, self.host_path(to)?).map_err(errno)
+    }
+    fn create_symlink(&mut self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
+        std::os::unix::fs::symlink(OsStr::from_bytes(target), self.host_path(path)?).map_err(errno)
+    }
+    fn set_permissions(&mut self, path: &[u8], permissions: u16) -> Result<(), Errno> {
+        user_files::set_permissions(&self.host_path(path)?, permissions).map_err(errno)
+    }
+    fn set_owner(
+        &mut self,
+        path: &[u8],
+        user: Option<u32>,
+        group: Option<u32>,
+    ) -> Result<(), Errno> {
+        std::os::unix::fs::lchown(self.host_path(path)?, user, group).map_err(errno)
+    }
+    fn set_times(
+        &mut self,
+        path: &[u8],
+        accessed: Option<i64>,
+        modified: Option<i64>,
+    ) -> Result<(), Errno> {
+        user_files::set_times(&self.host_path(path)?, accessed, modified).map_err(errno)
+    }
+    fn check_access(&mut self, path: &[u8], access: FileAccess) -> Result<(), Errno> {
+        user_files::check_access(&self.host_path(path)?, access).map_err(errno)
+    }
+    fn statistics(&mut self, path: &[u8]) -> Result<FilesystemStatistics, Errno> {
+        user_files::statistics(&self.host_path(path)?).map_err(errno)
+    }
+    fn sync(&mut self) {
+        // SAFETY: no arguments.
+        unsafe { libc::sync() };
     }
 
     fn wait(&mut self, requests: &[PollRequest], timeout_ns: Option<u64>) {
@@ -163,6 +248,7 @@ impl UserHost for StdHost {
 struct DiskFile {
     file: File,
     seekable: bool,
+    tree: Arc<Tree>,
 }
 
 impl HostFile for DiskFile {
@@ -190,86 +276,53 @@ impl HostFile for DiskFile {
     fn sync(&self) -> Result<(), Errno> {
         self.file.sync_all().map_err(errno)
     }
-}
-
-struct StandardStream {
-    number: u32,
-}
-
-impl StandardStream {
-    /// Readiness of this moment. The descriptor itself stays blocking: other programs share it.
-    fn ready(&self) -> PollEvents {
-        let wanted = PollEvents::IN | PollEvents::OUT;
-        let mut entry = [(self.number as libc::c_int, wanted)];
-        poll(&mut entry, Some(Duration::ZERO));
-        entry[0].1
+    fn seek(&self, offset: i64, from: SeekOrigin) -> Result<u64, Errno> {
+        user_files::seek(self.file.as_raw_fd(), offset, from).map_err(errno)
     }
-}
-
-impl HostFile for StandardStream {
-    fn read(&self, buffer: &mut [u8]) -> Result<usize, Errno> {
-        if !self
-            .ready()
-            .intersects(PollEvents::IN | PollEvents::HUP | PollEvents::ERR)
-        {
-            return Err(Errno::EAGAIN);
+    fn find_extent(&self, offset: u64, hole: bool) -> Result<u64, Errno> {
+        user_files::find_extent(&self.file, offset, hole).map_err(errno)
+    }
+    fn allocate(&self, how: FileAllocation, offset: u64, length: u64) -> Result<(), Errno> {
+        if let Some(result) = user_files::allocate(&self.file, how, offset, length) {
+            return result.map_err(errno);
         }
-        // `std`'s stdin buffers, which would make `ready` lie.
-        // SAFETY: `buffer` is writable for its length.
-        let count = unsafe {
-            libc::read(
-                self.number as libc::c_int,
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-            )
-        };
-        usize::try_from(count).map_err(|_| errno(io::Error::last_os_error()))
-    }
-    fn write(&self, bytes: &[u8]) -> Result<usize, Errno> {
-        let result = match self.number {
-            2 => io::stderr().write(bytes),
-            _ => {
-                let mut stdout = io::stdout();
-                stdout
-                    .write(bytes)
-                    .and_then(|count| stdout.flush().map(|()| count))
+        match how {
+            FileAllocation::Reserve if offset + length > self.metadata()?.size => {
+                self.set_size(offset + length)
             }
-        };
-        result.map_err(errno)
+            FileAllocation::Reserve | FileAllocation::ReserveKeepingSize => Ok(()),
+            _ => Err(Errno::EOPNOTSUPP),
+        }
     }
-    fn metadata(&self) -> Result<Metadata, Errno> {
-        // SAFETY: descriptors 0 to 2 stay open for the whole run.
-        let descriptor = unsafe { BorrowedFd::borrow_raw(self.number as libc::c_int) };
-        let file = File::from(descriptor.try_clone_to_owned().map_err(errno)?);
-        Ok(convert_metadata(&file.metadata().map_err(errno)?))
+    fn set_permissions(&self, permissions: u16) -> Result<(), Errno> {
+        let permissions = Permissions::from_mode(permissions as u32);
+        self.file.set_permissions(permissions).map_err(errno)
     }
-    fn poll(&self) -> PollEvents {
-        self.ready()
+    fn set_owner(&self, user: Option<u32>, group: Option<u32>) -> Result<(), Errno> {
+        std::os::unix::fs::fchown(&self.file, user, group).map_err(errno)
     }
-    fn token(&self) -> Option<HostToken> {
-        Some(HostToken(self.number as u64))
+    fn set_times(&self, accessed: Option<i64>, modified: Option<i64>) -> Result<(), Errno> {
+        user_files::set_file_times(&self.file, accessed, modified).map_err(errno)
+    }
+    fn statistics(&self) -> Result<FilesystemStatistics, Errno> {
+        user_files::file_statistics(&self.file).map_err(errno)
+    }
+    fn reopen(&self, options: &OpenOptions) -> Result<Box<dyn HostFile>, Errno> {
+        Ok(Box::new(DiskFile {
+            file: user_files::reopen(&self.file, options).map_err(errno)?,
+            seekable: self.seekable,
+            tree: self.tree.clone(),
+        }))
+    }
+    fn link_to(&self, path: &[u8]) -> Result<(), Errno> {
+        user_files::link_to(&self.file, &self.tree.host_path(path)).map_err(errno)
     }
 }
 
-fn convert_metadata(metadata: &std::fs::Metadata) -> Metadata {
+pub(super) fn convert_metadata(metadata: &std::fs::Metadata) -> Metadata {
     const NS_PER_SECOND: i64 = 1_000_000_000;
-    let kind = metadata.file_type();
     Metadata {
-        kind: if kind.is_dir() {
-            FileKind::Directory
-        } else if kind.is_symlink() {
-            FileKind::Symlink
-        } else if kind.is_char_device() {
-            FileKind::CharacterDevice
-        } else if kind.is_block_device() {
-            FileKind::BlockDevice
-        } else if kind.is_fifo() {
-            FileKind::Fifo
-        } else if kind.is_socket() {
-            FileKind::Socket
-        } else {
-            FileKind::Regular
-        },
+        kind: user_files::file_kind(metadata.file_type()),
         permissions: metadata.mode() as u16 & 0o7777,
         device: linux_device(metadata.dev()),
         inode: metadata.ino(),
@@ -282,6 +335,11 @@ fn convert_metadata(metadata: &std::fs::Metadata) -> Metadata {
         accessed_ns: metadata.atime() * NS_PER_SECOND + metadata.atime_nsec(),
         modified_ns: metadata.mtime() * NS_PER_SECOND + metadata.mtime_nsec(),
         changed_ns: metadata.ctime() * NS_PER_SECOND + metadata.ctime_nsec(),
+        created_ns: metadata
+            .created()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|time| time.as_nanos() as i64),
     }
 }
 
@@ -308,7 +366,7 @@ mod tests {
             .unwrap()
             .sysroot(&directory)
             .unwrap();
-        let path = |path: &[u8]| host.host_path(path).unwrap();
+        let path = |path: &[u8]| host.tree.host_path(path);
         assert_eq!(path(b"/lib64/ld.so"), directory.join("lib64/ld.so"));
         assert_eq!(path(b"/"), directory);
         let top = String::from_utf8(HOST_DIRECTORIES[0].to_vec()).unwrap();

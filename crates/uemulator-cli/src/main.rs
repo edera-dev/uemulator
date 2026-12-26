@@ -14,6 +14,8 @@ mod run;
 mod term;
 #[cfg(test)]
 mod test_support;
+#[cfg(unix)]
+mod user_files;
 mod user_host;
 mod user_program;
 mod user_program_check;
