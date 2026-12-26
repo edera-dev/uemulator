@@ -46,7 +46,7 @@ const REGISTER_SYSTEM: u64 = 0x0013 << 16;
 /// A register of `struct kvm_regs`, by its index in 64-bit words (the identifier counts 32-bit
 /// ones): x0 to x30, sp, pc, pstate, SP_EL1.
 const fn core_register(word: u64) -> u64 {
-    REGISTER_ARM64_U64 | REGISTER_CORE | word * 2
+    REGISTER_ARM64_U64 | REGISTER_CORE | (word * 2)
 }
 const PC: u64 = core_register(32);
 const PSTATE: u64 = core_register(33);

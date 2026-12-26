@@ -1132,7 +1132,7 @@ pub(crate) struct Cpu {
     /// (`cpu/host_mmu.rs`).
     #[cfg(host_mmu)]
     #[snapshot(skip)]
-    pub host_mmu: Option<Box<crate::jit::host_mmu::HostMmu>>,
+    pub host_mmu: Option<crate::jit::host_mmu::VcpuVm>,
     #[cfg(host_mmu)]
     #[snapshot(skip)]
     pub host_mmu_view: host_mmu::HostMmuView,

@@ -32,7 +32,7 @@ fn guest(leaf: u64) -> (Harness, PageTables) {
     let mut h = Harness::new(&[HLT]);
     let mut tables = PageTables::new(&mut h.cpu);
     tables.map(&mut h.cpu, VA, PA, &[FULL, FULL, FULL, leaf]);
-    h.cpu.host_mmu = Some(Box::new(HostMmu::without_vm(RAM_PHYSICAL)));
+    h.cpu.host_mmu = Some(HostMmu::without_vm(RAM_PHYSICAL).into());
     set_cpl(&mut h.cpu, USER_CPL);
     (h, tables)
 }

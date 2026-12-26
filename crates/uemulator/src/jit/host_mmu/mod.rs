@@ -700,6 +700,21 @@ impl HostMmu {
     }
 }
 
+/// A vCPU's `HostMmu` as its `Cpu` owns it.
+#[cfg(not(test))]
+pub(crate) type VcpuVm = Box<HostMmu>;
+#[cfg(test)]
+pub(crate) use tests::VcpuVm;
+
+/// `HostMmu::new` for a `Cpu`. On the vCPU's thread.
+pub(crate) fn for_vcpu() -> Result<VcpuVm, Unavailable> {
+    #[cfg(test)]
+    if let Some(vm) = VcpuVm::used() {
+        return Ok(vm);
+    }
+    HostMmu::new().map(VcpuVm::from)
+}
+
 /// What a region is, so that `set_regions` can tell a changed one from a new one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostMemory {

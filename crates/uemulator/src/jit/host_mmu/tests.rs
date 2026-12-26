@@ -4,6 +4,59 @@
 
 use super::*;
 
+std::thread_local! {
+    /// The VM of a `Cpu` that is gone, for this thread's next. A differential test makes hundreds
+    /// of vCPUs one after the other, and a VM takes longer than most of what they run.
+    static USED: core::cell::RefCell<Option<Box<HostMmu>>> = const { core::cell::RefCell::new(None) };
+}
+
+/// `Box<HostMmu>`, but its VM is kept for the next one on this thread. `None` only while it drops.
+pub(crate) struct VcpuVm(Option<Box<HostMmu>>);
+
+impl VcpuVm {
+    pub fn used() -> Option<VcpuVm> {
+        let vm = USED.with(|used| used.borrow_mut().take())?;
+        Some(VcpuVm(Some(vm)))
+    }
+}
+
+impl From<HostMmu> for VcpuVm {
+    fn from(vm: HostMmu) -> VcpuVm {
+        VcpuVm(Some(Box::new(vm)))
+    }
+}
+
+impl core::ops::Deref for VcpuVm {
+    type Target = HostMmu;
+
+    fn deref(&self) -> &HostMmu {
+        self.0.as_ref().unwrap()
+    }
+}
+
+impl core::ops::DerefMut for VcpuVm {
+    fn deref_mut(&mut self) -> &mut HostMmu {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for VcpuVm {
+    fn drop(&mut self) {
+        let mut vm = self.0.take().unwrap();
+        // After a panic it may be in the middle of a run.
+        if vm.platform.is_none() || std::thread::panicking() {
+            return;
+        }
+        vm.tables.clear_guest();
+        // The memory of the `Cpu` it belonged to goes away.
+        if vm.set_regions(&[]).is_ok() {
+            vm.take_counts();
+            // The thread may be ending, and its variables with it.
+            let _ = USED.try_with(|used| *used.borrow_mut() = Some(vm));
+        }
+    }
+}
+
 /// A VM for a test, or `None` after saying why not.
 pub(crate) fn vm_or_skip() -> Option<HostMmu> {
     match HostMmu::new() {
@@ -242,10 +295,6 @@ mod x64 {
         }
     }
 }
-
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-#[path = "run_tests.rs"]
-mod run;
 
 #[cfg(target_arch = "aarch64")]
 mod a64 {
@@ -561,6 +610,10 @@ mod a64 {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "run_tests.rs"]
+mod run;
 
 #[test]
 fn pieces_are_rounded_out_and_merged_with_the_rights_of_both() {
