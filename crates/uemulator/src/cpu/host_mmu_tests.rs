@@ -338,7 +338,7 @@ mod in_the_vm {
             return;
         };
         let mut tables = PageTables::new(&mut h.cpu);
-        for region in 0..8 {
+        for region in 0..HARNESS_END / TWO_MIB {
             let address = region * TWO_MIB;
             tables.map(&mut h.cpu, address, address, &[FULL, FULL, FULL]);
         }
