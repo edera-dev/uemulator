@@ -269,7 +269,7 @@ impl Call {
 const REPEATED_FAULTS: u32 = 3;
 
 /// Page-aligned zeroed host memory, which costs nothing until it is touched.
-struct Memory {
+pub(crate) struct Memory {
     allocation: *mut u8,
     layout: core::alloc::Layout,
     base: *mut u8,
@@ -396,8 +396,7 @@ impl HostMmu {
         let block_place = place(&block, monitor::BLOCK_BYTES, true)?;
         let mut tables = Tables::new(table_memory, table_place.physical);
         // SAFETY: the block has that size, and is zeroed.
-        let monitor =
-            unsafe { monitor::build(block.base(), block_place.physical, &mut tables) }?;
+        let monitor = unsafe { monitor::build(block.base(), block_place.physical, &mut tables) }?;
         tables.take_flush();
         let mut platform = <platform::Platform as Platform>::new(&monitor.state)?;
         platform.map(&table_place)?;
@@ -662,3 +661,6 @@ mod shim {
         unimplemented!()
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;
