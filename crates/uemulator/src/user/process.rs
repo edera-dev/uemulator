@@ -141,6 +141,8 @@ impl Kernel {
         child.wait = None;
         child.resumed = None;
         child.sleep_deadline_ns = None;
+        child.transferred = 0;
+        child.opened_fifo = None;
         child.clear_child_tid = if has(CLONE_CHILD_CLEARTID) {
             request.child_tid
         } else {

@@ -1,5 +1,6 @@
 //! Descriptors, reading and writing, and paths.
 
+use super::pipe::pipe_end;
 use super::{SyscallEnd, SyscallResult};
 #[cfg(freestanding)]
 use crate::prelude::*;
@@ -19,7 +20,7 @@ pub(super) const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_EMPTY_PATH: u64 = 0x1000;
 pub(super) const MAX_PATH: usize = 4095;
 /// The most one read or write moves; Linux stops at 2 GiB, and callers handle short counts.
-const MAX_TRANSFER: u64 = 1 << 20;
+pub(super) const MAX_TRANSFER: u64 = 1 << 20;
 const MAX_VECTORS: u64 = 1024;
 const VECTOR_BYTES: u64 = 16;
 const STAT_BYTES: usize = 144;
@@ -36,6 +37,8 @@ const F_SETFD: u64 = 2;
 const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
 const F_DUPFD_CLOEXEC: u64 = 1030;
+const F_SETPIPE_SZ: u64 = 1031;
+const F_GETPIPE_SZ: u64 = 1032;
 const FD_CLOEXEC: u64 = 1;
 
 impl Kernel {
@@ -43,30 +46,42 @@ impl Kernel {
         task.files.lock().unwrap().get(descriptor as u32)
     }
 
-    pub(super) fn sys_read(&mut self, task: &Task, fd: u64, at: u64, size: u64) -> SyscallResult {
+    pub(super) fn sys_read(
+        &mut self,
+        task: &mut Task,
+        fd: u64,
+        at: u64,
+        size: u64,
+    ) -> SyscallResult {
         let file = self.file(task, fd)?;
         self.read_file(task, &file, at, size)
     }
 
     fn read_file(
         &mut self,
-        task: &Task,
+        task: &mut Task,
         file: &Arc<OpenFile>,
         at: u64,
         size: u64,
     ) -> SyscallResult {
         let mut buffer = vec![0; size.min(MAX_TRANSFER) as usize];
-        let count = or_wait(file.read(&mut buffer), file, PollEvents::IN)?;
+        let result = match file.read(&mut buffer) {
+            Err(Errno::EAGAIN) => self.read_raw_terminal(task, file)?,
+            other => other,
+        };
+        let count = or_wait(result, file, PollEvents::IN)?;
         self.write(task, at, &buffer[..count])?;
         Ok(count as u64)
     }
 
-    pub(super) fn sys_write(&mut self, task: &Task, fd: u64, at: u64, size: u64) -> SyscallResult {
-        let file = self.file(task, fd)?;
-        let mut buffer = vec![0; size.min(MAX_TRANSFER) as usize];
-        self.read(task, at, &mut buffer)?;
-        // TODO(signals): SIGPIPE with EPIPE.
-        Ok(or_wait(file.write(&buffer), &file, PollEvents::OUT)? as u64)
+    pub(super) fn sys_write(
+        &mut self,
+        task: &mut Task,
+        fd: u64,
+        at: u64,
+        size: u64,
+    ) -> SyscallResult {
+        self.write_vectors(task, fd, &[(at, size)])
     }
 
     pub(super) fn sys_pread64(
@@ -98,7 +113,12 @@ impl Kernel {
         Ok(file.object.write_at(&buffer, offset)? as u64)
     }
 
-    fn vectors(&mut self, task: &Task, at: u64, count: u64) -> Result<Vec<(u64, u64)>, Errno> {
+    pub(super) fn vectors(
+        &mut self,
+        task: &Task,
+        at: u64,
+        count: u64,
+    ) -> Result<Vec<(u64, u64)>, Errno> {
         if count > MAX_VECTORS {
             return Err(Errno::EINVAL);
         }
@@ -139,7 +159,13 @@ impl Kernel {
         Ok(total)
     }
 
-    pub(super) fn sys_readv(&mut self, task: &Task, fd: u64, at: u64, count: u64) -> SyscallResult {
+    pub(super) fn sys_readv(
+        &mut self,
+        task: &mut Task,
+        fd: u64,
+        at: u64,
+        count: u64,
+    ) -> SyscallResult {
         let vectors = self.vectors(task, at, count)?;
         self.for_vectors(vectors, |kernel, at, size| {
             kernel.sys_read(task, fd, at, size)
@@ -148,15 +174,13 @@ impl Kernel {
 
     pub(super) fn sys_writev(
         &mut self,
-        task: &Task,
+        task: &mut Task,
         fd: u64,
         at: u64,
         count: u64,
     ) -> SyscallResult {
         let vectors = self.vectors(task, at, count)?;
-        self.for_vectors(vectors, |kernel, at, size| {
-            kernel.sys_write(task, fd, at, size)
-        })
+        self.write_vectors(task, fd, &vectors)
     }
 
     /// The absolute path that `path` names from the directory `directory`.
@@ -185,7 +209,7 @@ impl Kernel {
 
     pub(super) fn sys_openat(
         &mut self,
-        task: &Task,
+        task: &mut Task,
         directory: u64,
         path: u64,
         flags: u64,
@@ -206,6 +230,10 @@ impl Kernel {
             no_follow: flags & O_NOFOLLOW != 0,
             permissions: permissions as u16 & 0o7777 & !umask,
         };
+        let special = self.open_terminal(task, &path, flags);
+        if let Some(result) = special.or_else(|| self.open_fifo(task, &path, flags)) {
+            return result;
+        }
         let object = Box::new(self.host.open(&path, &options)?);
         let file = OpenFile::new(object, &path, flags & (O_ACCMODE | O_APPEND | O_NONBLOCK));
         let mut files = task.files.lock().unwrap();
@@ -236,9 +264,12 @@ impl Kernel {
             return self.sys_fstat(task, directory, at);
         }
         let path = self.absolute_path(task, directory, &path)?;
-        let metadata = self
-            .host
-            .metadata(&path, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+        let metadata = match self.terminal_metadata(&path) {
+            Some(metadata) => metadata?,
+            None => self
+                .host
+                .metadata(&path, flags & AT_SYMLINK_NOFOLLOW == 0)?,
+        };
         self.write(task, at, &stat_bytes(&metadata))?;
         Ok(0)
     }
@@ -309,6 +340,8 @@ impl Kernel {
             F_DUPFD | F_DUPFD_CLOEXEC => {
                 files.insert(file, command == F_DUPFD_CLOEXEC, argument as u32)? as u64
             }
+            F_SETPIPE_SZ => pipe_end(&file)?.set_capacity(argument)? as u64,
+            F_GETPIPE_SZ => pipe_end(&file)?.capacity() as u64,
             _ => return Err(Errno::EINVAL.into()),
         })
     }
@@ -322,18 +355,6 @@ impl Kernel {
         self.write(task, at, &path)?;
         Ok(path.len() as u64)
     }
-
-    /// TODO(terminal)
-    pub(super) fn sys_ioctl(
-        &mut self,
-        task: &Task,
-        fd: u64,
-        _request: u64,
-        _argument: u64,
-    ) -> SyscallResult {
-        self.file(task, fd)?;
-        Err(Errno::ENOTTY.into())
-    }
 }
 
 /// Turns EAGAIN on a blocking descriptor into a wait for `events`.
@@ -342,6 +363,7 @@ pub(super) fn or_wait<T>(
     file: &Arc<OpenFile>,
     events: PollEvents,
 ) -> Result<T, SyscallEnd> {
+    file.transfers.notify(events);
     match result {
         Err(Errno::EAGAIN) if !file.is_nonblocking() => Err(SyscallEnd::Sleep(Wait {
             files: vec![(file.clone(), events)],
@@ -361,6 +383,7 @@ pub(super) fn mode_of(metadata: &Metadata) -> u32 {
         FileKind::Regular => 0o100000,
         FileKind::Symlink => 0o120000,
         FileKind::Socket => 0o140000,
+        FileKind::Anonymous => 0,
     };
     kind | metadata.permissions as u32
 }

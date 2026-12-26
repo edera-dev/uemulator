@@ -14,7 +14,9 @@ pub(crate) mod address_space;
 pub(crate) mod context;
 pub(crate) mod credentials;
 pub(crate) mod elf;
+pub(crate) mod epoll;
 pub(crate) mod errno;
+pub(crate) mod event_files;
 pub(crate) mod exec;
 pub(crate) mod file;
 pub(crate) mod futex;
@@ -22,7 +24,10 @@ pub mod host;
 pub(crate) mod kernel;
 pub(crate) mod memory;
 pub(crate) mod pidfd;
+pub(crate) mod pipe;
 pub(crate) mod process;
+#[cfg(test)]
+mod process_tests;
 pub(crate) mod signal;
 pub(crate) mod signal_frame;
 #[cfg(test)]
@@ -30,11 +35,14 @@ mod signal_tests;
 pub(crate) mod signalfd;
 pub(crate) mod syscall;
 pub(crate) mod task;
+pub(crate) mod terminal;
+pub mod termios;
 #[cfg(test)]
 pub(crate) mod testkit;
 #[cfg(test)]
 mod tests;
 pub(crate) mod timer;
+pub(crate) mod wait_queue;
 
 #[cfg(freestanding)]
 use crate::prelude::*;
@@ -43,7 +51,7 @@ use crate::{Error, JitMode};
 pub use errno::Errno;
 pub use host::{
     ClockKind, FileKind, HostFile, HostToken, Identity, Metadata, OpenOptions, PollEvents,
-    PollRequest, UserHost,
+    PollRequest, Terminal, TerminalChange, Termios, UserHost, WindowSize,
 };
 
 /// How the program ended.

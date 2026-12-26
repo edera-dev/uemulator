@@ -653,7 +653,7 @@ impl Kernel {
     }
 
     fn send_to_group_of_terminal(&mut self, info: SignalInfo) -> Result<(), Errno> {
-        self.send_to_group(self.foreground_group, info)
+        self.send_to_group(self.terminals.host.foreground, info)
             .or_else(|_| self.send_to_process(FIRST_PROCESS, info))
     }
 
@@ -784,6 +784,10 @@ impl Kernel {
         task.sleep_deadline_ns = None;
         // Now: what wakes a futex must not find it while the handler runs.
         self.leave_futex(task);
+        let transferred = core::mem::take(&mut task.transferred);
+        if transferred != 0 {
+            return self.return_from_call(transferred);
+        }
         let gpr = &self.memory.cpu.gpr;
         let call = gpr[RAX];
         // The deadline is gone with the call, so what has one cannot start over.
