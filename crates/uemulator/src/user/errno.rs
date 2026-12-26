@@ -4,6 +4,13 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Errno(pub i32);
 
+impl Errno {
+    /// What `rax` holds after a system call that failed with it.
+    pub(crate) fn as_return_value(self) -> u64 {
+        -(self.0 as i64) as u64
+    }
+}
+
 macro_rules! errno {
     ($($name:ident = $value:expr),* $(,)?) => {
         #[allow(dead_code)]

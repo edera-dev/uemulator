@@ -63,7 +63,7 @@ pub(super) enum IdKind {
 }
 
 impl Kernel {
-    fn process_of(&self, task: &Task, id: u64) -> Result<(TaskId, &Process), Errno> {
+    fn process_or_own(&self, task: &Task, id: u64) -> Result<(TaskId, &Process), Errno> {
         let id = if id as u32 == 0 {
             task.process
         } else {
@@ -74,19 +74,19 @@ impl Kernel {
     }
 
     pub(super) fn sys_getpgid(&mut self, task: &Task, id: u64) -> SyscallResult {
-        Ok(self.process_of(task, id)?.1.group as u64)
+        Ok(self.process_or_own(task, id)?.1.group as u64)
     }
 
     pub(super) fn sys_getsid(&mut self, task: &Task, id: u64) -> SyscallResult {
-        Ok(self.process_of(task, id)?.1.session as u64)
+        Ok(self.process_or_own(task, id)?.1.session as u64)
     }
 
     pub(super) fn sys_setpgid(&mut self, task: &Task, id: u64, group: u64) -> SyscallResult {
         if (group as i32) < 0 {
             return Err(Errno::EINVAL.into());
         }
-        let (id, process) = self.process_of(task, id)?;
-        let (_, own) = self.process_of(task, 0)?;
+        let (id, process) = self.process_or_own(task, id)?;
+        let (_, own) = self.process_or_own(task, 0)?;
         if id != task.process {
             if process.parent != task.process {
                 return Err(Errno::ESRCH.into());

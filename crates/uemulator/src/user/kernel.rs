@@ -3,7 +3,7 @@
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use core::time::Duration;
 
-use super::address_space::{Access, AccessFault};
+use super::address_space::{Access, AccessFault, USER_END};
 use super::context::{Context, SYSCALL_INSTRUCTION};
 use super::credentials::Credentials;
 use super::errno::Errno;
@@ -14,13 +14,15 @@ use super::host::{ClockKind, PollEvents, PollRequest, UserHost};
 use super::memory::Memory;
 use super::process::{FIRST_PROCESS, INIT};
 use super::signal::{
-    FaultSignal, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGTRAP, SignalHandlers, SignalSet,
+    FaultSignal, SI_KERNEL, SIG_IGN, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGNAL_COUNT, SIGSEGV,
+    SIGTRAP, SignalHandlers, SignalSet, TaskSignals, Trap,
 };
 use super::syscall::{self, SyscallEnd};
 use super::task::{
     Filesystem, Process, Resumed, Scheduling, Shared, Task, TaskId, Usage, Wait, shared, task_name,
 };
 use super::{UserConfig, UserExit};
+use crate::cpu::flags::TF;
 use crate::cpu::{Cpu, Exception};
 #[cfg(freestanding)]
 use crate::prelude::*;
@@ -36,35 +38,60 @@ const DEFAULT_UMASK: u16 = 0o022;
 /// Longest sleep on the host with nothing to wake for, so a lost wake-up is a delay and not a hang.
 const LONGEST_SLEEP_NS: u64 = Duration::from_secs(1).as_nanos() as u64;
 
-const RAX: usize = 0;
-const RCX: usize = 1;
-const RDX: usize = 2;
-const RSI: usize = 6;
-const RDI: usize = 7;
-const R8: usize = 8;
-const R9: usize = 9;
-const R10: usize = 10;
-const R11: usize = 11;
+pub(super) const RAX: usize = 0;
+pub(super) const RCX: usize = 1;
+pub(super) const RDX: usize = 2;
+pub(super) const RSI: usize = 6;
+pub(super) const RDI: usize = 7;
+pub(super) const R8: usize = 8;
+pub(super) const R9: usize = 9;
+pub(super) const R10: usize = 10;
+pub(super) const R11: usize = 11;
 
 const VECTOR_DIVIDE: u8 = 0;
 const VECTOR_DEBUG: u8 = 1;
 const VECTOR_BREAKPOINT: u8 = 3;
+const VECTOR_OVERFLOW: u8 = 4;
 const VECTOR_INVALID_OPCODE: u8 = 6;
+const VECTOR_STACK: u8 = 12;
+const VECTOR_GENERAL_PROTECTION: u8 = 13;
 const VECTOR_PAGE_FAULT: u8 = 14;
 const VECTOR_X87: u8 = 16;
 const VECTOR_ALIGNMENT: u8 = 17;
 const VECTOR_SIMD: u8 = 19;
+const PAGE_FAULT_PROTECTION: u32 = 1 << 0;
 const PAGE_FAULT_WRITE: u32 = 1 << 1;
 const PAGE_FAULT_FETCH: u32 = 1 << 4;
 
 const SEGV_MAPERR: i32 = 1;
 const SEGV_ACCERR: i32 = 2;
+const BUS_ADRALN: i32 = 1;
 const BUS_ADRERR: i32 = 2;
-/// `si_code` of a signal the kernel sent without saying more.
-const SI_KERNEL: i32 = 0x80;
+const ILL_ILLOPN: i32 = 2;
+const TRAP_BRKPT: i32 = 1;
+const TRAP_TRACE: i32 = 2;
+const FPE_INTDIV: i32 = 1;
+/// By the exception bits of the x87 status word and MXCSR, which are the same six; the first that
+/// applies, as in Linux's `fpu__exception_code`. A denormal operand counts as an underflow.
+const FPE_CODES: [(u16, i32); 5] = [
+    (1 << 0, 7),
+    (1 << 2, 3),
+    (1 << 3, 4),
+    ((1 << 4) | (1 << 1), 5),
+    (1 << 5, 6),
+];
+/// MXCSR's masks are this far above its flags.
+const MXCSR_MASK_SHIFT: u32 = 7;
+
+fn fpe_code(exceptions: u16) -> i32 {
+    FPE_CODES
+        .iter()
+        .find(|(bits, _)| exceptions & bits != 0)
+        .map_or(SI_KERNEL, |&(_, code)| code)
+}
 
 /// How a task's turn ended.
-enum Turn {
+pub(crate) enum Turn {
     /// Its time is up; it goes to the back of the queue.
     Preempted,
     Blocked(Wait),
@@ -79,7 +106,7 @@ pub(crate) struct Kernel {
     /// Zombies included.
     pub processes: BTreeMap<TaskId, Process>,
     /// Tasks that can run, next first. Some may be gone.
-    ready: VecDeque<TaskId>,
+    pub(super) ready: VecDeque<TaskId>,
     /// `Wait::deadline_ns` of every sleeping task that has one.
     timers: BTreeSet<(u64, TaskId)>,
     /// Sleeping tasks with `Wait::files`.
@@ -93,6 +120,8 @@ pub(crate) struct Kernel {
     /// Ids have come round, so one may be in use.
     pub ids_wrapped: bool,
     pub futexes: FutexTable,
+    /// The process group that has the terminal. TODO(terminal): `TIOCSPGRP` sets it.
+    pub foreground_group: TaskId,
     /// Set when the first process has ended.
     pub exit: Option<UserExit>,
 }
@@ -130,6 +159,7 @@ impl Kernel {
             next_id: FIRST_PROCESS + 1,
             ids_wrapped: false,
             futexes: FutexTable::default(),
+            foreground_group: FIRST_PROCESS,
             exit: None,
         };
         let credentials = Credentials::new(kernel.host.identity());
@@ -152,8 +182,15 @@ impl Kernel {
                 files.replace(number, OpenFile::new(Box::new(stream), b"", O_RDWR), false);
             }
         }
+        let mut signal_handlers = SignalHandlers::default();
+        let ignored = SignalSet(kernel.host.ignored_signals());
+        for number in 1..=SIGNAL_COUNT as u8 {
+            if ignored.contains(number) {
+                signal_handlers.action_mut(number).handler = SIG_IGN;
+            }
+        }
         let name = task_name(&config.path);
-        let signal_handlers = shared(SignalHandlers::default());
+        let signal_handlers = shared(signal_handlers);
         let mut process = Process::new(FIRST_PROCESS, INIT, signal_handlers.clone());
         process.name = name.clone();
         process.executable = image.executable;
@@ -172,7 +209,7 @@ impl Kernel {
             }),
             signal_handlers,
             blocked_signals: SignalSet::default(),
-            pending_signals: SignalSet::default(),
+            signals: TaskSignals::default(),
             wait: None,
             resumed: None,
             sleep_deadline_ns: None,
@@ -206,7 +243,7 @@ impl Kernel {
         self.resume(task, Resumed::Woken);
     }
 
-    fn resume(&mut self, id: TaskId, resumed: Resumed) {
+    pub(super) fn resume(&mut self, id: TaskId, resumed: Resumed) {
         if let Some(task) = self.tasks.get_mut(&id)
             && let Some(wait) = task.wait.take()
         {
@@ -251,6 +288,7 @@ impl Kernel {
             if let Some(exit) = &self.exit {
                 return exit.clone();
             }
+            self.raise_due_signals();
             let Some(id) = self.ready.pop_front() else {
                 self.sleep();
                 continue;
@@ -345,6 +383,10 @@ impl Kernel {
         if self.resume_sleepers(true) {
             return;
         }
+        self.stop_with_host();
+        if !self.ready.is_empty() {
+            return;
+        }
         let mut requests = Vec::new();
         for id in &self.file_waiters {
             let wait = self.tasks.get(id).and_then(|task| task.wait.as_ref());
@@ -357,46 +399,51 @@ impl Kernel {
                 }
             }
         }
-        let timeout = self.timers.first().map_or(LONGEST_SLEEP_NS, |(at, _)| {
+        let deadline = self.timers.first().map(|&(at, _)| at);
+        let deadline = deadline.into_iter().chain(self.next_timer_ns()).min();
+        let timeout = deadline.map_or(LONGEST_SLEEP_NS, |at| {
             at.saturating_sub(self.now_ns()).min(LONGEST_SLEEP_NS)
         });
         self.host.wait(&requests, Some(timeout));
     }
 
     fn take_turn(&mut self, task: &mut Task) -> Turn {
+        // A call that was woken runs before the signals: it may have what it slept for.
+        if task.resumed.is_none()
+            && let Some(turn) = self.take_signals(task)
+        {
+            return turn;
+        }
         let others_wait = !self.ready.is_empty();
         let cpu = &mut self.memory.cpu;
         cpu.begin_quantum(QUANTUM_INSTRUCTIONS, others_wait);
         loop {
-            match self.memory.cpu.run_quantum() {
+            let ended = match self.memory.cpu.run_quantum() {
                 Ok(()) => return Turn::Preempted,
                 Err(Exception::Fault {
-                    vector, error_code, ..
+                    vector,
+                    error_code,
+                    software,
                 }) => {
                     if vector == VECTOR_INVALID_OPCODE && self.at_syscall(task) {
-                        match self.system_call(task) {
-                            Some(turn) => return turn,
-                            None => continue,
-                        }
-                    }
-                    task.usage.page_faults += (vector == VECTOR_PAGE_FAULT) as u64;
-                    if let Err(signal) = self.resolve_fault(task, vector, error_code) {
-                        self.kill_by_fault(task, signal);
-                        return Turn::Exited;
+                        self.system_call(task)
+                    } else {
+                        task.usage.page_faults += (vector == VECTOR_PAGE_FAULT) as u64;
+                        self.fault(task, vector, error_code, software)
                     }
                 }
                 Err(other) => {
                     self.host.log(&format!("the vCPU stopped: {other:?}"));
-                    self.kill_by_fault(
-                        task,
-                        FaultSignal {
-                            number: SIGKILL,
-                            code: SI_KERNEL,
-                            address: 0,
-                        },
-                    );
-                    return Turn::Exited;
+                    let signal = FaultSignal {
+                        number: SIGKILL,
+                        code: SI_KERNEL,
+                        address: 0,
+                    };
+                    self.raise_fault(task, signal)
                 }
+            };
+            if let Some(turn) = ended {
+                return turn;
             }
         }
     }
@@ -415,52 +462,95 @@ impl Kernel {
         let gpr = &self.memory.cpu.gpr;
         let number = gpr[RAX];
         let arguments = [gpr[RDI], gpr[RSI], gpr[RDX], gpr[R10], gpr[R8], gpr[R9]];
-        if task.resumed.is_none() && task.futex.is_some() {
-            // A signal ended the futex call that slept last.
-            self.leave_futex(task);
-        }
         let result = syscall::dispatch(self, task, number, arguments);
         let value = match result {
             Ok(value) => value,
-            Err(SyscallEnd::Error(errno)) => (-(errno.0 as i64)) as u64,
+            Err(SyscallEnd::Error(errno)) => {
+                if errno == Errno::EPIPE {
+                    self.raise_broken_pipe(task, number);
+                }
+                errno.as_return_value()
+            }
             Err(SyscallEnd::Sleep(wait)) => {
                 task.resumed = None;
+                if self.interrupts_sleep(task, wait.deadline_ns) {
+                    return self.take_signals(task);
+                }
                 return Some(Turn::Blocked(wait));
             }
             Err(SyscallEnd::ContextReplaced) => {
                 task.resumed = None;
-                return None;
+                return self.take_signals(task);
             }
             Err(SyscallEnd::Exited) => return Some(Turn::Exited),
         };
         task.resumed = None;
         task.sleep_deadline_ns = None;
+        if let Some(mask) = task.signals.saved_mask.take() {
+            task.blocked_signals = mask;
+        }
+        self.return_from_call(value);
+        let yields = core::mem::take(&mut self.yield_requested);
+        self.take_signals(task)
+            .or(yields.then_some(Turn::Preempted))
+    }
+
+    /// Moves on from the `syscall` instruction at `rip`.
+    pub(super) fn return_from_call(&mut self, value: u64) {
         let flags = self.memory.cpu.eflags_full();
         let cpu = &mut self.memory.cpu;
         cpu.rip += SYSCALL_INSTRUCTION.len() as u64;
         cpu.gpr[RAX] = value;
         cpu.gpr[RCX] = cpu.rip;
         cpu.gpr[R11] = flags;
-        core::mem::take(&mut self.yield_requested).then_some(Turn::Preempted)
     }
 
-    fn resolve_fault(
+    /// `None`: the task goes on, maybe in a signal handler.
+    fn fault(
         &mut self,
-        task: &Task,
+        task: &mut Task,
         vector: u8,
         error_code: Option<u32>,
-    ) -> Result<(), FaultSignal> {
-        let rip = self.memory.cpu.rip;
-        let signal = |number, code, address| FaultSignal {
-            number,
-            code,
-            address,
+        software: bool,
+    ) -> Option<Turn> {
+        let mut trap = Trap {
+            number: vector as u64,
+            error_code: error_code.unwrap_or(0) as u64,
+            address: task.signals.trap.address,
         };
-        // The `si_code`s of the first cause; TODO(signals): the rest of FPE_* and TRAP_*.
-        Err(match vector {
+        if vector == VECTOR_PAGE_FAULT {
+            trap.address = self.memory.cpu.cr2;
+            if trap.address >= USER_END {
+                trap.error_code |= PAGE_FAULT_PROTECTION as u64;
+            }
+        } else if software && !matches!(vector, VECTOR_BREAKPOINT | VECTOR_OVERFLOW) {
+            // `int n` through a gate that programs may not use, or that does not exist: a #GP
+            // of the instruction, which `rip` has passed. TODO: `int 0x80`, i386's calls.
+            const IDT_ERROR_CODE: u64 = 2;
+            const INT_N_BYTES: u64 = 2;
+            self.memory.cpu.rip = self.memory.cpu.rip.wrapping_sub(INT_N_BYTES);
+            trap.number = VECTOR_GENERAL_PROTECTION as u64;
+            trap.error_code = vector as u64 * 8 + IDT_ERROR_CODE;
+        }
+        let signal = self.resolve_fault(task, trap)?;
+        task.signals.trap = trap;
+        self.raise_fault(task, signal)
+    }
+
+    /// `None`: nothing was wrong, or no longer is.
+    fn resolve_fault(&mut self, task: &Task, trap: Trap) -> Option<FaultSignal> {
+        let cpu = &self.memory.cpu;
+        let rip = cpu.rip;
+        let signal = |number, code, address| {
+            Some(FaultSignal {
+                number,
+                code,
+                address,
+            })
+        };
+        match trap.number as u8 {
             VECTOR_PAGE_FAULT => {
-                let address = self.memory.cpu.cr2;
-                let error_code = error_code.unwrap_or(0);
+                let error_code = trap.error_code as u32;
                 let access = if error_code & PAGE_FAULT_FETCH != 0 {
                     Access::Execute
                 } else if error_code & PAGE_FAULT_WRITE != 0 {
@@ -468,31 +558,37 @@ impl Kernel {
                 } else {
                     Access::Read
                 };
+                let address = trap.address;
                 let mut space = task.address_space.lock().unwrap();
                 match space.touch(&mut self.memory, address, access) {
-                    Ok(_) => return Ok(()),
+                    Ok(_) => None,
                     Err(AccessFault::Unmapped) => signal(SIGSEGV, SEGV_MAPERR, address),
                     Err(AccessFault::Forbidden) => signal(SIGSEGV, SEGV_ACCERR, address),
                     Err(AccessFault::Bus) => signal(SIGBUS, BUS_ADRERR, address),
                     Err(AccessFault::OutOfMemory) => signal(SIGKILL, SI_KERNEL, 0),
                 }
             }
-            VECTOR_INVALID_OPCODE => signal(SIGILL, 2, rip),
-            VECTOR_DIVIDE => signal(SIGFPE, 1, rip),
-            VECTOR_X87 | VECTOR_SIMD => signal(SIGFPE, 7, rip),
-            VECTOR_DEBUG | VECTOR_BREAKPOINT => signal(SIGTRAP, SI_KERNEL, rip),
-            VECTOR_ALIGNMENT => signal(SIGBUS, 1, 0),
+            VECTOR_INVALID_OPCODE => signal(SIGILL, ILL_ILLOPN, rip),
+            VECTOR_DIVIDE => signal(SIGFPE, FPE_INTDIV, rip),
+            VECTOR_X87 => signal(SIGFPE, fpe_code(cpu.fsw & !cpu.fcw), rip),
+            VECTOR_SIMD => {
+                let unmasked = !(cpu.mxcsr >> MXCSR_MASK_SHIFT) & cpu.mxcsr;
+                signal(SIGFPE, fpe_code(unmasked as u16), rip)
+            }
+            VECTOR_BREAKPOINT => signal(SIGTRAP, SI_KERNEL, 0),
+            VECTOR_DEBUG => {
+                let code = if cpu.eflags & TF != 0 {
+                    TRAP_TRACE
+                } else {
+                    TRAP_BRKPT
+                };
+                signal(SIGTRAP, code, rip)
+            }
+            VECTOR_ALIGNMENT => signal(SIGBUS, BUS_ADRALN, 0),
+            // An address through `rsp` or `rbp` that is not canonical.
+            VECTOR_STACK => signal(SIGBUS, SI_KERNEL, 0),
             _ => signal(SIGSEGV, SI_KERNEL, 0),
-        })
-    }
-
-    /// TODO(signals): run the handler, if there is one.
-    fn kill_by_fault(&mut self, task: &mut Task, signal: FaultSignal) {
-        self.host.log(&format!(
-            "signal {} (code {}) at {:#x}, address {:#x}",
-            signal.number, signal.code, self.memory.cpu.rip, signal.address
-        ));
-        self.exit_process(task, UserExit::Signaled(signal.number));
+        }
     }
 
     pub fn read(&mut self, task: &Task, address: u64, buffer: &mut [u8]) -> Result<(), Errno> {

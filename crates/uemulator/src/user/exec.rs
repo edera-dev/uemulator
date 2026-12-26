@@ -11,6 +11,7 @@ use super::file::OpenFile;
 use super::host::{FileKind, OpenOptions};
 use super::kernel::Kernel;
 use super::memory::{Memory, PAGE_BYTES, PAGE_MASK};
+use super::signal_frame::largest_frame;
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::sync::Arc;
@@ -51,9 +52,6 @@ const AT_EXECFN: u64 = 31;
 const AT_MINSIGSTKSZ: u64 = 51;
 /// RDFSBASE and its relatives work at CPL 3.
 const HWCAP2_FSGSBASE: u64 = 1 << 1;
-/// What Linux puts on the stack for a signal besides the extended state: `rt_sigframe` with its
-/// alignment, and FP_XSTATE_MAGIC2.
-const SIGNAL_FRAME_BYTES: u64 = 1024;
 const CPUID_FEATURES: u32 = 1;
 const CPUID_EXTENDED_STATE: u32 = 0xd;
 pub(crate) const CLOCK_TICKS_PER_SECOND: u64 = 100;
@@ -218,7 +216,7 @@ impl Kernel {
             (AT_EGID, group.effective as u64),
             (AT_HWCAP, features as u64),
             (AT_HWCAP2, HWCAP2_FSGSBASE),
-            (AT_MINSIGSTKSZ, SIGNAL_FRAME_BYTES + state_bytes as u64),
+            (AT_MINSIGSTKSZ, largest_frame(state_bytes as u64)),
             (AT_CLKTCK, CLOCK_TICKS_PER_SECOND),
             (AT_SECURE, is_secure as u64),
         ];

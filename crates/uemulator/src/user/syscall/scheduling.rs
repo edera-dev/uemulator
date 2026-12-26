@@ -60,7 +60,7 @@ impl Kernel {
     /// The running task's usage up to now.
     pub fn task_usage(&self, task: &Task) -> Usage {
         let mut usage = task.usage;
-        usage.cpu_ns += self.now_ns().saturating_sub(self.turn_started_ns);
+        usage.cpu_ns = self.task_cpu_ns(task);
         usage
     }
 

@@ -1,13 +1,15 @@
 //! Tasks (threads) and the processes they make up.
 
 use super::UserExit;
+use core::sync::atomic::AtomicBool;
+
 use super::address_space::AddressSpace;
 use super::context::Context;
 use super::credentials::Credentials;
 use super::file::{FileTable, OpenFile};
 use super::futex::FutexSleep;
 use super::host::PollEvents;
-use super::signal::{SignalHandlers, SignalSet};
+use super::signal::{ProcessSignals, SignalHandlers, SignalSet, TaskSignals};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::sync::{Arc, Mutex};
@@ -45,6 +47,9 @@ pub(crate) enum Resumed {
     Deadline,
     /// Another task called `Kernel::wake`.
     Woken,
+    /// There is a signal. The call may still find what it waits for; if it sleeps again, the
+    /// signal ends it (`Kernel::interrupts_sleep`).
+    Signal,
 }
 
 /// `clone` copies one of these and changes what is the child's own, so a field added here is
@@ -61,7 +66,7 @@ pub(crate) struct Task {
     pub filesystem: Shared<Filesystem>,
     pub signal_handlers: Shared<SignalHandlers>,
     pub blocked_signals: SignalSet,
-    pub pending_signals: SignalSet,
+    pub signals: TaskSignals,
     /// Set while it sleeps.
     pub wait: Option<Wait>,
     /// Set when the system call about to run slept before; `None` the first time.
@@ -148,6 +153,7 @@ pub(crate) struct Process {
     pub tasks: Vec<TaskId>,
     pub name: Vec<u8>,
     pub executable: Vec<u8>,
+    pub signals: ProcessSignals,
     /// `argv`, each with its terminating zero, as in `/proc/PID/cmdline`.
     pub command_line: Vec<u8>,
     /// The same as every task's.
@@ -155,6 +161,8 @@ pub(crate) struct Process {
     /// What the parent is sent when it ends; 0 for nothing.
     pub exit_signal: u8,
     pub exit: Option<UserExit>,
+    /// The same for PID file descriptors, which outlive this structure.
+    pub has_ended: Arc<AtomicBool>,
     /// How the first task ended, while others live on: it decides the process's status.
     pub leader_exit: Option<UserExit>,
     /// Set while it is stopped, with the signal that did it.
@@ -187,12 +195,14 @@ impl Process {
             group: id,
             session: id,
             tasks: vec![id],
+            signals: ProcessSignals::default(),
             name: Vec::new(),
             executable: Vec::new(),
             command_line: Vec::new(),
             signal_handlers,
             exit_signal: 0,
             exit: None,
+            has_ended: Arc::default(),
             leader_exit: None,
             stopped: None,
             unreported: None,

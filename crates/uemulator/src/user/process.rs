@@ -1,11 +1,16 @@
 //! The life of tasks and processes: `clone`, the end of either, and what a parent learns of it.
 
+use core::sync::atomic::Ordering;
+
 use super::UserExit;
 use super::context::Context;
 use super::errno::Errno;
 use super::futex::MATCH_ANY;
 use super::kernel::Kernel;
-use super::signal::{SignalAction, SignalHandlers};
+use super::signal::{
+    CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, SA_NOCLDSTOP, SA_NOCLDWAIT, SIG_IGN,
+    SIGCHLD, SIGCONT, SIGHUP, SignalAction, SignalHandlers, SignalInfo,
+};
 use super::task::{ChildChange, Process, Shared, Task, TaskId, Usage, shared};
 #[cfg(freestanding)]
 use crate::prelude::*;
@@ -19,10 +24,6 @@ pub(crate) const FIRST_PROCESS: TaskId = 2;
 const TASK_ID_LIMIT: TaskId = 1 << 22;
 /// Ids start over from here, as on Linux.
 const FIRST_REUSED_ID: TaskId = 300;
-
-pub(crate) const SIGCHLD: u8 = 17;
-const SIG_IGN: u64 = 1;
-const SA_NOCLDWAIT: u64 = 2;
 
 pub(crate) const CLONE_VM: u64 = 0x100;
 pub(crate) const CLONE_FS: u64 = 0x200;
@@ -52,6 +53,8 @@ pub(crate) struct CloneRequest {
     /// The child's `rsp`; 0 keeps the caller's.
     pub stack: u64,
     pub parent_tid: u64,
+    /// Where CLONE_PIDFD puts the descriptor.
+    pub process_descriptor: u64,
     pub child_tid: u64,
     pub thread_pointer: u64,
 }
@@ -134,7 +137,7 @@ impl Kernel {
         } else if !has(CLONE_SIGHAND) {
             child.signal_handlers = shared(task.signal_handlers.lock().unwrap().clone());
         }
-        child.pending_signals = Default::default();
+        child.signals = task.signals.for_clone(!has(CLONE_VM) || has(CLONE_VFORK));
         child.wait = None;
         child.resumed = None;
         child.sleep_deadline_ns = None;
@@ -209,6 +212,9 @@ impl Kernel {
             return self.exit_process(task, exit);
         }
         process.tasks.retain(|&id| id != task.id);
+        let mut pending = process.signals.pending.lock().unwrap();
+        pending.discard_task(task.id);
+        drop(pending);
         if task.id == task.process {
             process.leader_exit = Some(exit);
         }
@@ -286,14 +292,15 @@ impl Kernel {
 
     /// Turns a process without tasks into a zombie, or removes it if nobody will wait for it.
     fn finish_process(&mut self, id: TaskId, exit: UserExit) {
-        self.reparent_children(id);
         if let Some(process) = self.processes.get_mut(&id) {
             process.tasks.clear();
             process.held.clear();
             process.stopped = None;
             process.unreported = None;
             process.exit = Some(exit.clone());
+            process.has_ended.store(true, Ordering::Relaxed);
         }
+        self.reparent_children(id);
         if id == FIRST_PROCESS {
             self.exit = Some(exit.clone());
         }
@@ -321,9 +328,6 @@ impl Kernel {
             .filter(|(_, process)| process.parent == id)
             .map(|(&child, _)| child)
             .collect();
-        if children.is_empty() {
-            return;
-        }
         let mut reaper = self
             .processes
             .get(&id)
@@ -341,22 +345,78 @@ impl Kernel {
             process.parent = reaper;
             process.creator = reaper;
             process.exit_signal = SIGCHLD;
-            // TODO(signals): send its tasks their `parent_death_signal`.
-            if process.exit.is_some() {
-                self.wake_waiting_parent(reaper);
+            let tasks = process.tasks.clone();
+            if let Some(exit) = process.exit.clone() {
+                self.child_changed(child, ChildChange::Ended(exit));
                 self.remove_unwanted_zombie(child);
             }
+            for id in tasks {
+                let signal = self
+                    .tasks
+                    .get(&id)
+                    .map_or(0, |task| task.parent_death_signal);
+                if signal != 0 {
+                    let _ = self.send_to_task(child, id, SignalInfo::kernel(signal));
+                }
+            }
+            self.resume_orphaned_group(child);
+        }
+        self.resume_orphaned_group(id);
+    }
+
+    /// Whether nobody is left who could continue a stopped job: no living member of the group has
+    /// a parent elsewhere in the session.
+    fn is_group_orphaned(&self, group: TaskId) -> bool {
+        !self.processes.values().any(|process| {
+            process.group == group
+                && process.exit.is_none()
+                && self.processes.get(&process.parent).is_some_and(|parent| {
+                    parent.group != group
+                        && parent.session == process.session
+                        && parent.exit.is_none()
+                })
+        })
+    }
+
+    /// POSIX, `_exit`: a process whose end orphans a group with stopped members wakes them with
+    /// SIGHUP and SIGCONT.
+    fn resume_orphaned_group(&mut self, member: TaskId) {
+        let Some(group) = self.processes.get(&member).map(|process| process.group) else {
+            return;
+        };
+        let has_stopped = |process: &Process| process.group == group && process.stopped.is_some();
+        if self.processes.values().any(has_stopped) && self.is_group_orphaned(group) {
+            let _ = self.send_to_group(group, SignalInfo::kernel(SIGHUP));
+            let _ = self.send_to_group(group, SignalInfo::kernel(SIGCONT));
         }
     }
 
     /// Called whenever a process ends, stops or goes on, after its state says so.
-    fn child_changed(&mut self, child: TaskId, _change: ChildChange) {
+    fn child_changed(&mut self, child: TaskId, change: ChildChange) {
         let Some(process) = self.processes.get(&child) else {
             return;
         };
         let parent = process.parent;
-        // TODO(signals): send the parent `exit_signal` when it ended (0 is none), and SIGCHLD when
-        // it stopped or went on, unless SA_NOCLDSTOP.
+        let (number, code, status) = match change {
+            ChildChange::Ended(UserExit::Exited(status)) => {
+                (process.exit_signal, CLD_EXITED, status)
+            }
+            ChildChange::Ended(UserExit::Signaled(signal)) => {
+                (process.exit_signal, CLD_KILLED, signal)
+            }
+            ChildChange::Stopped(signal) => (SIGCHLD, CLD_STOPPED, signal),
+            ChildChange::Continued => (SIGCHLD, CLD_CONTINUED, SIGCONT),
+        };
+        let ends = matches!(code, CLD_EXITED | CLD_KILLED);
+        let is_wanted = number != 0
+            && self.processes.get(&parent).is_some_and(|parent| {
+                let action = parent.signal_handlers.lock().unwrap().action(SIGCHLD);
+                ends || action.flags & SA_NOCLDSTOP == 0
+            });
+        if is_wanted {
+            let info = SignalInfo::child(number, code, child, process, status);
+            let _ = self.send_to_process(parent, info);
+        }
         self.wake_waiting_parent(parent);
     }
 

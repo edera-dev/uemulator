@@ -1,16 +1,20 @@
-//! The host behind `uemulator run`: this process's files, clocks and terminal.
-//! TODO(host): Windows; everything that `std` does not offer there reports ENOSYS for now.
+//! Linux and macOS.
 
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions as StdOpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::BorrowedFd;
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use uemulator::{
     ClockKind, Errno, FileKind, HostFile, HostToken, Identity, Metadata, OpenOptions, PollEvents,
     PollRequest, UserHost,
 };
+
+use super::signals::HostSignals;
+use super::{clock_ns, fill_random};
 
 pub struct StdHost {
     root: PathBuf,
@@ -18,6 +22,7 @@ pub struct StdHost {
     is_host_root: bool,
     debug: bool,
     started: Instant,
+    signals: HostSignals,
 }
 
 impl StdHost {
@@ -27,15 +32,14 @@ impl StdHost {
             root: root.map_or_else(|| Ok(PathBuf::from("/")), |root| root.canonicalize())?,
             debug,
             started: Instant::now(),
+            signals: HostSignals::install()?,
         })
     }
 
     /// Where the program starts: here, unless it cannot see here.
     pub fn working_directory(&self) -> Vec<u8> {
         match std::env::current_dir() {
-            Ok(directory) if self.is_host_root && cfg!(unix) => {
-                directory.as_os_str().as_encoded_bytes().to_vec()
-            }
+            Ok(directory) if self.is_host_root => directory.as_os_str().as_encoded_bytes().to_vec(),
             _ => b"/".to_vec(),
         }
     }
@@ -45,29 +49,18 @@ impl StdHost {
             .iter()
             .position(|&byte| byte != b'/')
             .map_or(&[][..], |start| &path[start..]);
-        #[cfg(unix)]
         let relative: &OsStr = std::os::unix::ffi::OsStrExt::from_bytes(relative);
-        #[cfg(not(unix))]
-        let relative: &OsStr = std::str::from_utf8(relative)
-            .map(OsStr::new)
-            .map_err(|_| Errno::ENOENT)?;
         Ok(self.root.join(relative))
     }
 }
 
 impl UserHost for StdHost {
     fn now_ns(&self, clock: ClockKind) -> u64 {
-        let elapsed = match clock {
-            ClockKind::Realtime => SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default(),
-            ClockKind::Monotonic => self.started.elapsed(),
-        };
-        elapsed.as_nanos() as u64
+        clock_ns(clock, self.started)
     }
 
     fn random(&mut self, buffer: &mut [u8]) {
-        getrandom::fill(buffer).expect("the host has random numbers");
+        fill_random(buffer);
     }
 
     #[cfg(unix)]
@@ -98,18 +91,14 @@ impl UserHost for StdHost {
             .truncate(options.truncate && options.write)
             .create(options.create && options.write)
             .create_new(options.create && options.write && options.exclusive);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut flags = 0;
-            if options.directory {
-                flags |= libc::O_DIRECTORY;
-            }
-            if options.no_follow {
-                flags |= libc::O_NOFOLLOW;
-            }
-            open.mode(options.permissions as u32).custom_flags(flags);
+        let mut flags = 0;
+        if options.directory {
+            flags |= libc::O_DIRECTORY;
         }
+        if options.no_follow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        open.mode(options.permissions as u32).custom_flags(flags);
         let file = open.open(path).map_err(errno)?;
         let seekable = file.metadata().map_err(errno)?.is_file();
         Ok(Box::new(DiskFile { file, seekable }))
@@ -133,28 +122,37 @@ impl UserHost for StdHost {
     fn wait(&mut self, requests: &[PollRequest], timeout_ns: Option<u64>) {
         // One more than `poll` counts in, so a deadline has passed when it returns.
         let timeout = timeout_ns.map(|ns| Duration::from_nanos(ns) + Duration::from_millis(1));
-        #[cfg(unix)]
-        {
-            let mut entries: Vec<libc::pollfd> = requests
-                .iter()
-                .map(|request| libc::pollfd {
-                    fd: request.token.0 as libc::c_int,
-                    events: request.events.0 as libc::c_short,
-                    revents: 0,
-                })
-                .collect();
-            let timeout = timeout.map_or(-1, |timeout| timeout.as_millis() as libc::c_int);
-            // SAFETY: `entries` is a live array of that many `pollfd`s for the whole call.
-            unsafe {
-                libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, timeout);
-            }
+        let mut entries: Vec<libc::pollfd> = requests
+            .iter()
+            .map(|request| libc::pollfd {
+                fd: request.token.0 as libc::c_int,
+                events: request.events.0 as libc::c_short,
+                revents: 0,
+            })
+            .collect();
+        entries.push(libc::pollfd {
+            fd: self.signals.wake_descriptor(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let timeout = timeout.map_or(-1, |timeout| timeout.as_millis() as libc::c_int);
+        // SAFETY: `entries` is a live array of that many `pollfd`s for the whole call.
+        unsafe {
+            libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, timeout);
         }
-        #[cfg(not(unix))]
-        if requests.is_empty()
-            && let Some(timeout) = timeout
-        {
-            std::thread::sleep(timeout);
-        }
+    }
+
+    fn take_signal(&mut self) -> Option<u8> {
+        self.signals.take()
+    }
+
+    fn ignored_signals(&self) -> u64 {
+        self.signals.ignored
+    }
+
+    fn stop(&mut self, signal: u8) -> bool {
+        self.signals.stop(signal);
+        true
     }
 
     fn log(&mut self, message: &str) {
@@ -177,18 +175,10 @@ impl HostFile for DiskFile {
         (&self.file).write(bytes).map_err(errno)
     }
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> Result<usize, Errno> {
-        #[cfg(unix)]
-        let result = std::os::unix::fs::FileExt::read_at(&self.file, buffer, offset);
-        #[cfg(windows)]
-        let result = std::os::windows::fs::FileExt::seek_read(&self.file, buffer, offset);
-        result.map_err(errno)
+        self.file.read_at(buffer, offset).map_err(errno)
     }
     fn write_at(&self, bytes: &[u8], offset: u64) -> Result<usize, Errno> {
-        #[cfg(unix)]
-        let result = std::os::unix::fs::FileExt::write_at(&self.file, bytes, offset);
-        #[cfg(windows)]
-        let result = std::os::windows::fs::FileExt::seek_write(&self.file, bytes, offset);
-        result.map_err(errno)
+        self.file.write_at(bytes, offset).map_err(errno)
     }
     fn is_seekable(&self) -> bool {
         self.seekable
@@ -210,7 +200,6 @@ struct StandardStream {
 
 impl StandardStream {
     /// Readiness of this moment. The descriptor itself stays blocking: other programs share it.
-    #[cfg(unix)]
     fn ready(&self) -> PollEvents {
         let mut entry = libc::pollfd {
             fd: self.number as libc::c_int,
@@ -220,10 +209,6 @@ impl StandardStream {
         // SAFETY: one live `pollfd`.
         unsafe { libc::poll(&mut entry, 1, 0) };
         PollEvents(entry.revents as u16)
-    }
-    #[cfg(not(unix))]
-    fn ready(&self) -> PollEvents {
-        PollEvents::IN | PollEvents::OUT
     }
 }
 
@@ -235,21 +220,16 @@ impl HostFile for StandardStream {
         {
             return Err(Errno::EAGAIN);
         }
-        #[cfg(unix)]
-        {
-            // `std`'s stdin buffers, which would make `ready` lie.
-            // SAFETY: `buffer` is writable for its length.
-            let count = unsafe {
-                libc::read(
-                    self.number as libc::c_int,
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                )
-            };
-            usize::try_from(count).map_err(|_| errno(io::Error::last_os_error()))
-        }
-        #[cfg(not(unix))]
-        io::stdin().read(buffer).map_err(errno)
+        // `std`'s stdin buffers, which would make `ready` lie.
+        // SAFETY: `buffer` is writable for its length.
+        let count = unsafe {
+            libc::read(
+                self.number as libc::c_int,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        usize::try_from(count).map_err(|_| errno(io::Error::last_os_error()))
     }
     fn write(&self, bytes: &[u8]) -> Result<usize, Errno> {
         let result = match self.number {
@@ -264,20 +244,10 @@ impl HostFile for StandardStream {
         result.map_err(errno)
     }
     fn metadata(&self) -> Result<Metadata, Errno> {
-        #[cfg(unix)]
-        {
-            use std::os::fd::BorrowedFd;
-            // SAFETY: descriptors 0 to 2 stay open for the whole run.
-            let descriptor = unsafe { BorrowedFd::borrow_raw(self.number as libc::c_int) };
-            let file = File::from(descriptor.try_clone_to_owned().map_err(errno)?);
-            Ok(convert_metadata(&file.metadata().map_err(errno)?))
-        }
-        #[cfg(not(unix))]
-        Ok(Metadata {
-            kind: FileKind::CharacterDevice,
-            permissions: 0o620,
-            ..Default::default()
-        })
+        // SAFETY: descriptors 0 to 2 stay open for the whole run.
+        let descriptor = unsafe { BorrowedFd::borrow_raw(self.number as libc::c_int) };
+        let file = File::from(descriptor.try_clone_to_owned().map_err(errno)?);
+        Ok(convert_metadata(&file.metadata().map_err(errno)?))
     }
     fn poll(&self) -> PollEvents {
         self.ready()
@@ -287,9 +257,7 @@ impl HostFile for StandardStream {
     }
 }
 
-#[cfg(unix)]
 fn convert_metadata(metadata: &std::fs::Metadata) -> Metadata {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     const NS_PER_SECOND: i64 = 1_000_000_000;
     let kind = metadata.file_type();
     Metadata {
@@ -323,37 +291,8 @@ fn convert_metadata(metadata: &std::fs::Metadata) -> Metadata {
     }
 }
 
-#[cfg(not(unix))]
-fn convert_metadata(metadata: &std::fs::Metadata) -> Metadata {
-    let ns = |time: io::Result<SystemTime>| {
-        time.ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |time| time.as_nanos() as i64)
-    };
-    const SECTOR: u64 = 512;
-    Metadata {
-        kind: if metadata.is_dir() {
-            FileKind::Directory
-        } else if metadata.is_symlink() {
-            FileKind::Symlink
-        } else {
-            FileKind::Regular
-        },
-        // Windows has no execute permission to report.
-        permissions: 0o755,
-        links: 1,
-        size: metadata.len(),
-        blocks: metadata.len().div_ceil(SECTOR),
-        accessed_ns: ns(metadata.accessed()),
-        modified_ns: ns(metadata.modified()),
-        changed_ns: ns(metadata.modified()),
-        ..Default::default()
-    }
-}
-
 fn errno(error: io::Error) -> Errno {
     // The same numbers on every Unix up to ERANGE, except EAGAIN and EDEADLK.
-    #[cfg(unix)]
     if let Some(number) = error.raw_os_error()
         && number <= libc::ERANGE
         && number != libc::EDEADLK

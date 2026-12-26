@@ -9,11 +9,14 @@ use crate::user::UserExit;
 use crate::user::address_space::USER_END;
 use crate::user::errno::Errno;
 use crate::user::exec::{MAX_ARGUMENT_BYTES, ProgramRequest};
+use crate::user::file::MAX_DESCRIPTORS;
 use crate::user::host::FileKind;
 use crate::user::kernel::Kernel;
 use crate::user::memory::PAGE_BYTES;
 use crate::user::process::*;
-use crate::user::signal::SIGNAL_COUNT;
+use crate::user::signal::{
+    CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, SIGCHLD, SIGCONT, SIGNAL_COUNT, TaskSignals,
+};
 use crate::user::task::{ChildChange, Process, Task, TaskId, Usage, Wait, shared, task_name};
 
 const ARCH_SET_GS: u64 = 0x1001;
@@ -28,6 +31,7 @@ const KNOWN_CLONE_FLAGS: u64 = CLONE_VM
     | CLONE_FS
     | CLONE_FILES
     | CLONE_SIGHAND
+    | CLONE_PIDFD
     | CLONE_PTRACE
     | CLONE_VFORK
     | CLONE_PARENT
@@ -64,12 +68,7 @@ const WAIT_CHILD_KINDS: u32 = WNOTHREAD | WALL | WCLONE;
 const P_ALL: u64 = 0;
 const P_PID: u64 = 1;
 const P_PGID: u64 = 2;
-
-const CLD_EXITED: i32 = 1;
-const CLD_KILLED: i32 = 2;
-const CLD_STOPPED: i32 = 5;
-const CLD_CONTINUED: i32 = 6;
-const SIGCONT: u8 = 18;
+const P_PIDFD: u64 = 3;
 
 const RUSAGE_BYTES: usize = 144;
 const NS_PER_SECOND: u64 = 1_000_000_000;
@@ -123,6 +122,7 @@ fn check_clone(request: &CloneRequest) -> Result<(), Errno> {
         || (has(CLONE_THREAD) && !has(CLONE_SIGHAND))
         || (has(CLONE_SIGHAND) && !has(CLONE_VM))
         || (has(CLONE_SIGHAND) && has(CLONE_CLEAR_SIGHAND))
+        || (has(CLONE_PIDFD) && (has(CLONE_THREAD) || has(CLONE_DETACHED)))
     {
         return Err(Errno::EINVAL);
     }
@@ -187,9 +187,14 @@ impl Kernel {
             exit_signal: (flags & CSIGNAL) as u8,
             stack,
             parent_tid,
+            process_descriptor: parent_tid,
             child_tid,
             thread_pointer,
         };
+        if flags & CLONE_PIDFD != 0 && flags & CLONE_PARENT_SETTID != 0 {
+            // They would use the same place.
+            return Err(Errno::EINVAL.into());
+        }
         self.clone_task(task, &request)
     }
 
@@ -212,7 +217,7 @@ impl Kernel {
         }
         let [
             flags,
-            _pidfd,
+            process_descriptor,
             child_tid,
             parent_tid,
             exit_signal,
@@ -236,6 +241,7 @@ impl Kernel {
             exit_signal: exit_signal as u8,
             stack: stack.checked_add(stack_size).ok_or(Errno::EINVAL)?,
             parent_tid,
+            process_descriptor,
             child_tid,
             thread_pointer,
         };
@@ -248,7 +254,19 @@ impl Kernel {
             Some(child) => child,
             None => {
                 check_clone(request)?;
-                self.create_task(task, request)?
+                if request.flags & CLONE_PIDFD != 0 {
+                    let open = task.files.lock().unwrap().numbers().count();
+                    if open >= MAX_DESCRIPTORS as usize {
+                        return Err(Errno::EMFILE.into());
+                    }
+                }
+                let child = self.create_task(task, request)?;
+                if request.flags & CLONE_PIDFD != 0 {
+                    let descriptor = self.open_process(task, child, 0)?;
+                    let bytes = descriptor.to_le_bytes();
+                    let _ = self.write(task, request.process_descriptor, &bytes);
+                }
+                child
             }
         };
         let is_held = |child: &Task| child.vfork_parent == Some(task.id);
@@ -328,6 +346,7 @@ impl Kernel {
         task.id = leader;
         task.credentials = credentials;
         task.name = task_name(&given_path);
+        task.signals = TaskSignals::default();
         // The table may be shared with another process.
         let mut files = task.files.lock().unwrap().clone();
         files.close_on_exec();
@@ -342,6 +361,8 @@ impl Kernel {
             process.signal_handlers = task.signal_handlers.clone();
             process.exit_signal = SIGCHLD;
             process.has_executed = true;
+            // What is pending stays, and so do the interval timers.
+            process.signals.timers.posix.clear();
         }
         let root = task.address_space.lock().unwrap().root;
         self.memory.cpu.switch_page_tables(root);
@@ -489,15 +510,28 @@ impl Kernel {
             return Err(Errno::EINVAL.into());
         }
         let id = id as i32;
-        // P_PIDFD is EINVAL too, as before Linux 5.4.
+        let mut is_nonblocking = false;
         let selection = match kind {
             P_ALL => Selection::Any,
             P_PID if id > 0 => Selection::Process(id as TaskId),
+            P_PIDFD if id >= 0 => {
+                let (process, file) = self.process_behind(task, id as u64)?;
+                is_nonblocking = file.is_nonblocking();
+                Selection::Process(process)
+            }
             P_PGID if id > 0 => Selection::Group(id as TaskId),
             P_PGID if id == 0 => Selection::Group(self.group_of(task)),
             _ => return Err(Errno::EINVAL.into()),
         };
-        let report = self.wait_for_child(task, selection, options)?;
+        let wait_options = if is_nonblocking {
+            options | WNOHANG
+        } else {
+            options
+        };
+        let report = self.wait_for_child(task, selection, wait_options)?;
+        if report.is_none() && options & WNOHANG == 0 {
+            return Err(Errno::EAGAIN.into());
+        }
         if information != 0 {
             self.write(task, information, &child_information(report.as_ref()))?;
         }

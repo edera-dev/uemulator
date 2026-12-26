@@ -4,6 +4,7 @@ use alloc::collections::BTreeMap;
 
 use super::errno::Errno;
 use super::host::{HostFile, HostToken, Metadata, PollEvents};
+use super::signalfd::SignalFile;
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::sync::{Arc, Mutex};
@@ -53,6 +54,14 @@ pub(crate) trait FileObject: Send + Sync {
     /// What the host can wait for on this object's behalf. `None`: only another task can change
     /// what `poll` says.
     fn host_token(&self) -> Option<HostToken> {
+        None
+    }
+    /// The process it stands for, if it is a PID file descriptor.
+    fn process(&self) -> Option<u32> {
+        None
+    }
+    /// Itself, if it is a `signalfd`, which can be given another mask.
+    fn signal_file(&self) -> Option<&SignalFile> {
         None
     }
 }
