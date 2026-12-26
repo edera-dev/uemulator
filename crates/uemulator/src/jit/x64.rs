@@ -490,6 +490,14 @@ impl Mem {
         self.disp
     }
 
+    /// For the emitter of an instruction with a prefix of its own, which notes the fault itself.
+    fn unguarded(self) -> Mem {
+        Mem {
+            recovery: None,
+            ..self
+        }
+    }
+
     pub fn is_guarded(self) -> bool {
         self.recovery.is_some()
     }
@@ -876,6 +884,11 @@ impl Asm {
         }
     }
 
+    /// Whether something jumps to `label` already.
+    pub fn is_target(&self, label: Label) -> bool {
+        self.fixups.iter().any(|fixup| fixup.1 == label.0)
+    }
+
     /// Notes that the instruction from `start` to here accesses `m`, if that is guarded.
     pub fn note_fault(&mut self, start: usize, m: Mem) {
         if let Some(recovery) = m.recovery {
@@ -891,15 +904,7 @@ impl Asm {
     fn locked_op_rm(&mut self, size: u8, opcode: &[u8], reg: u8, m: Mem) {
         let start = self.code.len();
         self.code.push(LOCK_PREFIX);
-        self.op_rm_sized(
-            size,
-            opcode,
-            reg,
-            Mem {
-                recovery: None,
-                ..m
-            },
-        );
+        self.op_rm_sized(size, opcode, reg, m.unguarded());
         self.note_fault(start, m);
     }
 
@@ -1329,10 +1334,13 @@ impl Asm {
     /// `float_op` or `float_convert` (`wide` as there) with a memory source, which a packed
     /// instruction needs aligned to 16 bytes.
     pub fn float_op_mem(&mut self, shape: FloatShape, opcode: u8, wide: bool, reg: u8, m: Mem) {
+        let start = self.code.len();
         if let Some(prefix) = shape.prefix() {
             self.code.push(prefix);
         }
-        self.op_rm(false, wide, false, &[TWO_BYTE_OPCODE, opcode], reg, m);
+        let opcode = [TWO_BYTE_OPCODE, opcode];
+        self.op_rm(false, wide, false, &opcode, reg, m.unguarded());
+        self.note_fault(start, m);
     }
 
     /// `movd r32, xmm`: the low dword of `x`, zero-extended into `r`.
