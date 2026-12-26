@@ -183,8 +183,13 @@ impl HostSocket for UnixSocket {
     fn connect(&self, address: &SocketAddress) -> Result<(), Errno> {
         let (address, size) = to_host_address(address)?;
         // SAFETY: a live address of that size.
-        check(unsafe { libc::connect(self.number(), (&raw const address).cast(), size) })?;
-        Ok(())
+        let connect =
+            || check(unsafe { libc::connect(self.number(), (&raw const address).cast(), size) });
+        match connect() {
+            // How Linux ends an earlier attempt that failed; the socket can be used from here on.
+            Err(Errno::ECONNABORTED) => connect().map(drop),
+            other => other.map(drop),
+        }
     }
 
     fn disconnect(&self) -> Result<(), Errno> {

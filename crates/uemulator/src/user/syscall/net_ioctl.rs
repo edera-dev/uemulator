@@ -45,11 +45,7 @@ impl Kernel {
         let backend = socket_of(&file)?.backend();
         match request as u32 {
             FIONREAD => {
-                let count = match backend {
-                    Backend::Host(host) => host.socket.available()?,
-                    Backend::Unix(endpoint) => endpoint.available(),
-                    Backend::Netlink(netlink) => netlink.available(),
-                };
+                let count = file.object.available()?;
                 self.write(task, at, &(count as u32).to_le_bytes())?;
             }
             SIOCOUTQ => {

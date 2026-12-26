@@ -12,7 +12,7 @@ pub enum SocketFamily {
     Inet6,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SocketKind {
     Stream,
     Datagram,
@@ -108,7 +108,7 @@ pub trait HostSocket: Send + Sync {
     fn listen(&self, backlog: u32) -> Result<(), Errno>;
     fn accept(&self) -> Result<(Box<dyn HostSocket>, SocketAddress), Errno>;
     /// EINPROGRESS when it is not over yet: `poll` says OUT, ERR or HUP when it is, and
-    /// `take_error` how it went.
+    /// `take_error` how it went. After a failure it can be called again.
     fn connect(&self, address: &SocketAddress) -> Result<(), Errno>;
     /// Forgets a datagram socket's peer (`connect` to AF_UNSPEC).
     fn disconnect(&self) -> Result<(), Errno>;

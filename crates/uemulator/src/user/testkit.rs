@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use super::errno::Errno;
 use super::host::{ClockKind, FileKind, HostFile, Metadata, OpenOptions, PollRequest, UserHost};
+use super::memory_network::MemoryNetwork;
+use super::network::{HostSocket, SocketFamily, SocketKind};
 use super::{UserConfig, UserExit, run_user_program};
 use crate::JitMode;
 
@@ -90,13 +92,31 @@ impl HostFile for MemoryFile {
 }
 
 /// Clones share everything, so a test keeps one to look at afterwards.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct MemoryHost {
     pub files: Arc<Mutex<BTreeMap<Vec<u8>, Contents>>>,
+    /// Paths of socket files; the index is the inode.
+    sockets: Arc<Mutex<Vec<Vec<u8>>>>,
     /// What went to descriptors 1 and 2.
     pub output: Contents,
     pub log: Arc<Mutex<Vec<String>>>,
     slept_ns: Arc<Mutex<u64>>,
+    network: MemoryNetwork,
+    pub has_network: Arc<Mutex<bool>>,
+}
+
+impl Default for MemoryHost {
+    fn default() -> Self {
+        MemoryHost {
+            files: Default::default(),
+            sockets: Default::default(),
+            output: Default::default(),
+            log: Default::default(),
+            slept_ns: Default::default(),
+            network: Default::default(),
+            has_network: Arc::new(Mutex::new(true)),
+        }
+    }
 }
 
 impl MemoryHost {
@@ -145,10 +165,36 @@ impl UserHost for MemoryHost {
         }))
     }
     fn metadata(&mut self, path: &[u8], _follow: bool) -> Result<Metadata, Errno> {
+        let sockets = self.sockets.lock().unwrap();
+        if let Some(index) = sockets.iter().position(|socket| socket == path) {
+            return Ok(Metadata {
+                kind: FileKind::Socket,
+                inode: index as u64 + 1,
+                ..Default::default()
+            });
+        }
+        drop(sockets);
         self.open(path, &OpenOptions::default())?.metadata()
     }
     fn read_link(&mut self, _path: &[u8]) -> Result<Vec<u8>, Errno> {
         Err(Errno::EINVAL)
+    }
+    fn socket(
+        &mut self,
+        _family: SocketFamily,
+        kind: SocketKind,
+    ) -> Result<Box<dyn HostSocket>, Errno> {
+        if !*self.has_network.lock().unwrap() {
+            return Err(Errno::EAFNOSUPPORT);
+        }
+        Ok(self.network.open(kind))
+    }
+    fn create_socket_file(&mut self, path: &[u8], _permissions: u16) -> Result<(), Errno> {
+        if self.metadata(path, false).is_ok() {
+            return Err(Errno::EEXIST);
+        }
+        self.sockets.lock().unwrap().push(path.to_vec());
+        Ok(())
     }
     fn wait(&mut self, _requests: &[PollRequest], timeout_ns: Option<u64>) {
         *self.slept_ns.lock().unwrap() += timeout_ns.unwrap_or(0);

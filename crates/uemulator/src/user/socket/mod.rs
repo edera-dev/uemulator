@@ -5,6 +5,7 @@ pub(crate) mod netlink;
 pub(crate) mod unix;
 
 use alloc::collections::BTreeMap;
+use core::any::Any;
 
 use self::netlink::Netlink;
 use self::unix::{Endpoint, UnixKey};
@@ -12,6 +13,7 @@ use super::errno::Errno;
 use super::file::{FileObject, OpenFile};
 use super::host::{FileKind, HostToken, Metadata, PollEvents};
 use super::network::{HostSocket, ReceiveFlags, SendFlags, SocketAddress, SocketKind};
+use super::wait_queue::{Changes, Watcher};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::sync::{Arc, Mutex, Weak};
@@ -91,29 +93,27 @@ impl HostConnection {
             return self.socket.connect(address);
         }
         let mut progress = self.progress.lock().unwrap();
-        let unfinished = match *progress {
+        match *progress {
             Progress::Connected => return Err(Errno::EISCONN),
             Progress::Listening => return Err(Errno::EINVAL),
             Progress::Failed => {
                 *progress = Progress::Unconnected;
                 return Err(Errno::ECONNABORTED);
             }
-            Progress::Connecting => Errno::EALREADY,
+            Progress::Connecting => {}
             Progress::Unconnected => {
-                match self.socket.connect(address) {
-                    Ok(()) => {
-                        *progress = Progress::Connected;
-                        return Ok(());
-                    }
+                let result = self.socket.connect(address);
+                match result {
+                    Ok(()) => *progress = Progress::Connected,
                     Err(Errno::EINPROGRESS) => *progress = Progress::Connecting,
-                    Err(errno) => return Err(errno),
+                    Err(_) => {}
                 }
-                Errno::EINPROGRESS
+                return result;
             }
-        };
+        }
         let over = PollEvents::OUT | PollEvents::ERR | PollEvents::HUP;
         if !self.socket.poll().intersects(over) {
-            return Err(unfinished);
+            return Err(Errno::EALREADY);
         }
         match self.socket.take_error() {
             None => {
@@ -189,7 +189,10 @@ impl Socket {
     pub fn set_backend(&self, backend: Backend) {
         // Dropped outside the lock: closing an endpoint reaches into others.
         let old = core::mem::replace(&mut *self.backend.lock().unwrap(), backend);
-        drop(old);
+        if let Backend::Unix(endpoint) = old {
+            // Whoever sleeps on the old one has to look at the new one.
+            endpoint.queue.notify(PollEvents::IN | PollEvents::OUT);
+        }
     }
 
     /// Moves the files in flight to this socket to `files`, for whoever closes it.
@@ -250,7 +253,36 @@ impl FileObject for Socket {
         }
     }
 
-    fn as_socket(&self) -> Option<&Socket> {
+    fn notifies(&self) -> bool {
+        match self.backend() {
+            Backend::Host(_) => false,
+            Backend::Unix(endpoint) => endpoint.notifies(),
+            Backend::Netlink(_) => false,
+        }
+    }
+
+    fn watch(&self, watcher: &Watcher) {
+        if let Backend::Unix(endpoint) = self.backend() {
+            endpoint.queue.watch(watcher);
+        }
+    }
+
+    fn changes(&self) -> Option<Changes> {
+        match self.backend() {
+            Backend::Unix(endpoint) if endpoint.notifies() => Some(endpoint.queue.changes()),
+            _ => None,
+        }
+    }
+
+    fn available(&self) -> Result<usize, Errno> {
+        match self.backend() {
+            Backend::Host(host) => host.socket.available(),
+            Backend::Unix(endpoint) => Ok(endpoint.available()),
+            Backend::Netlink(netlink) => Ok(netlink.available()),
+        }
+    }
+
+    fn as_any(&self) -> Option<&dyn Any> {
         Some(self)
     }
 }
@@ -260,7 +292,7 @@ impl FileObject for Socket {
 fn close_files(mut files: Vec<Arc<OpenFile>>) {
     while let Some(file) = files.pop() {
         if let Some(file) = Arc::into_inner(file)
-            && let Some(socket) = file.object.as_socket()
+            && let Some(socket) = file.object_as::<Socket>()
         {
             socket.take_passed_files(&mut files);
         }
@@ -302,11 +334,11 @@ impl SocketRegistry {
     }
 
     /// An unused abstract name for a socket bound without one; `None` when all are taken.
-    pub fn automatic_name(&mut self) -> Option<Vec<u8>> {
+    pub fn automatic_name(&mut self, kind: SocketKind) -> Option<Vec<u8>> {
         for _ in 0..AUTOMATIC_NAMES {
             self.last_automatic_name = (self.last_automatic_name + 1) % AUTOMATIC_NAMES;
             let name = format!("{:05x}", self.last_automatic_name).into_bytes();
-            if self.find(&UnixKey::Abstract(name.clone())).is_none() {
+            if self.find(&UnixKey::Abstract(kind, name.clone())).is_none() {
                 return Some(name);
             }
         }

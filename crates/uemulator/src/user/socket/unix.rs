@@ -10,6 +10,7 @@ use crate::user::errno::Errno;
 use crate::user::file::{FileObject, OpenFile};
 use crate::user::host::{Metadata, PollEvents};
 use crate::user::network::SocketKind;
+use crate::user::wait_queue::WaitQueue;
 
 /// Linux's default SO_SNDBUF. A queue this long takes no more, so with a last message of the same
 /// size it can reach twice that.
@@ -36,7 +37,8 @@ pub(crate) enum UnixKey {
     File(u64, u64),
     /// The absolute path, where the host has no inode numbers.
     Path(Vec<u8>),
-    Abstract(Vec<u8>),
+    /// Each kind of socket has its own.
+    Abstract(SocketKind, Vec<u8>),
 }
 
 /// Data with the sender it came from. A stream's neighbours from one sender are one segment.
@@ -80,6 +82,7 @@ struct State {
 pub(crate) struct Endpoint {
     kind: SocketKind,
     state: Mutex<State>,
+    pub(super) queue: WaitQueue,
 }
 
 #[derive(Default)]
@@ -111,6 +114,7 @@ impl Endpoint {
                 error: None,
                 passes_credentials: false,
             }),
+            queue: WaitQueue::default(),
         })
     }
 
@@ -132,6 +136,20 @@ impl Endpoint {
 
     fn is_datagram(&self) -> bool {
         self.kind == SocketKind::Datagram
+    }
+
+    /// Not a datagram socket: anyone can fill the queue its messages go to.
+    pub(super) fn notifies(&self) -> bool {
+        !self.is_datagram()
+    }
+
+    fn peer(&self) -> Option<Arc<Endpoint>> {
+        self.state.lock().unwrap().peer.as_ref()?.upgrade()
+    }
+
+    #[cfg(test)]
+    pub fn notify_for_test(&self, events: PollEvents) {
+        self.queue.notify(events);
     }
 
     pub fn name(&self) -> Option<UnixName> {
@@ -183,8 +201,7 @@ impl Endpoint {
 
     /// Bytes sent that the peer has not read.
     pub fn unsent(&self) -> usize {
-        let peer = self.state.lock().unwrap().peer.clone();
-        peer.and_then(|peer| peer.upgrade())
+        self.peer()
             .map_or(0, |peer| peer.state.lock().unwrap().queued)
     }
 
@@ -282,6 +299,9 @@ impl Endpoint {
         state.peer = Some(Arc::downgrade(&accepting));
         state.peer_name = name;
         state.peer_credentials = Some(listener);
+        drop(state);
+        target.queue.notify(PollEvents::IN);
+        self.queue.notify(PollEvents::OUT);
         Ok(())
     }
 
@@ -305,18 +325,22 @@ impl Endpoint {
     }
 
     pub fn shutdown(&self, receiving: bool, sending: bool) {
-        let peer = {
+        let change = PollEvents::IN | PollEvents::OUT;
+        {
             let mut state = self.state.lock().unwrap();
             state.receiving_shut |= receiving;
             state.sending_shut |= sending;
-            state.peer.clone()
-        };
+        }
+        self.queue.notify(change);
         if !self.is_datagram()
-            && let Some(peer) = peer.and_then(|peer| peer.upgrade())
+            && let Some(peer) = self.peer()
         {
-            let mut state = peer.state.lock().unwrap();
-            state.receiving_shut |= sending;
-            state.sending_shut |= receiving;
+            {
+                let mut state = peer.state.lock().unwrap();
+                state.receiving_shut |= sending;
+                state.sending_shut |= receiving;
+            }
+            peer.queue.notify(change);
         }
     }
 
@@ -397,15 +421,17 @@ impl Endpoint {
             && last.data.len() + count <= MAX_SEGMENT
         {
             last.data.extend_from_slice(bytes);
-            return Ok(count);
+        } else {
+            state.queue.push_back(Segment {
+                data: bytes.to_vec(),
+                start: 0,
+                sender,
+                credentials,
+                files,
+            });
         }
-        state.queue.push_back(Segment {
-            data: bytes.to_vec(),
-            start: 0,
-            sender,
-            credentials,
-            files,
-        });
+        drop(state);
+        receiver.queue.notify(PollEvents::IN);
         Ok(count)
     }
 
@@ -418,11 +444,19 @@ impl Endpoint {
     }
 
     pub fn receive(&self, buffer: &mut [u8], peek: bool) -> Result<UnixReceived, Errno> {
-        if self.kind == SocketKind::Stream {
+        let was_full = self.is_full();
+        let received = if self.kind == SocketKind::Stream {
             self.receive_stream(buffer, peek)
         } else {
             self.receive_message(buffer, peek)
+        };
+        if was_full
+            && !self.is_full()
+            && let Some(peer) = self.peer()
+        {
+            peer.queue.notify(PollEvents::OUT);
         }
+        received
     }
 
     fn receive_message(&self, buffer: &mut [u8], peek: bool) -> Result<UnixReceived, Errno> {
@@ -594,6 +628,8 @@ impl Drop for Endpoint {
             if lost_data {
                 state.error = Some(Errno::ECONNRESET);
             }
+            drop(state);
+            peer.queue.notify(PollEvents::IN | PollEvents::OUT);
         }
         close_files(files);
     }
@@ -602,8 +638,7 @@ impl Drop for Endpoint {
 impl Endpoint {
     /// The connection was never accepted: that is an error even with nothing sent.
     fn fail_peer(&self) {
-        let peer = self.state.lock().unwrap().peer.clone();
-        if let Some(peer) = peer.and_then(|peer| peer.upgrade()) {
+        if let Some(peer) = self.peer() {
             peer.state.lock().unwrap().error = Some(Errno::ECONNRESET);
         }
     }

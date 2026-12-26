@@ -241,6 +241,12 @@ impl Kernel {
             return Err(Errno::EINVAL.into());
         }
         check_level(socket, level)?;
+        if !matches!(
+            level,
+            SOL_IP | SOL_SOCKET | SOL_TCP | SOL_IPV6 | SOL_NETLINK
+        ) {
+            return Err(Errno::EOPNOTSUPP.into());
+        }
         let value = self.option_bytes(socket, level, name)?;
         let count = value.len().min(size as usize);
         self.write(task, at, &value[..count])?;

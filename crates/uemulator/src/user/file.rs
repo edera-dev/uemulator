@@ -1,25 +1,29 @@
 //! Open files and descriptor tables.
 
 use alloc::collections::BTreeMap;
+use core::any::Any;
 
 use super::errno::Errno;
-use super::host::{HostFile, HostToken, Metadata, PollEvents};
-use super::socket::Socket;
+use super::host::{HostFile, HostToken, Metadata, PollEvents, PollRequest, Terminal};
+use super::wait_queue::{Changes, WaitQueue, Watcher};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::sync::{Arc, Mutex};
 
 pub(crate) const O_ACCMODE: u32 = 0o3;
+pub(crate) const O_RDONLY: u32 = 0;
 pub(crate) const O_WRONLY: u32 = 0o1;
 pub(crate) const O_RDWR: u32 = 0o2;
 pub(crate) const O_CREAT: u32 = 0o100;
 pub(crate) const O_EXCL: u32 = 0o200;
+pub(crate) const O_NOCTTY: u32 = 0o400;
 pub(crate) const O_TRUNC: u32 = 0o1000;
 pub(crate) const O_APPEND: u32 = 0o2000;
 pub(crate) const O_NONBLOCK: u32 = 0o4000;
 pub(crate) const O_DIRECTORY: u32 = 0o200000;
 pub(crate) const O_NOFOLLOW: u32 = 0o400000;
 pub(crate) const O_CLOEXEC: u32 = 0o2000000;
+pub(crate) const O_PATH: u32 = 0o10000000;
 
 /// What a descriptor leads to: a host file, a pipe, a socket, something synthetic. No method
 /// blocks: EAGAIN means "not now", and the system call waits for `poll` to say otherwise.
@@ -56,7 +60,32 @@ pub(crate) trait FileObject: Send + Sync {
     fn host_token(&self) -> Option<HostToken> {
         None
     }
-    fn as_socket(&self) -> Option<&Socket> {
+    /// The same for an object that stands for several (epoll).
+    fn host_requests(&self, events: PollEvents, requests: &mut Vec<PollRequest>) {
+        if let Some(token) = self.host_token() {
+            requests.push(PollRequest { token, events });
+        }
+    }
+    /// Whether every change of what `poll` says is told to those who `watch`. If not, a task that
+    /// sleeps on it has to be looked at over and over.
+    fn notifies(&self) -> bool {
+        false
+    }
+    fn watch(&self, _watcher: &Watcher) {}
+    /// Counts of new input and new room for output, for edge-triggered epoll. `None`: the object
+    /// cannot tell, and `OpenFile::transfers` stands in.
+    fn changes(&self) -> Option<Changes> {
+        None
+    }
+    /// Bytes a read could take now (FIONREAD).
+    fn available(&self) -> Result<usize, Errno> {
+        Err(Errno::ENOTTY)
+    }
+    fn terminal(&self) -> Option<&dyn Terminal> {
+        None
+    }
+    /// For the calls that only one kind of object has.
+    fn as_any(&self) -> Option<&dyn Any> {
         None
     }
 }
@@ -92,6 +121,12 @@ impl FileObject for Box<dyn HostFile> {
     fn host_token(&self) -> Option<HostToken> {
         (**self).token()
     }
+    fn available(&self) -> Result<usize, Errno> {
+        (**self).available()
+    }
+    fn terminal(&self) -> Option<&dyn Terminal> {
+        (**self).terminal()
+    }
 }
 
 /// An open file description: what `dup` and `fork` share.
@@ -99,6 +134,9 @@ pub(crate) struct OpenFile {
     pub object: Box<dyn FileObject>,
     /// The path it was opened by, for `/proc/self/fd` and `fchdir`. Empty if it has none.
     pub path: Vec<u8>,
+    /// Told of each transfer the program tries on it. After one, whatever the object is ready for
+    /// counts as new: a host file cannot say when more arrived.
+    pub transfers: WaitQueue,
     state: Mutex<OpenState>,
 }
 
@@ -113,8 +151,13 @@ impl OpenFile {
         Arc::new(OpenFile {
             object,
             path: path.to_vec(),
+            transfers: WaitQueue::default(),
             state: Mutex::new(OpenState { position: 0, flags }),
         })
+    }
+
+    pub fn object_as<T: Any>(&self) -> Option<&T> {
+        self.object.as_any()?.downcast_ref()
     }
 
     pub fn flags(&self) -> u32 {

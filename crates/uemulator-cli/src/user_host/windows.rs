@@ -29,6 +29,11 @@ impl StdHost {
         })
     }
 
+    /// TODO(hosts): there are no sockets of the host's yet, so nothing to cut off.
+    pub fn without_network(self) -> Self {
+        self
+    }
+
     pub fn working_directory(&self) -> Vec<u8> {
         b"/".to_vec()
     }

@@ -38,7 +38,6 @@ const MSG_TRUNC: u32 = 0x20;
 const MSG_DONTWAIT: u32 = 0x40;
 const MSG_WAITALL: u32 = 0x100;
 const MSG_ERRQUEUE: u32 = 0x2000;
-const MSG_NOSIGNAL: u32 = 0x4000;
 const MSG_MORE: u32 = 0x8000;
 const MSG_WAITFORONE: u32 = 0x10000;
 const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
@@ -144,7 +143,7 @@ struct Incoming {
 
 /// The socket of a file that `Kernel::socket_file` or `is_socket` has checked.
 pub(super) fn socket_of(file: &OpenFile) -> Result<&Socket, Errno> {
-    file.object.as_socket().ok_or(Errno::ENOTSOCK)
+    file.object_as::<Socket>().ok_or(Errno::ENOTSOCK)
 }
 
 /// The bytes a vector asks for; EINVAL past what a signed 64-bit number holds.
@@ -274,7 +273,7 @@ fn parse_address(family: u16, bytes: &[u8]) -> Result<Address, Errno> {
 impl Kernel {
     pub(super) fn is_socket(&self, task: &Task, fd: u64) -> bool {
         self.file(task, fd)
-            .is_ok_and(|file| file.object.as_socket().is_some())
+            .is_ok_and(|file| file.object_as::<Socket>().is_some())
     }
 
     /// The file behind a descriptor that must be a socket.
@@ -439,10 +438,15 @@ impl Kernel {
     }
 
     /// TODO(files): through the kernel's own mounts, once there are any.
-    fn unix_target(&mut self, task: &Task, name: &UnixName) -> Result<UnixTarget, Errno> {
+    fn unix_target(
+        &mut self,
+        task: &Task,
+        kind: SocketKind,
+        name: &UnixName,
+    ) -> Result<UnixTarget, Errno> {
         let path = match name {
             UnixName::Abstract(name) => {
-                let key = UnixKey::Abstract(name.clone());
+                let key = UnixKey::Abstract(kind, name.clone());
                 let endpoint = self.sockets.find(&key).ok_or(Errno::ECONNREFUSED)?;
                 return Ok(UnixTarget::Endpoint(endpoint));
             }
@@ -504,18 +508,32 @@ impl Kernel {
         address: Address,
     ) -> Result<(), Errno> {
         if endpoint.name().is_some() {
-            return Err(match address {
-                Address::Unnamed => return Ok(()),
-                _ => Errno::EINVAL,
-            });
+            return match address {
+                Address::Unnamed => Ok(()),
+                // Linux makes the file before it looks at the socket.
+                Address::Unix(UnixName::Path(name)) => {
+                    let path = self.absolute_path(task, AT_FDCWD, &name)?;
+                    match self.host.metadata(&path, false) {
+                        Ok(_) => Err(Errno::EADDRINUSE),
+                        Err(_) => Err(Errno::EINVAL),
+                    }
+                }
+                _ => Err(Errno::EINVAL),
+            };
         }
         let (name, key) = match address {
             Address::Unnamed => {
-                let name = self.sockets.automatic_name().ok_or(Errno::ENOSPC)?;
-                (UnixName::Abstract(name.clone()), UnixKey::Abstract(name))
+                let name = self
+                    .sockets
+                    .automatic_name(endpoint.kind())
+                    .ok_or(Errno::ENOSPC)?;
+                (
+                    UnixName::Abstract(name.clone()),
+                    UnixKey::Abstract(endpoint.kind(), name),
+                )
             }
             Address::Unix(UnixName::Abstract(name)) => {
-                let key = UnixKey::Abstract(name.clone());
+                let key = UnixKey::Abstract(endpoint.kind(), name.clone());
                 if self.sockets.find(&key).is_some() {
                     return Err(Errno::EADDRINUSE);
                 }
@@ -598,6 +616,7 @@ impl Kernel {
         }
         let file = self.socket_file(task, fd)?;
         let socket = socket_of(&file)?;
+        file.transfers.notify(PollEvents::IN);
         let accepted = match socket.backend() {
             Backend::Host(host) if socket.kind == SocketKind::Stream => {
                 host.socket.accept().map(|(accepted, address)| {
@@ -644,6 +663,7 @@ impl Kernel {
         let socket = socket_of(&file)?;
         let address = self.read_address(task, socket.family, at, size)?;
         let timeout = socket.options.lock().unwrap().send_timeout_ns;
+        file.transfers.notify(PollEvents::IN | PollEvents::OUT);
         match (socket.backend(), address) {
             (Backend::Host(host), Address::Internet(address)) => match host.connect(&address) {
                 Err(errno @ (Errno::EINPROGRESS | Errno::EALREADY)) => {
@@ -660,7 +680,7 @@ impl Kernel {
             (Backend::Host(host), Address::Unspecified) => host.socket.disconnect()?,
             (Backend::Host(_), _) => return Err(Errno::EISCONN.into()),
             (Backend::Unix(endpoint), Address::Unix(name)) => {
-                match self.unix_target(task, &name)? {
+                match self.unix_target(task, socket.kind, &name)? {
                     UnixTarget::Endpoint(target) => {
                         match endpoint.connect(&target, self.credentials(task)) {
                             Err(Errno::EAGAIN) => {
@@ -773,32 +793,6 @@ impl Kernel {
         Ok(0)
     }
 
-    /// The bytes of `vectors` from `skip` on, at most `limit`.
-    fn gather(
-        &mut self,
-        task: &Task,
-        vectors: &[(u64, u64)],
-        mut skip: u64,
-        limit: usize,
-    ) -> Result<Vec<u8>, Errno> {
-        let mut bytes = Vec::new();
-        for &(at, size) in vectors {
-            if skip >= size {
-                skip -= size;
-                continue;
-            }
-            let start = bytes.len();
-            let count = (size - skip).min((limit - start) as u64) as usize;
-            bytes.resize(start + count, 0);
-            self.read(task, at.wrapping_add(skip), &mut bytes[start..])?;
-            skip = 0;
-            if bytes.len() == limit {
-                break;
-            }
-        }
-        Ok(bytes)
-    }
-
     /// Writes `bytes` to `vectors` from `skip` on.
     fn scatter(
         &mut self,
@@ -892,7 +886,7 @@ impl Kernel {
                         });
                     }
                     Some(Address::Unix(name)) if socket.kind == SocketKind::Datagram => {
-                        match self.unix_target(task, name)? {
+                        match self.unix_target(task, socket.kind, name)? {
                             UnixTarget::Endpoint(target) => Some(target),
                             UnixTarget::Host(path) => {
                                 let target = self.host.connect_unix(&path, socket.kind)?;
@@ -950,13 +944,17 @@ impl Kernel {
         if sent > 0 {
             outgoing.files.clear();
         }
+        file.transfers.notify(PollEvents::OUT);
         loop {
-            let bytes = match self.gather(task, &outgoing.vectors, sent, BUFFER_BYTES) {
+            let limit = (total - sent).min(BUFFER_BYTES as u64);
+            let bytes = match self.gather(task, &outgoing.vectors, sent, limit) {
                 Err(_) if sent > 0 => return Ok(sent),
                 bytes => bytes?,
             };
-            let bytes = &bytes[..bytes.len().min((total - sent) as usize)];
-            match self.send_once(task, socket, bytes, &outgoing, flags) {
+            if !is_stream && (bytes.len() as u64) < total {
+                return Err(Errno::EFAULT.into());
+            }
+            match self.send_once(task, socket, &bytes, &outgoing, flags) {
                 Ok(count) => {
                     sent += count as u64;
                     outgoing.files.clear();
@@ -982,17 +980,12 @@ impl Kernel {
                 }
                 Err(_) if sent > 0 => return Ok(sent),
                 Err(Unsent { errno, .. }) => {
-                    if errno == Errno::EPIPE && is_stream && flags & MSG_NOSIGNAL == 0 {
-                        self.broken_pipe(task);
-                    }
+                    // TODO(signals): SIGPIPE for EPIPE on a stream, unless MSG_NOSIGNAL.
                     return Err(errno.into());
                 }
             }
         }
     }
-
-    /// TODO(signals): SIGPIPE.
-    fn broken_pipe(&mut self, _task: &mut Task) {}
 
     pub(super) fn sys_sendto(&mut self, task: &mut Task, arguments: [u64; 6]) -> SyscallResult {
         let [fd, at, size, flags, name, name_size] = arguments;
@@ -1235,6 +1228,7 @@ impl Kernel {
         } else {
             0
         };
+        file.transfers.notify(PollEvents::IN);
         loop {
             let mut buffer = vec![0; (total - got).min(BUFFER_BYTES as u64) as usize];
             match self.receive_once(socket, &mut buffer, flags) {
