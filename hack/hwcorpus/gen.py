@@ -26,6 +26,7 @@ import categories_undefined_state
 import categories_user
 import opcode_map
 import programs
+import smc_categories
 import sweep
 
 CATEGORIES = {}
@@ -42,6 +43,7 @@ GROUPED = {
     **categories_undefined.CATEGORIES,
     **categories_undefined_state.CATEGORIES,
     **categories_user.CATEGORIES,
+    **smc_categories.CATEGORIES,
     **sweep.CATEGORIES,
 }
 CATEGORIES.update(GROUPED)

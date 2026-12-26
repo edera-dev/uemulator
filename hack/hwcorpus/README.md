@@ -32,6 +32,10 @@ same cases; only the expected records could differ, where the vendors do.
 - `undefined.py`, `undefined_table.py`, `approx.py`, `host_only.py`, `provenance.py`: what the manuals
   leave undefined or approximate, what only the recording host has, and which host that is
   (`docs/plans/52-formal-corpus.md`).
+- `smc_categories.py`: self-modifying code and bytes that decode two ways (`hunt.py smc`).
+- `litmus.py`: litmus tests of the memory ordering, on several processors at once. The tests are in
+  `litmus_tests.py`, the x86-TSO model that says what they allow in `litmus_tso.py`, and
+  `litmus_runner.c` with `litmus_driver.S` runs them. Not part of `gen.py`.
 - `runner.c`, `enter.S`: run a case natively and print its record. `runner --derive-hash` prints
   the hash `state_derivation_matches_the_recorder` checks, which pins the state derivation the
   Rust side duplicates.

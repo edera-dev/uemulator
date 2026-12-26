@@ -34,12 +34,14 @@ mod faults;
 mod flow;
 mod hunt;
 mod lanes;
+mod litmus;
 mod mmx;
 mod moves;
 mod muldiv;
 mod opcode_map;
 mod programs;
 mod shifts;
+mod smc;
 mod sse_fp;
 mod sse_int;
 mod state;
@@ -75,6 +77,8 @@ const OVERRIDE_UNDEFINED_BITS: u8 = 41;
 const OVERRIDE_PROCESSOR_REGISTERS: u8 = 42;
 const MODE_USER64: u64 = 1;
 const MODE_COMPAT32: u64 = 2;
+/// Where the code is mapped a second time, in ring 3 (`environment::map_code_alias`).
+const OVERRIDE_CODE_ALIAS: u8 = 60;
 const MXCSR_RESET: u32 = 0x1f80;
 const FCW_RESET: u16 = 0x37f;
 const FSW_TOP_SHIFT: u16 = 11;
@@ -115,6 +119,7 @@ pub(crate) static CORPORA: &[&Corpus] = &[
     &muldiv::CORPUS,
     &programs::CORPUS,
     &shifts::CORPUS,
+    &smc::CORPUS,
     &sse_fp::CORPUS,
     &sse_int::CORPUS,
     &state::CORPUS,
@@ -480,6 +485,7 @@ struct State {
     mxcsr: u32,
     fcw: u16,
     mode: Option<u64>,
+    code_alias: Option<u64>,
     scratch: Vec<u8>,
 }
 
@@ -504,6 +510,7 @@ impl State {
         let mut mxcsr = MXCSR_RESET;
         let mut fcw = FCW_RESET;
         let mut mode = None;
+        let mut code_alias = None;
         for &(register, value) in overrides {
             match register {
                 0..16 => gpr[register as usize] = value,
@@ -514,6 +521,7 @@ impl State {
                 OVERRIDE_UNDEFINED_REGISTER
                 | OVERRIDE_UNDEFINED_BITS
                 | OVERRIDE_PROCESSOR_REGISTERS => {}
+                OVERRIDE_CODE_ALIAS => code_alias = Some(value),
                 _ => panic!("unknown override {register}"),
             }
         }
@@ -525,6 +533,7 @@ impl State {
             mxcsr,
             fcw,
             mode,
+            code_alias,
             scratch,
         }
     }
@@ -782,6 +791,9 @@ impl Corpus {
                 environment::enter_user_process(&mut h, mode == MODE_COMPAT32);
             }
             Some(mode) => panic!("unknown mode {mode}"),
+        }
+        if let Some(alias) = state.code_alias {
+            environment::map_code_alias(&mut h, alias);
         }
         Some(h)
     }

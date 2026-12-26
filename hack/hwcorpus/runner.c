@@ -51,7 +51,8 @@
 // 40 to 49 say what the replay must not compare; they mean nothing here.
 #define FIRST_LABEL_OVERRIDE 40
 #define LAST_LABEL_OVERRIDE 49
-
+// Where to map the code a second time, for cases that store to it through another address.
+#define OVERRIDE_CODE_ALIAS 60
 
 #define PAGE_FAULT_VECTOR 14
 
@@ -289,8 +290,13 @@ int main(int argc, char **argv) {
     hi16_zmm_offset = ebx;
     if (xsave_size > sizeof cap.xsave) abort();
 
+    int code_file = memfd_create("code", MFD_CLOEXEC);
+    if (code_file < 0 || ftruncate(code_file, CODE_MAP)) {
+        perror("memfd");
+        return 1;
+    }
     uint8_t *code = mmap((void *)CODE_PAGE, CODE_MAP, PROT_READ | PROT_WRITE | PROT_EXEC,
-                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+                         MAP_SHARED | MAP_FIXED_NOREPLACE, code_file, 0);
     uint8_t *scratch = mmap((void *)SCRATCH, SCRATCH_BYTES, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     uint8_t *stack = mmap((void *)STACK_MAP, STACK_MAP_BYTES, PROT_READ | PROT_WRITE,
@@ -326,6 +332,7 @@ int main(int argc, char **argv) {
         else entry = first;
         if (!derived) first = entry;
         derived = 1;
+        uint64_t alias = 0;
         for (int i = 0; i < overrides; i++) {
             uint8_t reg;
             uint64_t value;
@@ -335,6 +342,7 @@ int main(int argc, char **argv) {
             else if (reg == OVERRIDE_MXCSR) memcpy(entry.fx + 24, &value, 4);
             else if (reg == OVERRIDE_FCW) memcpy(entry.fx + 0, &value, 2);
             else if (reg == OVERRIDE_MODE) entry.compat32 = value == MODE_COMPAT32;
+            else if (reg == OVERRIDE_CODE_ALIAS) alias = value;
             else if (reg < FIRST_LABEL_OVERRIDE || reg > LAST_LABEL_OVERRIDE) return 3;
         }
         struct entry_state initial = entry;
@@ -348,6 +356,12 @@ int main(int argc, char **argv) {
         entry.target = CODE_BASE + entry_offset;
         __builtin___clear_cache((char *)code, (char *)code + CODE_MAP);
 
+        if (alias && mmap((void *)alias, CODE_MAP, PROT_READ | PROT_WRITE | PROT_EXEC,
+                          MAP_SHARED | MAP_FIXED_NOREPLACE, code_file, 0) != (void *)alias) {
+            perror("alias");
+            return 1;
+        }
+
         memset(&cap, 0, sizeof cap);
         if (!sigsetjmp(back, 1)) {
             // CPU time, so that a busy host does not look like a runaway case.
@@ -357,6 +371,7 @@ int main(int argc, char **argv) {
         }
         struct itimerval off = {0};
         setitimer(ITIMER_PROF, &off, NULL);
+        if (alias) munmap((void *)alias, CODE_MAP);
 
         uint8_t *cursor = record;
         uint64_t rip = cap.gregs[REG_RIP];

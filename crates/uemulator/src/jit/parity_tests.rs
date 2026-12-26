@@ -101,6 +101,7 @@ census!(
     muldiv,
     programs,
     shifts,
+    smc,
     sse_fp,
     sse_int,
     state,
