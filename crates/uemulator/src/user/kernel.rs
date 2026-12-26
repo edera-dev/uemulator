@@ -6,14 +6,18 @@ use core::time::Duration;
 use super::address_space::{Access, AccessFault};
 use super::context::Context;
 use super::errno::Errno;
+use super::event_files::TimerFiles;
 use super::file::{FileTable, O_RDWR, OpenFile};
-use super::host::{ClockKind, PollEvents, PollRequest, UserHost};
+use super::host::{ClockKind, PollEvents, UserHost};
 use super::memory::Memory;
+use super::pipe::PipeRegistry;
 use super::signal::{
     FaultSignal, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGTRAP, SignalHandlers, SignalSet,
 };
 use super::syscall::{self, SyscallEnd};
 use super::task::{Filesystem, Process, Resumed, Shared, Task, TaskId, Wait, shared};
+use super::terminal::{TerminalControl, Terminals};
+use super::wait_queue::Notified;
 use super::{UserConfig, UserExit};
 use crate::cpu::{Cpu, Exception};
 #[cfg(freestanding)]
@@ -71,6 +75,11 @@ pub(crate) struct Kernel {
     /// Every task but the running one, which its handler holds.
     pub tasks: BTreeMap<TaskId, Task>,
     pub processes: BTreeMap<TaskId, Process>,
+    /// Tasks a watched object has changed for since the last look.
+    pub notified: Notified,
+    pub pipes: PipeRegistry,
+    pub timer_files: TimerFiles,
+    pub terminals: Terminals,
     /// Tasks that can run, next first.
     ready: VecDeque<TaskId>,
     /// Set when the first process has ended.
@@ -101,6 +110,10 @@ impl Kernel {
             host: config.host,
             tasks: BTreeMap::new(),
             processes: BTreeMap::new(),
+            notified: Default::default(),
+            pipes: Default::default(),
+            timer_files: Default::default(),
+            terminals: Default::default(),
             ready: VecDeque::new(),
             exit: None,
         };
@@ -113,6 +126,12 @@ impl Kernel {
         let mut files = FileTable::default();
         for number in 0..3 {
             if let Some(stream) = kernel.host.standard_stream(number) {
+                if stream.terminal().is_some() {
+                    kernel.terminals.host = TerminalControl {
+                        session: Some(FIRST_PROCESS),
+                        foreground: FIRST_PROCESS,
+                    };
+                }
                 files.replace(number, OpenFile::new(Box::new(stream), b"", O_RDWR), false);
             }
         }
@@ -145,6 +164,8 @@ impl Kernel {
                 wait: None,
                 resumed: None,
                 sleep_deadline_ns: None,
+                transferred: 0,
+                opened_fifo: None,
                 clear_child_tid: 0,
             },
         );
@@ -198,6 +219,7 @@ impl Kernel {
                     self.make_ready(id);
                 }
                 Turn::Blocked(wait) => {
+                    self.watch(id, &wait);
                     task.wait = Some(wait);
                     self.tasks.insert(id, task);
                 }
@@ -211,13 +233,19 @@ impl Kernel {
 
     /// Resumes the tasks whose wait is over. Returns whether there were any.
     fn resume_sleepers(&mut self) -> bool {
+        self.fire_timer_files();
+        let notified = core::mem::take(&mut *self.notified.lock().unwrap());
         let mut over = Vec::new();
         let mut now = None;
         for (&id, task) in &self.tasks {
             let Some(wait) = &task.wait else {
                 continue;
             };
+            let is_notified = notified.contains(&id);
             let has_file = wait.files.iter().any(|(file, events)| {
+                if !is_notified && file.object.notifies() {
+                    return false;
+                }
                 let always = PollEvents::ERR | PollEvents::HUP;
                 file.object.poll().intersects(*events | always)
             });
@@ -241,15 +269,10 @@ impl Kernel {
             return;
         }
         let mut requests = Vec::new();
-        let mut deadline = None;
+        let mut deadline = self.next_timer_file_ns();
         for wait in self.tasks.values().filter_map(|task| task.wait.as_ref()) {
             for (file, events) in &wait.files {
-                if let Some(token) = file.object.host_token() {
-                    requests.push(PollRequest {
-                        token,
-                        events: *events,
-                    });
-                }
+                file.object.host_requests(*events, &mut requests);
             }
             deadline = match (deadline, wait.deadline_ns) {
                 (Some(one), Some(other)) => Some(u64::min(one, other)),
@@ -308,6 +331,7 @@ impl Kernel {
 
     /// `None`: the task goes on.
     fn system_call(&mut self, task: &mut Task) -> Option<Turn> {
+        self.fire_timer_files();
         let gpr = &self.memory.cpu.gpr;
         let number = gpr[RAX];
         let arguments = [gpr[RDI], gpr[RSI], gpr[RDX], gpr[R10], gpr[R8], gpr[R9]];
@@ -325,8 +349,11 @@ impl Kernel {
             }
             Err(SyscallEnd::Exited) => return Some(Turn::Exited),
         };
+        self.send_terminal_signals();
         task.resumed = None;
         task.sleep_deadline_ns = None;
+        task.transferred = 0;
+        task.opened_fifo = None;
         let flags = self.memory.cpu.eflags_full();
         let cpu = &mut self.memory.cpu;
         cpu.rip += SYSCALL_INSTRUCTION.len() as u64;

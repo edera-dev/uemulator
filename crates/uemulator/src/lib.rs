@@ -93,6 +93,7 @@ pub use user::{
     ClockKind, Errno, FileKind, HostFile, HostToken, Metadata, OpenOptions, PollEvents,
     PollRequest, UserConfig, UserExit, UserHost, run_user_program,
 };
+pub use user::{Terminal, TerminalChange, Termios, WindowSize, termios};
 pub use wisp::{WispClient, WispState, WispStatus};
 
 #[cfg(test)]
