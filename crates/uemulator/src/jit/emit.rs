@@ -8612,11 +8612,13 @@ impl<'a> Gen<'a> {
         self.asm.cmp(count, bytes, true);
         self.asm.b_cond(HI, slow);
         if self.direct() {
-            // What follows is committed before the first access: reach both pages now.
-            self.prove_writable(destination, SCRATCH_A);
+            // What follows is committed before the first access: reach both pages now. The source
+            // first, as the interpreter does: when it faults, the destination's page table entry
+            // must not have become dirty.
             if copies {
                 self.asm.ldrb(SCRATCH_A, source, 0);
             }
+            self.prove_writable(destination, SCRATCH_A);
         }
         self.asm.add(ICOUNT, ICOUNT, count, true);
         self.asm.ldr(SCRATCH_A, CPU, PMU_UNRETIRED_OFFSET);
