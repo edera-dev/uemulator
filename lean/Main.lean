@@ -1,0 +1,189 @@
+import HwCorpus
+import X86
+
+/-!
+`hwcorpus counts DIR`: what each file of the corpus holds.
+`hwcorpus check DIR [--fuel N] [--show N] [CATEGORY...]`: every record against its seed, and the
+model on every case.
+-/
+
+open HwCorpus
+
+def usage : String :=
+  "usage: hwcorpus counts DIR | hwcorpus check DIR [--fuel N] [--show N] [CATEGORY...]"
+
+def corpusFiles (dir : System.FilePath) : IO (Array (String × ByteArray)) := do
+  let entries := (← dir.readDir).filter (·.path.extension == some "bin")
+  let entries := entries.qsort (·.fileName < ·.fileName)
+  entries.mapM fun entry => return (entry.path.fileStem.getD "", ← IO.FS.readBinFile entry.path)
+
+/-- The same lines as `coverage.py --counts`. -/
+def counts (dir : System.FilePath) : IO UInt32 := do
+  let mut total := 0
+  let mut status : UInt32 := 0
+  for (name, bytes) in ← corpusFiles dir do
+    if isCorpus bytes then
+      match Corpus.parse bytes with
+      | .error message => IO.eprintln s!"{name}: {message}"; status := 1
+      | .ok corpus =>
+        let halted := corpus.cases.filter (·.expected.stop == .halted) |>.size
+        total := total + corpus.cases.size
+        IO.println s!"{name}: {corpus.cases.size} cases, {halted} halted, {corpus.cases.size - halted} faulted, {corpus.blobs.size} blobs"
+    else if name.startsWith "opcodes_" then
+      match opcodeMapCounts bytes with
+      | .error message => IO.eprintln s!"{name}: {message}"; status := 1
+      | .ok c => IO.println s!"{name}: {c[0]!} undefined, {c[1]!} defined, {c[2]!} not compared"
+    else IO.println s!"{name}: another format"
+  IO.println s!"total: {total} cases"
+  return status
+
+/-- Counts by a string, for the reasons a case was not checked. -/
+abbrev Tally := Std.TreeMap String Nat compare
+
+def Tally.count (t : Tally) (key : String) (n : Nat := 1) : Tally := t.insert key (t.getD key 0 + n)
+def Tally.merge (a b : Tally) : Tally := b.foldl (fun t key n => t.count key n) a
+
+structure Totals where
+  cases : Nat := 0
+  passed : Nat := 0
+  failed : Nat := 0
+  unspecified : Nat := 0
+  notModelled : Nat := 0
+  tooLong : Nat := 0
+  /-- Cases whose record disagrees with its own seed. -/
+  inconsistent : Nat := 0
+  steps : Nat := 0
+  reasons : Tally := {}
+  disputed : Tally := {}
+  extra : Tally := {}
+  messages : Array String := #[]
+
+def Totals.add (a b : Totals) : Totals :=
+  { cases := a.cases + b.cases, passed := a.passed + b.passed, failed := a.failed + b.failed
+    unspecified := a.unspecified + b.unspecified, notModelled := a.notModelled + b.notModelled
+    tooLong := a.tooLong + b.tooLong, inconsistent := a.inconsistent + b.inconsistent
+    steps := a.steps + b.steps, reasons := a.reasons.merge b.reasons
+    disputed := a.disputed.merge b.disputed, extra := a.extra.merge b.extra
+    messages := a.messages ++ b.messages }
+
+/-- A case's name without its number: the form of instruction it tests. -/
+def formOf (name : String) : String := "_".intercalate (name.splitOn "_").dropLast
+
+def checkCase (category : String) (corpus : Corpus) (fuel : Nat) (t : Totals) (case : Case) :
+    Totals := Id.run do
+  let blob := corpus.blobs[case.blob]!
+  let mut t := { t with cases := t.cases + 1 }
+  match Initial.derive case.seed case.overrides with
+  | .error message =>
+    return { t with inconsistent := t.inconsistent + 1
+                    messages := t.messages.push s!"{category}/{case.name}: {message}" }
+  | .ok initial =>
+    let wrong := case.inconsistencies initial blob
+    unless wrong.isEmpty do
+      t := { t with inconsistent := t.inconsistent + 1
+                    messages := t.messages.push s!"{category}/{case.name}: {wrong}" }
+    let outcome := case.check initial blob fuel
+    t := { t with steps := t.steps + outcome.steps }
+    for flag in outcome.disputed do
+      t := { t with disputed := t.disputed.count s!"{flag} {category}/{formOf case.name}" }
+    for flag in outcome.extra do
+      t := { t with extra := t.extra.count s!"{flag} {category}/{formOf case.name}" }
+    match outcome.verdict with
+    | .passed => return { t with passed := t.passed + 1 }
+    | .failed differences =>
+      let lines := "\n    ".intercalate (differences.toList.take 12)
+      let bytes := String.join ((blob.toList.take 24).map fun b => X86.Decode.hex2 b.toNat)
+      return { t with failed := t.failed + 1
+                      messages := t.messages.push
+                        s!"{category}/{case.name} (seed {hex case.seed.toNat}, code {bytes}):\n  {case.source}\n    {lines}" }
+    | .notModelled what =>
+      return { t with notModelled := t.notModelled + 1, reasons := t.reasons.count what }
+    | .unspecified what =>
+      return { t with unspecified := t.unspecified + 1
+                      reasons := t.reasons.count s!"unspecified: {what}" }
+    | .tooLong => return { t with tooLong := t.tooLong + 1 }
+where
+  hex (n : Nat) : String := HwCorpus.hex n
+
+/-- Cases a task takes. -/
+def chunk : Nat := 64
+
+def checkCorpus (category : String) (corpus : Corpus) (fuel : Nat) : Totals := Id.run do
+  let mut tasks := #[]
+  for i in [0:(corpus.cases.size + chunk - 1) / chunk] do
+    tasks := tasks.push <| Task.spawn fun () =>
+      (corpus.cases.extract (i * chunk) ((i + 1) * chunk)).foldl (checkCase category corpus fuel) {}
+  return tasks.foldl (fun t task => t.add task.get) {}
+
+def pad (width : Nat) (s : String) : String := s ++ "".pushn ' ' (width - s.length)
+def padLeft (width : Nat) (s : String) : String := "".pushn ' ' (width - s.length) ++ s
+
+def row (name : String) (columns : List String) : String :=
+  pad 14 name ++ String.join (columns.map (padLeft 13))
+
+def Totals.row (name : String) (t : Totals) : String :=
+  _root_.row name ([t.cases, t.passed, t.failed, t.unspecified, t.notModelled, t.tooLong,
+    t.inconsistent].map toString)
+
+def largest (t : Tally) (count : Nat) : Array (String × Nat) :=
+  (t.toArray.qsort (·.2 > ·.2)).extract 0 count
+
+structure Options where
+  /-- More steps than this and a case counts as too long. Every snippet halts well before; some of
+  the compiled programs take millions. -/
+  fuel : Nat := 10000
+  show' : Nat := 20
+  categories : List String := []
+
+def parseOptions : List String → Options → Except String Options
+  | [], o => .ok o
+  | "--fuel" :: n :: rest, o => match n.toNat? with
+    | some n => parseOptions rest { o with fuel := n }
+    | none => .error usage
+  | "--show" :: n :: rest, o => match n.toNat? with
+    | some n => parseOptions rest { o with show' := n }
+    | none => .error usage
+  | name :: rest, o =>
+    if name.startsWith "-" then .error usage
+    else parseOptions rest { o with categories := o.categories ++ [name] }
+
+def check (dir : System.FilePath) (o : Options) : IO UInt32 := do
+  match deriveHash with
+  | .ok hash =>
+    if hash ≠ pinnedScratchHash then
+      IO.eprintln s!"the derivation gives {hex hash.toNat}, the recorder {hex pinnedScratchHash.toNat}"
+      return 1
+  | .error message => IO.eprintln message; return 1
+  let mut all : Totals := {}
+  IO.println (row "category" ["cases", "passed", "failed", "unspecified", "not modelled",
+    "too long", "inconsistent"])
+  for (name, bytes) in ← corpusFiles dir do
+    if isCorpus bytes && (o.categories.isEmpty || o.categories.contains name) then
+      match Corpus.parse bytes with
+      | .error message => IO.eprintln s!"{name}: {message}"; return 1
+      | .ok corpus =>
+        let t := checkCorpus name corpus o.fuel
+        IO.println (t.row name)
+        (← IO.getStdout).flush
+        all := all.add t
+  if all.cases = 0 then IO.eprintln "no cases"; return 1
+  IO.println (all.row "total")
+  IO.println s!"{all.steps} instructions"
+  let section' (title : String) (t : Tally) : IO Unit := do
+    unless t.isEmpty do
+      IO.println s!"\n{title}"
+      for (key, n) in largest t o.show' do IO.println s!"{padLeft 7 (toString n)}  {key}"
+  section' "why cases were not checked" all.reasons
+  section' "flags compared by the corpus that the manuals leave undefined" all.disputed
+  section' "defined flags the corpus masks out (compared here)" all.extra
+  unless all.messages.isEmpty do
+    IO.println s!"\n{all.messages.size} failures"
+    for message in all.messages.toList.take o.show' do IO.println message
+  return if all.failed = 0 ∧ all.inconsistent = 0 then 0 else 1
+
+def main : List String → IO UInt32
+  | ["counts", dir] => counts dir
+  | "check" :: dir :: options => match parseOptions options {} with
+    | .ok o => check dir o
+    | .error message => do IO.eprintln message; return 2
+  | _ => do IO.eprintln usage; return 2
