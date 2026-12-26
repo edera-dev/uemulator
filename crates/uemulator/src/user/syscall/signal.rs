@@ -327,7 +327,7 @@ impl Kernel {
     }
 
     /// The process of a living task.
-    fn process_of(&self, task: &Task, id: u64) -> Result<(TaskId, TaskId), Errno> {
+    fn target_task(&self, task: &Task, id: u64) -> Result<(TaskId, TaskId), Errno> {
         let id = id as i32;
         if id <= 0 {
             return Err(Errno::EINVAL);
@@ -341,7 +341,7 @@ impl Kernel {
     }
 
     pub(super) fn sys_tkill(&mut self, task: &Task, target: u64, signal: u64) -> SyscallResult {
-        let (process, target) = self.process_of(task, target)?;
+        let (process, target) = self.target_task(task, target)?;
         let signal = signal_or_probe(signal)?;
         self.check_permission(task, process, signal)?;
         if let Some(number) = signal {
@@ -366,7 +366,7 @@ impl Kernel {
         if process as i32 <= 0 {
             return Err(Errno::EINVAL);
         }
-        let (actual, _) = self.process_of(task, target)?;
+        let (actual, _) = self.target_task(task, target)?;
         if actual != process as u32 {
             return Err(Errno::ESRCH);
         }

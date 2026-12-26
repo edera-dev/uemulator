@@ -3,6 +3,7 @@
 use super::UserExit;
 use super::context::Context;
 use super::errno::Errno;
+use super::futex::MATCH_ANY;
 use super::kernel::Kernel;
 use super::signal::{
     CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, SA_NOCLDSTOP, SA_NOCLDWAIT, SIG_IGN,
@@ -144,6 +145,9 @@ impl Kernel {
         child.usage = Usage::default();
         child.awaits_child = false;
         child.vfork_child = None;
+        child.futex = None;
+        child.robust_list = 0;
+        child.parent_death_signal = 0;
         child.vfork_parent = has(CLONE_VFORK).then_some(task.id);
         if has(CLONE_THREAD) {
             if let Some(process) = self.processes.get_mut(&task.process) {
@@ -177,6 +181,7 @@ impl Kernel {
             process.executable = maker.executable.clone();
             process.command_line = maker.command_line.clone();
             process.limits = maker.limits;
+            process.is_dumpable = maker.is_dumpable;
             if request.flags & CLONE_PARENT != 0 {
                 process.parent = maker.parent;
                 process.creator = maker.creator;
@@ -258,11 +263,14 @@ impl Kernel {
     /// Tells those who share the task's memory that it does so no longer: `vfork`'s parent and
     /// whoever joins the thread.
     pub fn release_address_users(&mut self, task: &mut Task) {
+        self.release_robust_list(task);
         let clear_child_tid = core::mem::take(&mut task.clear_child_tid);
         // Linux leaves the memory alone when nobody else could look at it.
         if clear_child_tid != 0 && crate::sync::Arc::strong_count(&task.address_space) > 1 {
-            // TODO(futex): wake its waiters.
             let _ = self.write(task, clear_child_tid, &0u32.to_le_bytes());
+            if let Ok(key) = self.futex_key(task, clear_child_tid, false) {
+                self.wake_futex(key, 1, MATCH_ANY);
+            }
         }
         if let Some(parent) = task.vfork_parent.take() {
             self.wake(parent);
@@ -329,17 +337,34 @@ impl Kernel {
             reaper = process.parent;
         }
         for child in children {
+            self.tell_of_parent_death(id, child);
             let Some(process) = self.processes.get_mut(&child) else {
                 continue;
             };
             process.parent = reaper;
             process.creator = reaper;
             process.exit_signal = SIGCHLD;
-            // TODO(signals): PR_SET_PDEATHSIG.
             if process.exit.is_some() {
                 self.wake_waiting_parent(reaper);
                 self.remove_unwanted_zombie(child);
             }
+        }
+    }
+
+    /// PR_SET_PDEATHSIG of the tasks of `child`.
+    fn tell_of_parent_death(&mut self, parent: TaskId, child: TaskId) {
+        let Some(process) = self.processes.get(&child) else {
+            return;
+        };
+        let signals: Vec<u8> = process
+            .tasks
+            .iter()
+            .filter_map(|id| self.tasks.get(id))
+            .map(|task| task.parent_death_signal)
+            .filter(|&number| number != 0)
+            .collect();
+        for number in signals {
+            let _ = self.send_to_process(child, SignalInfo::parent_died(number, parent));
         }
     }
 

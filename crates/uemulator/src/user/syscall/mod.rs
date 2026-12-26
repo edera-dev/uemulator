@@ -2,13 +2,17 @@
 //! subject that takes the calling task and returns a `SyscallResult`.
 
 mod file;
+mod futex;
+mod identity;
 mod memory;
 mod process;
 mod signal;
+mod scheduling;
 mod system;
 mod time;
 mod timer;
 
+use self::identity::IdKind;
 use super::errno::Errno;
 use super::kernel::Kernel;
 use super::process::{CLONE_VFORK, CLONE_VM};
@@ -58,6 +62,7 @@ pub(crate) mod number {
     pub const READV: u64 = 19;
     pub const WRITEV: u64 = 20;
     pub const PAUSE: u64 = 34;
+    pub const SCHED_YIELD: u64 = 24;
     pub const NANOSLEEP: u64 = 35;
     pub const GETITIMER: u64 = 36;
     pub const ALARM: u64 = 37;
@@ -75,20 +80,57 @@ pub(crate) mod number {
     pub const GETCWD: u64 = 79;
     pub const READLINK: u64 = 89;
     pub const GETTIMEOFDAY: u64 = 96;
+    pub const GETRLIMIT: u64 = 97;
+    pub const GETRUSAGE: u64 = 98;
+    pub const SYSINFO: u64 = 99;
+    pub const TIMES: u64 = 100;
     pub const GETUID: u64 = 102;
     pub const GETGID: u64 = 104;
+    pub const SETUID: u64 = 105;
+    pub const SETGID: u64 = 106;
     pub const GETEUID: u64 = 107;
     pub const GETEGID: u64 = 108;
+    pub const SETPGID: u64 = 109;
     pub const GETPPID: u64 = 110;
     pub const RT_SIGPENDING: u64 = 127;
     pub const RT_SIGTIMEDWAIT: u64 = 128;
     pub const RT_SIGQUEUEINFO: u64 = 129;
     pub const RT_SIGSUSPEND: u64 = 130;
     pub const SIGALTSTACK: u64 = 131;
+    pub const GETPGRP: u64 = 111;
+    pub const SETSID: u64 = 112;
+    pub const SETREUID: u64 = 113;
+    pub const SETREGID: u64 = 114;
+    pub const GETGROUPS: u64 = 115;
+    pub const SETGROUPS: u64 = 116;
+    pub const SETRESUID: u64 = 117;
+    pub const GETRESUID: u64 = 118;
+    pub const SETRESGID: u64 = 119;
+    pub const GETRESGID: u64 = 120;
+    pub const GETPGID: u64 = 121;
+    pub const SETFSUID: u64 = 122;
+    pub const SETFSGID: u64 = 123;
+    pub const GETSID: u64 = 124;
+    pub const CAPGET: u64 = 125;
+    pub const CAPSET: u64 = 126;
+    pub const GETPRIORITY: u64 = 140;
+    pub const SETPRIORITY: u64 = 141;
+    pub const SCHED_SETPARAM: u64 = 142;
+    pub const SCHED_GETPARAM: u64 = 143;
+    pub const SCHED_SETSCHEDULER: u64 = 144;
+    pub const SCHED_GETSCHEDULER: u64 = 145;
+    pub const SCHED_GET_PRIORITY_MAX: u64 = 146;
+    pub const SCHED_GET_PRIORITY_MIN: u64 = 147;
+    pub const SCHED_RR_GET_INTERVAL: u64 = 148;
+    pub const PRCTL: u64 = 157;
     pub const ARCH_PRCTL: u64 = 158;
+    pub const SETRLIMIT: u64 = 160;
     pub const GETTID: u64 = 186;
     pub const TKILL: u64 = 200;
     pub const TIME: u64 = 201;
+    pub const FUTEX: u64 = 202;
+    pub const SCHED_SETAFFINITY: u64 = 203;
+    pub const SCHED_GETAFFINITY: u64 = 204;
     pub const SET_TID_ADDRESS: u64 = 218;
     pub const RESTART_SYSCALL: u64 = 219;
     pub const TIMER_CREATE: u64 = 222;
@@ -109,9 +151,13 @@ pub(crate) mod number {
     pub const SIGNALFD: u64 = 282;
     pub const SIGNALFD4: u64 = 289;
     pub const RT_TGSIGQUEUEINFO: u64 = 297;
+    pub const GET_ROBUST_LIST: u64 = 274;
     pub const PRLIMIT64: u64 = 302;
+    pub const GETCPU: u64 = 309;
     pub const GETRANDOM: u64 = 318;
     pub const EXECVEAT: u64 = 322;
+    pub const MEMBARRIER: u64 = 324;
+    pub const RSEQ: u64 = 334;
     pub const CLONE3: u64 = 435;
 }
 
@@ -193,7 +239,50 @@ pub(crate) fn dispatch(
         EXIT_GROUP => kernel.sys_exit_group(task, a),
         ARCH_PRCTL => kernel.sys_arch_prctl(task, a, b),
         SET_TID_ADDRESS => kernel.sys_set_tid_address(task, a),
-        SET_ROBUST_LIST => Ok(0),
+        FUTEX => kernel.sys_futex(task, arguments),
+        SET_ROBUST_LIST => kernel.sys_set_robust_list(task, a, b),
+        GET_ROBUST_LIST => kernel.sys_get_robust_list(task, a, b, c),
+        GETPGRP => Ok(kernel.group_of(task) as u64),
+        GETPGID => kernel.sys_getpgid(task, a),
+        SETPGID => kernel.sys_setpgid(task, a, b),
+        GETSID => kernel.sys_getsid(task, a),
+        SETSID => kernel.sys_setsid(task),
+        SETUID => kernel.sys_setid(task, IdKind::User, a),
+        SETGID => kernel.sys_setid(task, IdKind::Group, a),
+        SETREUID => kernel.sys_setreid(task, IdKind::User, a, b),
+        SETREGID => kernel.sys_setreid(task, IdKind::Group, a, b),
+        SETRESUID => kernel.sys_setresid(task, IdKind::User, [a, b, c]),
+        SETRESGID => kernel.sys_setresid(task, IdKind::Group, [a, b, c]),
+        GETRESUID => kernel.sys_getresid(task, IdKind::User, [a, b, c]),
+        GETRESGID => kernel.sys_getresid(task, IdKind::Group, [a, b, c]),
+        SETFSUID => Ok(task.credentials.change_filesystem_user(a as u32) as u64),
+        SETFSGID => Ok(task.credentials.change_filesystem_group(a as u32) as u64),
+        GETGROUPS => kernel.sys_getgroups(task, a, b),
+        SETGROUPS => kernel.sys_setgroups(task, a, b),
+        CAPGET => kernel.sys_capget(task, a, b),
+        CAPSET => kernel.sys_capset(task, a, b),
+        PRCTL => kernel.sys_prctl(task, arguments),
+        GETRLIMIT => kernel.sys_getrlimit(task, a, b),
+        SETRLIMIT => kernel.sys_setrlimit(task, a, b),
+        GETRUSAGE => kernel.sys_getrusage(task, a, b),
+        TIMES => kernel.sys_times(task, a),
+        SYSINFO => kernel.sys_sysinfo(task, a),
+        SCHED_YIELD => kernel.sys_sched_yield(),
+        GETCPU => kernel.sys_getcpu(task, a, b),
+        GETPRIORITY => kernel.sys_getpriority(task, a, b),
+        SETPRIORITY => kernel.sys_setpriority(task, a, b, c),
+        SCHED_GETAFFINITY => kernel.sys_sched_getaffinity(task, a, b, c),
+        SCHED_SETAFFINITY => kernel.sys_sched_setaffinity(task, a, b, c),
+        SCHED_GETSCHEDULER => kernel.sys_sched_getscheduler(task, a),
+        SCHED_SETSCHEDULER => kernel.sys_sched_setscheduler(task, a, Some(b), c),
+        SCHED_GETPARAM => kernel.sys_sched_getparam(task, a, b),
+        SCHED_SETPARAM => kernel.sys_sched_setscheduler(task, a, None, b),
+        SCHED_GET_PRIORITY_MAX => kernel.sys_sched_priority_limit(a, true),
+        SCHED_GET_PRIORITY_MIN => kernel.sys_sched_priority_limit(a, false),
+        SCHED_RR_GET_INTERVAL => kernel.sys_sched_rr_get_interval(task, a, b),
+        MEMBARRIER => kernel.sys_membarrier(task, a, b),
+        // glibc registers one for every thread and does without; no need to log each time.
+        RSEQ => Err(Errno::ENOSYS.into()),
         GETUID => Ok(task.credentials.user.real as u64),
         GETEUID => Ok(task.credentials.user.effective as u64),
         GETGID => Ok(task.credentials.group.real as u64),

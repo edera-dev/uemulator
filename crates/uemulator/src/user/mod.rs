@@ -17,6 +17,7 @@ pub(crate) mod elf;
 pub(crate) mod errno;
 pub(crate) mod exec;
 pub(crate) mod file;
+pub(crate) mod futex;
 pub mod host;
 pub(crate) mod kernel;
 pub(crate) mod memory;
@@ -67,8 +68,8 @@ pub struct UserConfig {
 const DEFAULT_MEMORY_MIB: u32 = 2048;
 
 impl UserConfig {
-    /// `path` is the program's path as the host's filesystem (`UserHost::open`) knows it;
-    /// `arguments` starts with `argv[0]`.
+    /// `path` is the program's path as the host's filesystem (`UserHost::open`) knows it, or
+    /// relative to `working_directory`; `arguments` starts with `argv[0]`.
     pub fn new(host: Box<dyn UserHost>, path: &[u8], arguments: Vec<Vec<u8>>) -> Self {
         UserConfig {
             host,

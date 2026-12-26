@@ -72,6 +72,12 @@ impl Memory {
         None
     }
 
+    pub fn free_and_total_pages(&self) -> (u64, u64) {
+        let total = self.references.len();
+        let free = self.free.len() + total - self.next as usize;
+        (free as u64, total as u64)
+    }
+
     pub fn retain(&mut self, frame: Frame) {
         self.references[frame as usize] += 1;
     }

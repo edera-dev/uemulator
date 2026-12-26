@@ -59,7 +59,10 @@ const RANDOM_BYTES: usize = 16;
 
 /// What `execve` is asked for.
 pub(crate) struct ProgramRequest<'a> {
+    /// Absolute.
     pub path: &'a [u8],
+    /// The path as the caller gave it, which is what the program and a script's interpreter see.
+    pub given_path: &'a [u8],
     pub arguments: &'a [Vec<u8>],
     pub environment: &'a [Vec<u8>],
     /// Where a script's interpreter is looked for if its path is relative.
@@ -91,6 +94,7 @@ impl Kernel {
     /// the program names them, and symbolic links are followed.
     pub fn load_program(&mut self, request: &ProgramRequest) -> Result<Image, Errno> {
         let mut path = request.path.to_vec();
+        let mut given_path = request.given_path.to_vec();
         // Linux gives a program without arguments an empty one: too many trust `argv[0]`.
         let mut arguments = if request.arguments.is_empty() {
             vec![Vec::new()]
@@ -109,14 +113,11 @@ impl Kernel {
             }
             let mut replaced = vec![line.interpreter.clone()];
             replaced.extend(line.argument);
-            replaced.push(path);
+            replaced.push(given_path);
             replaced.extend(arguments.into_iter().skip(1));
             arguments = replaced;
-            path = if line.interpreter.starts_with(b"/") {
-                line.interpreter
-            } else {
-                [request.working_directory, b"/", &line.interpreter].concat()
-            };
+            path = absolute(request.working_directory, &line.interpreter);
+            given_path = line.interpreter;
         };
         let mut address_space = AddressSpace::new(&mut self.memory).ok_or(Errno::ENOMEM)?;
         match self.load_into(&mut address_space, &file, &arguments, request) {
@@ -220,7 +221,7 @@ impl Kernel {
             (AT_SECURE, is_secure as u64),
         ];
         let stack = build_stack(
-            request.path,
+            request.given_path,
             arguments,
             request.environment,
             &random,
@@ -234,6 +235,14 @@ impl Kernel {
         };
         context.gpr[crate::cpu::GPR_RSP] = pointer;
         Ok(context)
+    }
+}
+
+pub(crate) fn absolute(directory: &[u8], path: &[u8]) -> Vec<u8> {
+    if path.starts_with(b"/") {
+        path.to_vec()
+    } else {
+        [directory, b"/", path].concat()
     }
 }
 

@@ -65,7 +65,6 @@ impl Kernel {
         let file = self.file(task, fd)?;
         let mut buffer = vec![0; size.min(MAX_TRANSFER) as usize];
         self.read(task, at, &mut buffer)?;
-        // TODO(signals): SIGPIPE with EPIPE.
         Ok(or_wait(file.write(&buffer), &file, PollEvents::OUT)? as u64)
     }
 

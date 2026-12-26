@@ -7,8 +7,9 @@ use super::address_space::{Access, AccessFault, USER_END};
 use super::context::{Context, SYSCALL_INSTRUCTION};
 use super::credentials::Credentials;
 use super::errno::Errno;
-use super::exec::ProgramRequest;
+use super::exec::{ProgramRequest, absolute};
 use super::file::{FileTable, O_RDWR, OpenFile};
+use super::futex::FutexTable;
 use super::host::{ClockKind, PollEvents, PollRequest, UserHost};
 use super::memory::Memory;
 use super::process::{FIRST_PROCESS, INIT};
@@ -18,7 +19,7 @@ use super::signal::{
 };
 use super::syscall::{self, SyscallEnd};
 use super::task::{
-    Filesystem, Process, Resumed, Shared, Task, TaskId, Usage, Wait, shared, task_name,
+    Filesystem, Process, Resumed, Scheduling, Shared, Task, TaskId, Usage, Wait, shared, task_name,
 };
 use super::{UserConfig, UserExit};
 use crate::cpu::flags::TF;
@@ -112,7 +113,7 @@ pub(crate) struct Kernel {
     file_waiters: BTreeSet<TaskId>,
     next_host_poll_ns: u64,
     /// When the running task's turn began.
-    pub(super) turn_started_ns: u64,
+    pub turn_started_ns: u64,
     /// The running task gives up the rest of its turn when its system call is done.
     pub yield_requested: bool,
     pub next_id: TaskId,
@@ -120,6 +121,7 @@ pub(crate) struct Kernel {
     pub ids_wrapped: bool,
     /// The process group that has the terminal. TODO(terminal): `TIOCSPGRP` sets it.
     pub foreground_group: TaskId,
+    pub futexes: FutexTable,
     /// Set when the first process has ended.
     pub exit: Option<UserExit>,
 }
@@ -157,12 +159,14 @@ impl Kernel {
             next_id: FIRST_PROCESS + 1,
             ids_wrapped: false,
             foreground_group: FIRST_PROCESS,
+            futexes: FutexTable::default(),
             exit: None,
         };
         let credentials = Credentials::new(kernel.host.identity());
         let image = kernel
             .load_program(&ProgramRequest {
-                path: &config.path,
+                path: &absolute(&config.working_directory, &config.path),
+                given_path: &config.path,
                 arguments: &config.arguments,
                 environment: &config.environment,
                 working_directory: &config.working_directory,
@@ -216,6 +220,10 @@ impl Kernel {
             awaits_child: false,
             vfork_child: None,
             vfork_parent: None,
+            futex: None,
+            robust_list: 0,
+            scheduling: Scheduling::default(),
+            parent_death_signal: 0,
         };
         kernel.tasks.insert(FIRST_PROCESS, Box::new(task));
         kernel.make_ready(FIRST_PROCESS);
@@ -260,6 +268,7 @@ impl Kernel {
         if let Some(wait) = task.wait.take() {
             self.forget_wait(id, &wait);
         }
+        self.leave_futex(&mut task);
         Some(task)
     }
 
@@ -453,6 +462,10 @@ impl Kernel {
         let gpr = &self.memory.cpu.gpr;
         let number = gpr[RAX];
         let arguments = [gpr[RDI], gpr[RSI], gpr[RDX], gpr[R10], gpr[R8], gpr[R9]];
+        if task.resumed.is_none() && task.futex.is_some() {
+            // A signal ended the futex call that slept last.
+            self.leave_futex(task);
+        }
         let result = syscall::dispatch(self, task, number, arguments);
         let value = match result {
             Ok(value) => value,

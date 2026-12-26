@@ -5,6 +5,7 @@ use super::address_space::AddressSpace;
 use super::context::Context;
 use super::credentials::Credentials;
 use super::file::{FileTable, OpenFile};
+use super::futex::FutexSleep;
 use super::host::PollEvents;
 use super::signal::{ProcessSignals, SignalHandlers, SignalSet, TaskSignals};
 #[cfg(freestanding)]
@@ -83,6 +84,13 @@ pub(crate) struct Task {
     pub vfork_child: Option<TaskId>,
     /// The task that sleeps until this one runs another program or exits.
     pub vfork_parent: Option<TaskId>,
+    /// Set from the moment a futex call sleeps until it returns.
+    pub futex: Option<FutexSleep>,
+    /// The program's list of robust futexes it holds (`struct robust_list_head`), or 0.
+    pub robust_list: u64,
+    pub scheduling: Scheduling,
+    /// PR_SET_PDEATHSIG.
+    pub parent_death_signal: u8,
 }
 
 /// Longest `comm`, without its terminating zero.
@@ -91,6 +99,15 @@ pub(crate) const MAX_NAME: usize = 15;
 pub(crate) fn task_name(path: &[u8]) -> Vec<u8> {
     let name = super::kernel::file_name(path);
     name[..name.len().min(MAX_NAME)].to_vec()
+}
+
+/// Kept for the program to read back; every task gets its turn whatever it says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Scheduling {
+    pub policy: u32,
+    /// Of the real-time policies.
+    pub priority: u32,
+    pub nice: i32,
 }
 
 /// What `getrusage` counts.
@@ -161,6 +178,9 @@ pub(crate) struct Process {
     /// Its orphaned descendants become its children (`PR_SET_CHILD_SUBREAPER`).
     pub child_subreaper: bool,
     pub limits: Limits,
+    pub is_dumpable: bool,
+    /// `membarrier` commands it registered for.
+    pub registered_barriers: u32,
 }
 
 impl Process {
@@ -188,6 +208,8 @@ impl Process {
             has_executed: false,
             child_subreaper: false,
             limits: Limits::default(),
+            is_dumpable: true,
+            registered_barriers: 0,
         }
     }
 }
