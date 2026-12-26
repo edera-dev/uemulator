@@ -214,6 +214,7 @@ impl Context {
 
 fn host_mmu_mode(value: u32) -> HostMmuMode {
     match value {
+        HOST_MMU_AUTO => HostMmuMode::Auto,
         HOST_MMU_ON => HostMmuMode::On,
         HOST_MMU_OFF => HostMmuMode::Off,
         _ => HostMmuMode::Auto,

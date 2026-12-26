@@ -20,7 +20,7 @@
 # env: UEMU (default target/release/uemulator).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-export UEMU=${UEMU:-$root/target/release/uemulator}
+UEMU=${UEMU:-$root/target/release/uemulator}
 kernel= initramfs= machine= commands=$root/hack/perf/guest/all.txt rounds=5
 options=() boot_options=()
 while [ $# -gt 0 ]; do
@@ -35,15 +35,17 @@ while [ $# -gt 0 ]; do
     *) options+=("$1"); shift ;;
     esac
 done
+UEMU=$(realpath "$UEMU" 2>/dev/null || echo "$UEMU")
 [ -x "$UEMU" ] || { echo "no $UEMU; run cargo build --release -p uemulator-cli first" >&2; exit 1; }
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # The harnesses compare binaries, so each mode is one: a script that adds the option. `exec` keeps
-# the process they time, count instructions of and kill the emulator itself.
+# the process they time, count instructions of and kill the emulator itself. The path is written
+# out because guest/drive.py gets the script itself in UEMU.
 builds=()
 for mode in off auto on; do
-    printf '#!/bin/sh\nexec "$UEMU" "$@" --host-mmu %s\n' "$mode" >"$work/$mode"
+    printf '#!/bin/bash\nexec %q "$@" --host-mmu %s\n' "$UEMU" "$mode" >"$work/$mode"
     chmod +x "$work/$mode"
     builds+=("$mode=$work/$mode")
 done
