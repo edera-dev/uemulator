@@ -1252,8 +1252,34 @@ where
     Ok(cli)
 }
 
+/// `uemulator run` alone. Scripts start many programs, and describing the other subcommands to
+/// clap takes half a millisecond.
+#[derive(Parser)]
+#[command(name = "uemulator")]
+struct RunCli {
+    #[command(subcommand)]
+    cmd: RunCmd,
+}
+
+#[derive(Subcommand)]
+enum RunCmd {
+    #[command(name = "run")]
+    Program(user_program::ProgramArgs),
+}
+
 fn main() -> ExitCode {
-    let cli = match parse_cli(std::env::args_os()) {
+    // Anything but a well-formed `run` goes the long way, for its messages and its help.
+    let program = std::env::args_os()
+        .nth(1)
+        .filter(|command| command == "run")
+        .and_then(|_| RunCli::try_parse().ok())
+        .map(|cli| match cli.cmd {
+            RunCmd::Program(program) => Cli {
+                cmd: Cmd::Program(program),
+            },
+        });
+    let parsed = program.map_or_else(|| parse_cli(std::env::args_os()), Ok);
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(error) => {
             let _ = error.print();

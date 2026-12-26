@@ -55,8 +55,9 @@ const _: () = assert!(MAX_BLOCKS as u64 <= 1 << SLOT_BLOCK_BITS);
 
 /// One slot of the direct-mapped jump cache. `#[repr(C)]` with a power-of-two size because the
 /// chain stub in `arch_*.rs` indexes the table and reads `rip`, `phys_addr` and `code_addr` at
-/// these offsets (`JUMP_ENTRY_*`). An empty slot has `code_addr == 0`, and a `phys_addr` no block
-/// has, tagged or not, so that comparing that is enough for a stub.
+/// these offsets (`JUMP_ENTRY_*`). An empty slot has `code_addr == 0`, and either a `phys_addr` no
+/// block has, tagged or not, or a `rip` that belongs in another slot (`empty_jump_cache`), so that
+/// comparing those is enough for a stub.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct JumpEntry {
@@ -79,6 +80,20 @@ impl Default for JumpEntry {
             block: 0,
         }
     }
+}
+
+/// An empty jump cache in pages the allocator hands over untouched: 2 MB that a short user-mode
+/// program hardly looks at. All zeros is an empty slot anywhere but in the slot of rip 0.
+fn empty_jump_cache() -> Box<[JumpEntry]> {
+    const WORDS: usize = size_of::<JumpEntry>() / size_of::<u64>();
+    type Zeros = [u64; WORDS];
+    const _: () = assert!(size_of::<JumpEntry>() == size_of::<Zeros>());
+    const _: () = assert!(align_of::<JumpEntry>() == align_of::<Zeros>());
+    let zeros = vec![[0u64; WORDS]; 1 << JUMP_CACHE_BITS].into_boxed_slice();
+    // SAFETY: the same layout, and a `JumpEntry` (`repr(C)`) is integers, for which 0 is valid.
+    let mut entries = unsafe { Box::from_raw(Box::into_raw(zeros) as *mut [JumpEntry]) };
+    entries[jump_cache_hash(0)] = JumpEntry::default();
+    entries
 }
 
 // Read by the chain stubs in `arch_a64.rs` and `arch_x64.rs`.
@@ -368,7 +383,18 @@ pub(crate) struct Jit {
     /// decodes outside the lock.
     decoded: Decoded,
     scratch: arch::Scratch,
+    /// `interpret_first`; `None` compiles code the first time it runs.
+    cold: Option<ColdCounts>,
 }
+
+/// How often code that is not compiled has run, by a hash of its physical address: a collision
+/// only compiles a block early.
+struct ColdCounts {
+    threshold: u8,
+    counts: Box<[u8]>,
+}
+
+const COLD_COUNTS: usize = 1 << 14;
 
 /// What every handle shares. Blocks and links are added and patched under `state`; the chain
 /// stubs and direct links read them without it.
@@ -809,7 +835,7 @@ impl Jit {
             let prologue = arch::prologue(base + segment_offset as u64);
             exec_mem.write_bytes(segment_offset, &prologue.code);
             blocks_start = (prologue.code.len() + HEADER_ALIGN - 1) & !(HEADER_ALIGN - 1);
-            let addrs = arch::addrs(&prologue, chaining);
+            let addrs = arch::addrs(&prologue, chaining, segment_addrs.first());
             segment_symbols.push(arch::relocation_symbols(&addrs));
             segment_addrs.push(addrs);
         }
@@ -864,7 +890,8 @@ impl Jit {
             scratch: Default::default(),
             returns: ReturnRings::new(shared.segment_addrs[0].chain),
             shared,
-            jump_cache: vec![JumpEntry::default(); 1 << JUMP_CACHE_BITS].into_boxed_slice(),
+            cold: None,
+            jump_cache: empty_jump_cache(),
         }
     }
 
@@ -898,6 +925,31 @@ impl Jit {
             drop(state);
             self.sync();
         }
+    }
+
+    /// Leaves code to the interpreter the first `times` times it is entered. Compiling a block
+    /// costs as much as interpreting it some ten times, and most of what a short program runs, it
+    /// runs once.
+    pub fn interpret_first(&mut self, times: u8) {
+        self.cold = (times > 0).then(|| ColdCounts {
+            threshold: times,
+            counts: vec![0; COLD_COUNTS].into_boxed_slice(),
+        });
+    }
+
+    /// Whether the code at `phys_addr` is left to the interpreter this time. Never again once it
+    /// was compiled: the count stays, also when the block goes.
+    fn is_cold(&mut self, phys_addr: u64) -> bool {
+        let Some(cold) = &mut self.cold else {
+            return false;
+        };
+        let slot = (phys_addr ^ (phys_addr >> COLD_COUNTS.ilog2())) as usize % COLD_COUNTS;
+        let count = &mut cold.counts[slot];
+        if *count >= cold.threshold {
+            return false;
+        }
+        *count += 1;
+        true
     }
 
     /// Gives the cache a store to reuse compiled blocks from and record them in (`jit/persist.rs`).
@@ -1794,6 +1846,11 @@ impl Cpu {
         // Another vCPU may have flushed the buffer or evicted a segment since this one last ran a
         // block.
         jit.sync();
+        // Before the lookups, which are slower: what is still cold has no block.
+        if jit.is_cold(phys_addr) {
+            self.jit = Some(jit);
+            return self.interpret_straight_line();
+        }
         let cached = match jit.lookup_straddler(self, rip, phys_addr) {
             Some(code) => Some(code),
             None => jit.lookup(rip, phys_addr),
@@ -1925,6 +1982,43 @@ mod tests {
     // aarch64 `b` reaches +-128 MiB from a block back to the stubs at the start of its segment.
     const _: () = assert!(SEGMENT_SIZE <= 128 << 20);
     const _: () = assert!(CODE_HEADROOM < SEGMENT_SIZE);
+
+    #[test]
+    fn no_rip_finds_anything_in_an_empty_jump_cache() {
+        for (slot, entry) in empty_jump_cache().iter().enumerate() {
+            assert_eq!(entry.code_addr, 0);
+            assert!(jump_cache_hash(entry.rip) != slot || entry.phys_addr == u64::MAX);
+        }
+    }
+
+    #[test]
+    fn cold_code_is_interpreted_as_often_as_asked_and_then_compiled() {
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&ADD_THEN_JMP_NEXT);
+        let mut jit = new_jit();
+        jit.interpret_first(2);
+        cpu.jit = Some(Box::new(jit));
+        cpu.next_event = u64::MAX;
+        let mut translated = Vec::new();
+        for _ in 0..4 {
+            let icount = cpu.icount;
+            cpu.rip = CODE_BASE;
+            cpu.gpr[0] = 5;
+            cpu.gpr[1] = 2;
+            // `Cpu::run` counts a block's first instruction.
+            cpu.icount += 1;
+            cpu.step_block().unwrap();
+            assert_eq!(cpu.gpr[0], 7);
+            translated.push(cpu.jit.as_ref().unwrap().stats().translated);
+            if translated.last() == Some(&0) {
+                assert_eq!(cpu.rip, CODE_BASE + 5);
+                assert_eq!(cpu.icount, icount + 2);
+            }
+        }
+        assert_eq!(translated[..2], [0, 0]);
+        assert!(translated[2] > 0);
+        assert_eq!(translated[3], translated[2], "found again");
+    }
 
     #[test]
     fn lookup_misses_before_translation_and_hits_afterwards() {

@@ -65,4 +65,46 @@ impl Cpu {
         }
         Ok(())
     }
+
+    /// For a CPU with a JIT, which interprets only what is cold: entries of neighbouring
+    /// instructions are pages apart in the full-size cache, and touching those for the first time
+    /// costs more than the decoding.
+    pub(crate) fn shrink_decode_cache(&mut self) {
+        const ENTRIES: usize = 1 << 12;
+        self.decode_cache = super::empty_decode_cache(ENTRIES);
+    }
+
+    /// Interprets from RIP, whose first instruction the caller has counted, up to the first taken
+    /// branch: whoever enters the code there next counts it (`Jit::interpret_first`).
+    #[cfg(feature = "jit")]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn interpret_straight_line(&mut self) -> ExecResult<()> {
+        loop {
+            let insn = self.fetch_decode()?;
+            let next = self.rip.wrapping_add(insn.len as u64);
+            self.exec_interpreted(&insn)?;
+            if self.rip != next || self.icount >= self.next_event {
+                return Ok(());
+            }
+            self.interrupt_shadow = false;
+            self.icount += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::empty_decode_cache;
+    use super::*;
+
+    #[test]
+    fn a_zeroed_decode_cache_entry_is_an_empty_one() {
+        for entry in empty_decode_cache(4) {
+            assert_eq!((entry.gpa, entry.generation), (0, 0));
+            assert_eq!(
+                format!("{:?}", entry.insn),
+                format!("{:?}", Insn::default())
+            );
+        }
+    }
 }

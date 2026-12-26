@@ -2228,7 +2228,7 @@ impl Cpu {
         let rip = self.fetch_linear()?;
         let mode = self.code_mode();
         let pa = self.translate(rip, AccessKind::Exec, false)?;
-        let slot = (pa ^ (pa >> 16)) as usize & (DECODE_CACHE_ENTRIES - 1);
+        let slot = (pa ^ (pa >> 16)) as usize & (self.decode_cache.len() - 1);
         let cached = &self.decode_cache[slot];
         if cached.gpa == pa && cached.generation == self.decode_cache_generation {
             let insn = cached.insn;

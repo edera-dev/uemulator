@@ -165,21 +165,25 @@ pub(crate) fn run_code(
     arguments: &[&str],
     prepare: impl Fn(&MemoryHost),
 ) -> (UserExit, MemoryHost) {
-    let run = |jit| {
+    let run = |jit, cold_runs| {
         let host = MemoryHost::default();
         host.add_file("/program", &elf_program(code, 0x2000));
         prepare(&host);
         let mut all = vec![b"/program".to_vec()];
         all.extend(arguments.iter().map(|text| text.as_bytes().to_vec()));
-        let config = UserConfig::new(Box::new(host.clone()), b"/program", all)
+        let mut config = UserConfig::new(Box::new(host.clone()), b"/program", all)
             .memory_mib(TEST_MEMORY_MIB)
             .jit(jit);
+        config.cold_runs = cold_runs;
         let exit = run_user_program(config).expect("the program loads");
         (exit, host)
     };
-    let interpreted = run(JitMode::Off);
-    let compiled = run(JitMode::Auto);
-    assert_eq!(interpreted.0, compiled.0);
-    assert_eq!(interpreted.1.output(), compiled.1.output());
+    let interpreted = run(JitMode::Off, 0);
+    // All code compiled, and code that is compiled once it has run a few times.
+    for cold_runs in [0, 3] {
+        let compiled = run(JitMode::Auto, cold_runs);
+        assert_eq!(interpreted.0, compiled.0);
+        assert_eq!(interpreted.1.output(), compiled.1.output());
+    }
     interpreted
 }

@@ -20,6 +20,8 @@ pub mod host;
 pub(crate) mod kernel;
 pub(crate) mod memory;
 pub(crate) mod signal;
+#[cfg(test)]
+mod speed_tests;
 pub(crate) mod syscall;
 pub(crate) mod task;
 #[cfg(test)]
@@ -55,9 +57,14 @@ pub struct UserConfig {
     pub(crate) working_directory: Vec<u8>,
     pub(crate) memory_mib: u32,
     pub(crate) jit: JitMode,
+    /// Times code is interpreted before it is compiled.
+    pub(crate) cold_runs: u8,
 }
 
 const DEFAULT_MEMORY_MIB: u32 = 2048;
+/// Of 0 to 250, 16 to 64 started programs fastest, and long runs did not mind
+/// (`docs/plans/52-user-mode.md`, "Measurements").
+const DEFAULT_COLD_RUNS: u8 = 16;
 
 impl UserConfig {
     /// `path` is the program's path as the host's filesystem (`UserHost::open`) knows it;
@@ -71,6 +78,7 @@ impl UserConfig {
             working_directory: b"/".to_vec(),
             memory_mib: DEFAULT_MEMORY_MIB,
             jit: JitMode::Auto,
+            cold_runs: DEFAULT_COLD_RUNS,
         }
     }
 

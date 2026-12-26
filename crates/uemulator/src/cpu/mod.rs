@@ -69,6 +69,7 @@ mod x87_float;
 pub(crate) mod xsave;
 
 use crate::snapshot::Snapshot;
+use alloc::alloc::{Layout, alloc_zeroed};
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 
 use crate::sync::Arc;
@@ -644,6 +645,22 @@ pub(crate) struct DecodeCacheEntry {
 }
 
 pub(crate) const DECODE_CACHE_ENTRIES: usize = 1 << 16;
+
+/// `entries`, a power of two, straight from the allocator's zeroed path, which maps fresh pages
+/// lazily: a short user-mode program looks at few of them.
+fn empty_decode_cache(entries: usize) -> Vec<DecodeCacheEntry> {
+    assert!(entries.is_power_of_two());
+    let layout = Layout::array::<DecodeCacheEntry>(entries).unwrap();
+    // SAFETY: the layout is not empty.
+    let pointer = unsafe { alloc_zeroed(layout) };
+    if pointer.is_null() {
+        alloc::alloc::handle_alloc_error(layout);
+    }
+    // SAFETY: allocated at exactly the layout the `Vec` frees with. An entry is integers, `bool`s
+    // and a `CodeMode`, whose first variant is 0, so all zeros is a valid one.
+    unsafe { Vec::from_raw_parts(pointer.cast(), entries, entries) }
+}
+
 /// Entries kept in `Cpu::trace` (debug only).
 const TRACE_CAPACITY: usize = 64;
 /// How many of the newest `trace` entries `dump` prints.
@@ -1428,14 +1445,7 @@ impl Cpu {
             tlb_holds_ac_translations: false,
             ram_base: 0,
             decode_cache: if has_machine_state {
-                vec![
-                    DecodeCacheEntry {
-                        gpa: 0,
-                        generation: 0,
-                        insn: Insn::default()
-                    };
-                    DECODE_CACHE_ENTRIES
-                ]
+                empty_decode_cache(DECODE_CACHE_ENTRIES)
             } else {
                 Vec::new()
             },

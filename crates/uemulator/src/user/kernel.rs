@@ -96,6 +96,10 @@ impl Kernel {
                 return Err(Error::JitUnavailable);
             }
         }
+        if let Some(jit) = &mut cpu.jit {
+            jit.interpret_first(config.cold_runs);
+            cpu.shrink_decode_cache();
+        }
         let mut kernel = Kernel {
             memory: Memory::new(cpu),
             host: config.host,

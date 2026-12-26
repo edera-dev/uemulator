@@ -591,7 +591,9 @@ fn count_transition(a: &mut Asm, kind: Transition) {
     }
 }
 
-pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
+/// `first` is what an earlier segment got: the host's features are taken from there, since every
+/// CPUID is an exit to the hypervisor when the host is a virtual machine, some 10 µs.
+pub(crate) fn addrs(prologue: &Prologue, chaining: bool, first: Option<&Addrs>) -> Addrs {
     Addrs {
         exec: helpers::helper_exec as *const () as usize as u64,
         ld: helpers::helper_load_via_out as *const () as usize as u64,
@@ -605,7 +607,9 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
         pause: helpers::helper_pause as *const () as usize as u64,
         sti: helpers::helper_sti as *const () as usize as u64,
         rotate_flags: helpers::helper_set_rotate_flags as *const () as usize as u64,
-        vector_features: super::emit_x64::HostVectorFeatures::detect(),
+        vector_features: first.map_or_else(super::emit_x64::HostVectorFeatures::detect, |first| {
+            first.vector_features
+        }),
         exit_ok: prologue.exit_ok,
         exit_fail: prologue.exit_fail,
         chain: if chaining { prologue.chain } else { 0 },

@@ -1362,6 +1362,9 @@ impl Jit {
         self.shared.lock().persistent = cache;
     }
 
+    /// This backend always leaves code to the interpreter first (`COMPILE_THRESHOLD`).
+    pub fn interpret_first(&mut self, _times: u8) {}
+
     /// A debugger wrote guest memory: what compiles from now on may be its breakpoints, not the
     /// guest's code, so it is not recorded.
     pub fn stop_recording(&self) {
