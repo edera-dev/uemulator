@@ -16,6 +16,7 @@ mod term;
 mod test_support;
 mod user_host;
 mod user_program;
+mod user_program_check;
 mod usernet;
 
 use std::io::IsTerminal;

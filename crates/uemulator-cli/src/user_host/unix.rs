@@ -4,8 +4,9 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions as StdOpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::BorrowedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use uemulator::{
@@ -13,12 +14,22 @@ use uemulator::{
     PollRequest, UserHost,
 };
 
+use super::unix_errors::errno;
+use super::unix_poll::poll;
 use super::{clock_ns, fill_random};
+
+/// Where people keep their files, which the program sees beside the `--sysroot`'s directories.
+#[cfg(target_vendor = "apple")]
+const HOST_DIRECTORIES: &[&[u8]] = &[b"Users", b"Volumes", b"private"];
+#[cfg(not(target_vendor = "apple"))]
+const HOST_DIRECTORIES: &[&[u8]] = &[b"home", b"root", b"mnt", b"media", b"tmp"];
 
 pub struct StdHost {
     root: PathBuf,
     /// Paths go to the host as they are.
     is_host_root: bool,
+    /// What is not in `HOST_DIRECTORIES` comes from here.
+    sysroot: Option<PathBuf>,
     debug: bool,
     started: Instant,
 }
@@ -28,27 +39,61 @@ impl StdHost {
         Ok(StdHost {
             is_host_root: root.is_none(),
             root: root.map_or_else(|| Ok(PathBuf::from("/")), |root| root.canonicalize())?,
+            sysroot: None,
             debug,
             started: Instant::now(),
         })
     }
 
+    pub fn sysroot(mut self, directory: &Path) -> io::Result<Self> {
+        self.sysroot = Some(directory.canonicalize()?);
+        Ok(self)
+    }
+
+    /// Whether the top-level directory of `relative` is the host's.
+    fn is_host_path(&self, relative: &[u8]) -> bool {
+        let top = relative.split(|&byte| byte == b'/').next();
+        self.sysroot.is_none() || top.is_some_and(|top| HOST_DIRECTORIES.contains(&top))
+    }
+
     /// Where the program starts: here, unless it cannot see here.
     pub fn working_directory(&self) -> Vec<u8> {
-        match std::env::current_dir() {
-            Ok(directory) if self.is_host_root => directory.as_os_str().as_encoded_bytes().to_vec(),
-            _ => b"/".to_vec(),
-        }
+        let directory = std::env::current_dir().ok();
+        directory
+            .map(|directory| directory.as_os_str().as_bytes().to_vec())
+            .filter(|path| self.is_host_root && self.is_host_path(relative(path)))
+            .unwrap_or_else(|| b"/".to_vec())
+    }
+
+    /// What the user typed for the program.
+    pub fn program_path(&self, program: &OsStr) -> Vec<u8> {
+        program.as_bytes().to_vec()
+    }
+
+    pub fn environment(&self) -> Vec<Vec<u8>> {
+        let variables = std::env::vars_os()
+            .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()));
+        #[cfg(target_vendor = "apple")]
+        return super::environment::from_macos(variables, self.is_host_root);
+        #[cfg(not(target_vendor = "apple"))]
+        variables
+            .map(|(name, value)| [name.as_slice(), b"=", &value].concat())
+            .collect()
     }
 
     fn host_path(&self, path: &[u8]) -> Result<PathBuf, Errno> {
-        let relative = path
-            .iter()
-            .position(|&byte| byte != b'/')
-            .map_or(&[][..], |start| &path[start..]);
-        let relative: &OsStr = std::os::unix::ffi::OsStrExt::from_bytes(relative);
-        Ok(self.root.join(relative))
+        let relative = relative(path);
+        let root = match &self.sysroot {
+            Some(sysroot) if !self.is_host_path(relative) => sysroot,
+            _ => &self.root,
+        };
+        Ok(root.join(OsStr::from_bytes(relative)))
     }
+}
+
+fn relative(path: &[u8]) -> &[u8] {
+    let start = path.iter().position(|&byte| byte != b'/');
+    start.map_or(&[], |start| &path[start..])
 }
 
 impl UserHost for StdHost {
@@ -101,21 +146,11 @@ impl UserHost for StdHost {
     }
 
     fn wait(&mut self, requests: &[PollRequest], timeout_ns: Option<u64>) {
-        // One more than `poll` counts in, so a deadline has passed when it returns.
-        let timeout = timeout_ns.map(|ns| Duration::from_nanos(ns) + Duration::from_millis(1));
-        let mut entries: Vec<libc::pollfd> = requests
+        let mut entries: Vec<_> = requests
             .iter()
-            .map(|request| libc::pollfd {
-                fd: request.token.0 as libc::c_int,
-                events: request.events.0 as libc::c_short,
-                revents: 0,
-            })
+            .map(|request| (request.token.0 as libc::c_int, request.events))
             .collect();
-        let timeout = timeout.map_or(-1, |timeout| timeout.as_millis() as libc::c_int);
-        // SAFETY: `entries` is a live array of that many `pollfd`s for the whole call.
-        unsafe {
-            libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, timeout);
-        }
+        poll(&mut entries, timeout_ns.map(Duration::from_nanos));
     }
 
     fn log(&mut self, message: &str) {
@@ -164,14 +199,10 @@ struct StandardStream {
 impl StandardStream {
     /// Readiness of this moment. The descriptor itself stays blocking: other programs share it.
     fn ready(&self) -> PollEvents {
-        let mut entry = libc::pollfd {
-            fd: self.number as libc::c_int,
-            events: libc::POLLIN | libc::POLLOUT,
-            revents: 0,
-        };
-        // SAFETY: one live `pollfd`.
-        unsafe { libc::poll(&mut entry, 1, 0) };
-        PollEvents(entry.revents as u16)
+        let wanted = PollEvents::IN | PollEvents::OUT;
+        let mut entry = [(self.number as libc::c_int, wanted)];
+        poll(&mut entry, Some(Duration::ZERO));
+        entry[0].1
     }
 }
 
@@ -240,12 +271,12 @@ fn convert_metadata(metadata: &std::fs::Metadata) -> Metadata {
             FileKind::Regular
         },
         permissions: metadata.mode() as u16 & 0o7777,
-        device: metadata.dev(),
+        device: linux_device(metadata.dev()),
         inode: metadata.ino(),
         links: metadata.nlink(),
         user: metadata.uid(),
         group: metadata.gid(),
-        special_device: metadata.rdev(),
+        special_device: linux_device(metadata.rdev()),
         size: metadata.size(),
         blocks: metadata.blocks(),
         accessed_ns: metadata.atime() * NS_PER_SECOND + metadata.atime_nsec(),
@@ -254,30 +285,47 @@ fn convert_metadata(metadata: &std::fs::Metadata) -> Metadata {
     }
 }
 
-fn errno(error: io::Error) -> Errno {
-    // The same numbers on every Unix up to ERANGE, except EAGAIN and EDEADLK.
-    if let Some(number) = error.raw_os_error()
-        && number <= libc::ERANGE
-        && number != libc::EDEADLK
-        && number != libc::EAGAIN
-    {
-        return Errno(number);
+/// A device number as Linux writes it, which is the host's own on Linux.
+fn linux_device(device: u64) -> u64 {
+    const LOW_MINOR: u64 = 0xff;
+    const LOW_MAJOR: u64 = 0xfff;
+    let device = device as libc::dev_t;
+    let (major, minor) = (libc::major(device) as u64, libc::minor(device) as u64);
+    (minor & LOW_MINOR)
+        | (major & LOW_MAJOR) << 8
+        | (minor & !LOW_MINOR) << 12
+        | (major & !LOW_MAJOR) << 32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sysroot_leaves_the_directories_of_people_to_the_host() {
+        let directory = std::env::temp_dir().canonicalize().unwrap();
+        let host = StdHost::new(None, false)
+            .unwrap()
+            .sysroot(&directory)
+            .unwrap();
+        let path = |path: &[u8]| host.host_path(path).unwrap();
+        assert_eq!(path(b"/lib64/ld.so"), directory.join("lib64/ld.so"));
+        assert_eq!(path(b"/"), directory);
+        let top = String::from_utf8(HOST_DIRECTORIES[0].to_vec()).unwrap();
+        let mine = format!("/{top}/me/program");
+        assert_eq!(path(mine.as_bytes()), Path::new(&mine));
+        assert_eq!(
+            path(format!("/{top}2").as_bytes()),
+            directory.join(format!("{top}2"))
+        );
     }
-    match error.kind() {
-        io::ErrorKind::NotFound => Errno::ENOENT,
-        io::ErrorKind::PermissionDenied => Errno::EACCES,
-        io::ErrorKind::AlreadyExists => Errno::EEXIST,
-        io::ErrorKind::WouldBlock => Errno::EAGAIN,
-        io::ErrorKind::Interrupted => Errno::EINTR,
-        io::ErrorKind::BrokenPipe => Errno::EPIPE,
-        io::ErrorKind::NotADirectory => Errno::ENOTDIR,
-        io::ErrorKind::IsADirectory => Errno::EISDIR,
-        io::ErrorKind::DirectoryNotEmpty => Errno::ENOTEMPTY,
-        io::ErrorKind::InvalidInput => Errno::EINVAL,
-        io::ErrorKind::StorageFull => Errno::ENOSPC,
-        io::ErrorKind::ReadOnlyFilesystem => Errno::EROFS,
-        io::ErrorKind::InvalidFilename => Errno::ENAMETOOLONG,
-        io::ErrorKind::CrossesDevices => Errno::EXDEV,
-        _ => Errno::EIO,
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn device_numbers_are_those_linux_reports() {
+        for (major, minor) in [(1, 3), (136, 0), (253, 1), (259, 70_000), (5000, 2)] {
+            let device = libc::makedev(major, minor);
+            assert_eq!(linux_device(device), device);
+        }
     }
 }
