@@ -269,7 +269,7 @@ impl Call {
 const REPEATED_FAULTS: u32 = 3;
 
 /// Page-aligned zeroed host memory, which costs nothing until it is touched.
-struct Memory {
+pub(crate) struct Memory {
     allocation: *mut u8,
     layout: core::alloc::Layout,
     base: *mut u8,
@@ -661,3 +661,6 @@ mod shim {
         unimplemented!()
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;
