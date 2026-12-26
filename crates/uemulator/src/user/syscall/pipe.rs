@@ -1,7 +1,7 @@
 //! Pipes and FIFOs, moving data between them and files, and the writing half of `write`.
 
 use super::file::{MAX_TRANSFER, or_wait};
-use super::{SyscallEnd, SyscallResult};
+use super::{SyscallEnd, SyscallResult, number};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::sync::Arc;
@@ -20,6 +20,8 @@ use crate::user::task::{Task, Wait};
 const PIPE_DEVICE: u64 = 14;
 const PIPE_PERMISSIONS: u16 = 0o600;
 
+const PIPE_CHUNK: u64 = 128 << 10;
+
 const SPLICE_F_MOVE: u64 = 1;
 const SPLICE_F_NONBLOCK: u64 = 2;
 const SPLICE_F_MORE: u64 = 4;
@@ -35,6 +37,25 @@ fn sleep_for(files: Vec<(Arc<OpenFile>, PollEvents)>) -> SyscallEnd {
         files,
         deadline_ns: None,
     })
+}
+
+/// Writes `bytes` in as many pieces as the file wants and counts them in `moved`, up to an error
+/// or a wait. Returns whether the file took nothing, which ends the call.
+fn write_all(
+    memory: &mut Memory,
+    file: &Arc<OpenFile>,
+    bytes: &[u8],
+    moved: &mut u64,
+) -> Result<bool, SyscallEnd> {
+    let mut rest = bytes;
+    loop {
+        let count = or_wait(memory.write_file(file, rest), file, PollEvents::OUT)?;
+        *moved += count as u64;
+        rest = &rest[count.min(rest.len())..];
+        if rest.is_empty() || count == 0 {
+            return Ok(count == 0);
+        }
+    }
 }
 
 /// One side of a `splice`: a pipe, or a file with where in it, which came from the call's
@@ -145,7 +166,7 @@ impl Kernel {
 
     /// Up to `limit` bytes of what `vectors` point to, from `skip` bytes on. A bad address after
     /// the first bytes ends them early.
-    fn gather(
+    pub(super) fn gather(
         &mut self,
         task: &Task,
         vectors: &[(u64, u64)],
@@ -184,26 +205,26 @@ impl Kernel {
         /// Linux's MAX_RW_COUNT.
         const LONGEST: u64 = 0x7fff_f000;
         let file = self.file(task, fd)?;
+        self.check_foreground(task, &file, true)?;
         let total = vectors
             .iter()
             .fold(0, |sum: u64, &(_, size)| sum.saturating_add(size))
             .min(LONGEST);
+        // A sleeping write copies what it has not moved again: not much more than a pipe takes.
+        let chunk = if file.object_as::<PipeEnd>().is_some() {
+            PIPE_CHUNK
+        } else {
+            MAX_TRANSFER
+        };
         let mut moved = task.transferred;
         loop {
             let result = self
-                .gather(task, vectors, moved, (total - moved).min(MAX_TRANSFER))
+                .gather(task, vectors, moved, (total - moved).min(chunk))
                 .map_err(SyscallEnd::from)
-                .and_then(|bytes| {
-                    or_wait(
-                        self.memory.write_file(&file, &bytes),
-                        &file,
-                        PollEvents::OUT,
-                    )
-                });
+                .and_then(|bytes| write_all(&mut self.memory, &file, &bytes, &mut moved));
             match result {
-                Ok(count) => {
-                    moved += count as u64;
-                    if moved >= total || count == 0 {
+                Ok(is_done) => {
+                    if is_done || moved >= total {
                         return Ok(moved);
                     }
                 }
@@ -211,8 +232,12 @@ impl Kernel {
                     task.transferred = moved;
                     return Err(SyscallEnd::Sleep(wait));
                 }
-                // TODO(signals): SIGPIPE with EPIPE, also when some bytes went before.
-                Err(_) if moved > 0 => return Ok(moved),
+                Err(end) if moved > 0 => {
+                    if matches!(end, SyscallEnd::Error(Errno::EPIPE)) {
+                        self.raise_broken_pipe(task, number::WRITE);
+                    }
+                    return Ok(moved);
+                }
                 Err(end) => return Err(end),
             }
         }

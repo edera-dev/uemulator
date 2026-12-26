@@ -27,7 +27,10 @@ pub(crate) mod lock;
 pub(crate) mod memory;
 pub(crate) mod memory_file;
 #[cfg(test)]
+pub(crate) mod memory_network;
+#[cfg(test)]
 mod memory_tests;
+pub mod network;
 pub(crate) mod page_cache;
 pub(crate) mod pidfd;
 pub(crate) mod pipe;
@@ -41,6 +44,9 @@ pub(crate) mod signal_frame;
 #[cfg(test)]
 mod signal_tests;
 pub(crate) mod signalfd;
+pub(crate) mod socket;
+#[cfg(test)]
+mod socket_tests;
 #[cfg(test)]
 mod speed_tests;
 pub(crate) mod syscall;
@@ -64,6 +70,10 @@ pub use host::{
     ClockKind, DirectoryEntry, FileAccess, FileAllocation, FileKind, FilesystemStatistics,
     HostFile, HostToken, Identity, Metadata, OpenOptions, PollEvents, PollRequest, RenameMode,
     SeekOrigin, Terminal, TerminalChange, Termios, UserHost, WindowSize,
+};
+pub use network::{
+    HostSocket, InterfaceAddress, NetworkInterface, ReceiveFlags, Received, SendFlags,
+    SocketAddress, SocketFamily, SocketKind, SocketOption,
 };
 
 /// How the program ended.

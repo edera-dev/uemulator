@@ -3,6 +3,7 @@
 //! embedder's choice. Errors are Linux's, so an implementation translates its host's.
 
 use super::errno::Errno;
+use super::network::{HostSocket, NetworkInterface, SocketFamily, SocketKind};
 pub use super::termios::{Terminal, TerminalChange, Termios, WindowSize};
 #[cfg(freestanding)]
 use crate::prelude::*;
@@ -384,6 +385,30 @@ pub trait UserHost: Send {
     }
     /// Everything written so far to stable storage.
     fn sync(&mut self) {}
+    /// EAFNOSUPPORT, the default: a host without a network, or one the program may not use.
+    fn socket(
+        &mut self,
+        _family: SocketFamily,
+        _kind: SocketKind,
+    ) -> Result<Box<dyn HostSocket>, Errno> {
+        Err(Errno::EAFNOSUPPORT)
+    }
+    /// Connects to the Unix socket of one of the host's own programs, at a path it listens on.
+    fn connect_unix(
+        &mut self,
+        _path: &[u8],
+        _kind: SocketKind,
+    ) -> Result<Box<dyn HostSocket>, Errno> {
+        Err(Errno::ECONNREFUSED)
+    }
+    /// Makes the file a Unix socket is bound to. It only marks the place: connections go from one
+    /// of our processes to another, not through the host. EEXIST if there is something.
+    fn create_socket_file(&mut self, _path: &[u8], _permissions: u16) -> Result<(), Errno> {
+        Err(Errno::EPERM)
+    }
+    fn network_interfaces(&mut self) -> Vec<NetworkInterface> {
+        vec![NetworkInterface::loopback()]
+    }
     /// Sleeps until one of `requests` is ready or `timeout_ns` has passed (`None`: no limit). May
     /// return early.
     fn wait(&mut self, requests: &[PollRequest], timeout_ns: Option<u64>);

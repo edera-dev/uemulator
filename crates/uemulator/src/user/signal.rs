@@ -7,8 +7,10 @@
 
 use super::UserExit;
 use super::errno::Errno;
-use super::kernel::{Kernel, R10, RAX, RDX, RSI, Turn};
+use super::kernel::{Kernel, R10, RAX, RDI, RDX, RSI, Turn};
+use super::network::SocketKind;
 use super::process::FIRST_PROCESS;
+use super::socket::Socket;
 use super::task::{Process, Resumed, Shared, Task, TaskId};
 use super::timer::Timers;
 #[cfg(freestanding)]
@@ -689,6 +691,7 @@ impl Kernel {
             };
         }
         self.expire_timers();
+        self.send_terminal_signals();
     }
 
     fn has_attention(&self, task: &Task) -> bool {
@@ -801,9 +804,12 @@ impl Kernel {
         task.sleep_deadline_ns = None;
         // Now: what wakes a futex must not find it while the handler runs.
         self.leave_futex(task);
+        task.opened_fifo = None;
+        // What was written cannot be written again.
         let transferred = core::mem::take(&mut task.transferred);
-        if transferred != 0 {
-            return self.return_from_call(transferred);
+        if transferred > 0 {
+            self.return_from_call(transferred);
+            return;
         }
         let gpr = &self.memory.cpu.gpr;
         let call = gpr[RAX];
@@ -881,7 +887,13 @@ impl Kernel {
             number::SENDMSG => gpr[RDX],
             _ => return,
         };
-        if flags & MSG_NOSIGNAL == 0 {
+        let socket = task.files.lock().unwrap().get(gpr[RDI] as u32).ok();
+        let is_message_socket = socket
+            .as_ref()
+            .and_then(|file| file.object_as::<Socket>())
+            .is_some_and(|socket| socket.kind != SocketKind::Stream);
+        // Only streams have the signal, seqpacket sockets do not.
+        if flags & MSG_NOSIGNAL == 0 && !is_message_socket {
             let info = SignalInfo::user(SIGPIPE, SI_USER, task);
             let _ = self.send_to_task(task.process, task.id, info);
         }

@@ -94,7 +94,7 @@ impl Kernel {
         Ok(file.path())
     }
 
-    fn resolve_at(
+    pub(super) fn resolve_at(
         &mut self,
         task: &Task,
         directory: u64,

@@ -94,6 +94,10 @@ pub use user::{
     HostFile, HostToken, Identity, Metadata, OpenOptions, PollEvents, PollRequest, RenameMode,
     SeekOrigin, UserConfig, UserExit, UserHost, run_user_program,
 };
+pub use user::{
+    HostSocket, InterfaceAddress, NetworkInterface, ReceiveFlags, Received, SendFlags,
+    SocketAddress, SocketFamily, SocketKind, SocketOption,
+};
 pub use user::{Terminal, TerminalChange, Termios, WindowSize, termios};
 pub use wisp::{WispClient, WispState, WispStatus};
 

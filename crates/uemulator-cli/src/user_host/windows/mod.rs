@@ -58,6 +58,11 @@ impl StdHost {
         Ok(self)
     }
 
+    /// There is none yet.
+    pub fn without_network(self) -> Self {
+        self
+    }
+
     pub fn working_directory(&self) -> Vec<u8> {
         let directory = std::env::current_dir().ok();
         directory

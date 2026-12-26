@@ -360,7 +360,7 @@ impl Kernel {
 
     /// Whether nobody is left who could continue a stopped job: no living member of the group has
     /// a parent elsewhere in the session.
-    fn is_group_orphaned(&self, group: TaskId) -> bool {
+    pub fn is_group_orphaned(&self, group: TaskId) -> bool {
         !self.processes.values().any(|process| {
             process.group == group
                 && process.exit.is_none()

@@ -71,6 +71,7 @@ impl Kernel {
         at: u64,
         size: u64,
     ) -> SyscallResult {
+        self.check_foreground(task, file, false)?;
         self.refresh_generated(file, file.position())?;
         let mut buffer = vec![0; size.min(MAX_TRANSFER) as usize];
         let result = match self.memory.read_file(file, &mut buffer) {

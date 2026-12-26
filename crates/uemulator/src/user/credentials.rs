@@ -13,6 +13,7 @@ const CAP_SETGID: u64 = 6;
 const CAP_SETUID: u64 = 7;
 pub(crate) const CAP_SETPCAP: u64 = 8;
 const CAP_SYS_NICE: u64 = 23;
+pub(crate) const CAP_SYS_ADMIN: u64 = 21;
 pub(crate) const CAP_SYS_RESOURCE: u64 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +151,12 @@ impl Credentials {
 
     pub fn is_capable(&self, capability: u64) -> bool {
         self.capabilities.effective & (1 << capability) != 0
+    }
+
+    /// Whether a message (SCM_CREDENTIALS) may say it comes from these.
+    pub fn may_claim(&self, user: u32, group: u32) -> bool {
+        (self.user.holds(user) || self.is_capable(CAP_SETUID))
+            && (self.group.holds(group) || self.is_capable(CAP_SETGID))
     }
 
     pub fn may_set_groups(&self) -> bool {

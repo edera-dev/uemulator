@@ -138,13 +138,13 @@ impl Kernel {
     }
 
     /// The signal mask that `ppoll` and the like put in place while they sleep.
-    /// TODO(signals): do so.
     fn sleep_with_mask(&mut self, task: &mut Task, mask: u64, size: u64) -> Result<(), Errno> {
         if mask != 0 {
             if size != SIGNAL_SET_BYTES {
                 return Err(Errno::EINVAL);
             }
-            self.read_u64(task, mask)?;
+            let mask = self.read_signal_set(task, mask)?;
+            self.set_temporary_mask(task, mask);
         }
         Ok(())
     }

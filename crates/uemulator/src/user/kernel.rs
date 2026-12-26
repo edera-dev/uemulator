@@ -20,6 +20,7 @@ use super::signal::{
     FaultSignal, SI_KERNEL, SIG_IGN, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGNAL_COUNT, SIGSEGV,
     SIGTRAP, SignalHandlers, SignalSet, TaskSignals, Trap,
 };
+use super::socket::SocketRegistry;
 use super::syscall::{self, SyscallEnd};
 use super::task::{
     Filesystem, Process, Resumed, Scheduling, Shared, Task, TaskId, Usage, Wait, shared, task_name,
@@ -110,6 +111,7 @@ pub(crate) struct Kernel {
     pub tasks: BTreeMap<TaskId, Box<Task>>,
     /// Zombies included.
     pub processes: BTreeMap<TaskId, Process>,
+    pub sockets: SocketRegistry,
     /// Tasks that can run, next first. Some may be gone.
     pub(super) ready: VecDeque<TaskId>,
     /// `Wait::deadline_ns` of every sleeping task that has one.
@@ -165,6 +167,7 @@ impl Kernel {
             host: config.host,
             tasks: BTreeMap::new(),
             processes: BTreeMap::new(),
+            sockets: SocketRegistry::default(),
             notified: Default::default(),
             pipes: Default::default(),
             timer_files: Default::default(),
@@ -244,6 +247,8 @@ impl Kernel {
             wait: None,
             resumed: None,
             sleep_deadline_ns: None,
+            transferred: 0,
+            opened_fifo: None,
             clear_child_tid: 0,
             name,
             credentials,
@@ -255,8 +260,6 @@ impl Kernel {
             robust_list: 0,
             scheduling: Scheduling::default(),
             parent_death_signal: 0,
-            transferred: 0,
-            opened_fifo: None,
         };
         kernel.tasks.insert(FIRST_PROCESS, Box::new(task));
         kernel.make_ready(FIRST_PROCESS);
@@ -305,7 +308,7 @@ impl Kernel {
         Some(task)
     }
 
-    fn put_to_sleep(&mut self, mut task: Box<Task>, wait: Wait) {
+    pub(super) fn put_to_sleep(&mut self, mut task: Box<Task>, wait: Wait) {
         if let Some(deadline) = wait.deadline_ns {
             self.timers.insert((deadline, task.id));
         }
@@ -380,7 +383,7 @@ impl Kernel {
 
     /// Resumes the tasks whose wait is over. Files of the host are looked at only every
     /// `HOST_POLL_INTERVAL_NS` unless `poll_host`. Returns whether there were any.
-    fn resume_sleepers(&mut self, poll_host: bool) -> bool {
+    pub(super) fn resume_sleepers(&mut self, poll_host: bool) -> bool {
         self.fire_timer_files();
         let mut any = self.resume_notified();
         if self.timers.is_empty() && self.file_waiters.is_empty() {
@@ -428,7 +431,11 @@ impl Kernel {
                 any = true;
             } else {
                 // The file told it once and forgot it.
-                self.watch(id, &wait);
+                self.watch_again(id);
+                // A Unix socket becomes the host's, which does not tell, when it connects there.
+                if wait.files.iter().any(|(file, _)| !file.object.notifies()) {
+                    self.file_waiters.insert(id);
+                }
             }
         }
         any

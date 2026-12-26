@@ -31,6 +31,7 @@ use process::ProcessNode;
 const MAX_LINKS: u32 = 40;
 const MAX_NAME: usize = 255;
 pub(crate) const DEVICE_DIRECTORY: &[u8] = b"/dev";
+const PSEUDO_TERMINAL_DIRECTORY: &[u8] = b"/dev/pts";
 pub(crate) const PROCESS_DIRECTORY: &[u8] = b"/proc";
 /// `st_dev` of the kernel's own file systems: major 0, as Linux has for those without a disk.
 const SYNTHETIC_DEVICE: u64 = 0xe0;
@@ -118,7 +119,7 @@ pub(crate) enum Node {
     Host,
     Device(Device),
     Process(ProcessNode),
-    /// One of ours or `/dev/ptmx`, not the host's.
+    /// One of ours, `/dev/ptmx`, or `/dev/pts` where the host has none.
     PseudoTerminal,
     /// Reached through a descriptor's link in `/proc` and without a name of its own.
     Open(Arc<OpenFile>),
@@ -387,6 +388,18 @@ impl Kernel {
                         node: Node::Host,
                         metadata,
                     })),
+                    // Not every host has it, and what is in it is ours.
+                    Err(Errno::ENOENT) if path == PSEUDO_TERMINAL_DIRECTORY => Ok(Some(Found {
+                        node: Node::PseudoTerminal,
+                        metadata: Metadata {
+                            kind: FileKind::Directory,
+                            permissions: 0o755,
+                            links: 2,
+                            device: SYNTHETIC_DEVICE,
+                            inode: synthetic_inode(path),
+                            ..Default::default()
+                        },
+                    })),
                     Err(Errno::ENOENT) => Ok(None),
                     Err(errno) => Err(errno),
                 };
@@ -644,6 +657,16 @@ impl Kernel {
         let mut names: Vec<(Vec<u8>, FileKind)> = match &own.node {
             Node::Device(_) => device::names().collect(),
             Node::Process(node) => self.process_names(node)?,
+            Node::PseudoTerminal => self
+                .terminals
+                .open_ptys()
+                .map(|pty| {
+                    (
+                        format!("{}", pty.number()).into_bytes(),
+                        FileKind::CharacterDevice,
+                    )
+                })
+                .collect(),
             _ if path == b"/" => [DEVICE_DIRECTORY, PROCESS_DIRECTORY]
                 .iter()
                 .map(|path| (path[1..].to_vec(), FileKind::Directory))

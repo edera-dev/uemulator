@@ -15,6 +15,7 @@ use uemulator::{
     HostFile, Identity, Metadata, OpenOptions, PollEvents, PollRequest, RenameMode, SeekOrigin,
     UserHost,
 };
+use uemulator::{HostSocket, NetworkInterface, SocketFamily, SocketKind};
 
 use super::signals::HostSignals;
 use super::stream::StreamFile;
@@ -23,6 +24,7 @@ use super::unix_errors::errno;
 use super::unix_poll::poll;
 use super::{clock_ns, fill_random};
 use crate::user_files;
+use crate::user_sockets;
 
 /// Where people keep their files, which the program sees beside the `--sysroot`'s directories.
 #[cfg(target_vendor = "apple")]
@@ -33,6 +35,7 @@ const HOST_DIRECTORIES: &[&[u8]] = &[b"home", b"root", b"mnt", b"media", b"tmp"]
 pub struct StdHost {
     tree: Arc<Tree>,
     debug: bool,
+    has_network: bool,
     started: Instant,
     signals: HostSignals,
     terminals: SavedTerminals,
@@ -79,6 +82,7 @@ impl StdHost {
                 sysroot: None,
             }),
             debug,
+            has_network: true,
             started: Instant::now(),
             signals: HostSignals::install()?,
             terminals: SavedTerminals::default(),
@@ -92,6 +96,12 @@ impl StdHost {
             sysroot: Some(directory.canonicalize()?),
         });
         Ok(self)
+    }
+
+    /// No sockets of this host's, neither internet ones nor connections to its programs.
+    pub fn without_network(mut self) -> Self {
+        self.has_network = false;
+        self
     }
 
     /// Where the program starts: here, unless it cannot see here.
@@ -137,7 +147,6 @@ impl UserHost for StdHost {
         fill_random(buffer);
     }
 
-    #[cfg(unix)]
     fn identity(&self) -> Identity {
         // SAFETY: these take no pointers but `groups`, which has room for as many as it says.
         unsafe {
@@ -200,6 +209,39 @@ impl UserHost for StdHost {
             entries.extend(host.into_iter().filter(is_shown));
         }
         Ok(entries)
+    }
+
+    fn socket(
+        &mut self,
+        family: SocketFamily,
+        kind: SocketKind,
+    ) -> Result<Box<dyn HostSocket>, Errno> {
+        if !self.has_network {
+            return Err(Errno::EAFNOSUPPORT);
+        }
+        user_sockets::open(family, kind)
+    }
+
+    fn connect_unix(
+        &mut self,
+        path: &[u8],
+        kind: SocketKind,
+    ) -> Result<Box<dyn HostSocket>, Errno> {
+        if !self.has_network {
+            return Err(Errno::ECONNREFUSED);
+        }
+        user_sockets::connect_unix(&self.host_path(path)?, kind)
+    }
+
+    fn create_socket_file(&mut self, path: &[u8], permissions: u16) -> Result<(), Errno> {
+        user_sockets::create_socket_file(&self.host_path(path)?, permissions)
+    }
+
+    fn network_interfaces(&mut self) -> Vec<NetworkInterface> {
+        if !self.has_network {
+            return vec![NetworkInterface::loopback()];
+        }
+        user_sockets::network_interfaces()
     }
     fn create_directory(&mut self, path: &[u8], permissions: u16) -> Result<(), Errno> {
         user_files::create_directory(&self.host_path(path)?, permissions).map_err(errno)

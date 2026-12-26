@@ -266,6 +266,18 @@ impl Kernel {
     /// Asks everything `wait` is for to tell when it changes, and has the task looked at once
     /// more in case something did before.
     pub fn watch(&mut self, task: super::task::TaskId, wait: &super::task::Wait) {
+        self.register(task, wait);
+        self.notified.lock().unwrap().push(task);
+    }
+
+    /// Does the same for a task that sleeps on, if it does.
+    pub fn watch_again(&self, task: super::task::TaskId) {
+        if let Some(wait) = self.tasks.get(&task).and_then(|task| task.wait.as_ref()) {
+            self.register(task, wait);
+        }
+    }
+
+    fn register(&self, task: super::task::TaskId, wait: &super::task::Wait) {
         let watcher = Watcher {
             task,
             notified: self.notified.clone(),
@@ -273,6 +285,5 @@ impl Kernel {
         for (file, _) in &wait.files {
             file.object.watch(&watcher);
         }
-        self.notified.lock().unwrap().push(task);
     }
 }

@@ -11,6 +11,8 @@ use super::host::{
     ClockKind, DirectoryEntry, FileKind, HostFile, Metadata, OpenOptions, PollRequest, RenameMode,
     UserHost,
 };
+use super::memory_network::MemoryNetwork;
+use super::network::{HostSocket, SocketFamily, SocketKind};
 use super::{UserConfig, UserExit, run_user_program};
 use crate::JitMode;
 
@@ -123,12 +125,14 @@ impl HostFile for MemoryDirectory {
 }
 
 /// Clones share everything, so a test keeps one to look at afterwards.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct MemoryHost {
     pub files: Arc<Mutex<BTreeMap<Vec<u8>, Contents>>>,
     /// Those of `files` need no mention.
     pub directories: Arc<Mutex<BTreeSet<Vec<u8>>>>,
     pub links: Arc<Mutex<BTreeMap<Vec<u8>, Vec<u8>>>>,
+    /// Paths of socket files; the index is the inode.
+    sockets: Arc<Mutex<Vec<Vec<u8>>>>,
     /// What went to descriptors 1 and 2.
     pub output: Contents,
     /// What writing there fails with.
@@ -137,6 +141,26 @@ pub(crate) struct MemoryHost {
     pub signals: Arc<Mutex<VecDeque<Option<u8>>>>,
     pub log: Arc<Mutex<Vec<String>>>,
     slept_ns: Arc<Mutex<u64>>,
+    network: MemoryNetwork,
+    pub has_network: Arc<Mutex<bool>>,
+}
+
+impl Default for MemoryHost {
+    fn default() -> Self {
+        MemoryHost {
+            files: Default::default(),
+            directories: Default::default(),
+            links: Default::default(),
+            sockets: Default::default(),
+            output: Default::default(),
+            output_error: Default::default(),
+            signals: Default::default(),
+            log: Default::default(),
+            slept_ns: Default::default(),
+            network: Default::default(),
+            has_network: Arc::new(Mutex::new(true)),
+        }
+    }
 }
 
 impl MemoryHost {
@@ -237,6 +261,15 @@ impl UserHost for MemoryHost {
                 ..Default::default()
             });
         }
+        let sockets = self.sockets.lock().unwrap();
+        if let Some(index) = sockets.iter().position(|socket| socket == path) {
+            return Ok(Metadata {
+                kind: FileKind::Socket,
+                inode: index as u64 + 1,
+                ..Default::default()
+            });
+        }
+        drop(sockets);
         self.open(path, &OpenOptions::default())?.metadata()
     }
     fn read_link(&mut self, path: &[u8]) -> Result<Vec<u8>, Errno> {
@@ -310,6 +343,23 @@ impl UserHost for MemoryHost {
     fn create_symlink(&mut self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
         let mut links = self.links.lock().unwrap();
         links.insert(path.to_vec(), target.to_vec());
+        Ok(())
+    }
+    fn socket(
+        &mut self,
+        _family: SocketFamily,
+        kind: SocketKind,
+    ) -> Result<Box<dyn HostSocket>, Errno> {
+        if !*self.has_network.lock().unwrap() {
+            return Err(Errno::EAFNOSUPPORT);
+        }
+        Ok(self.network.open(kind))
+    }
+    fn create_socket_file(&mut self, path: &[u8], _permissions: u16) -> Result<(), Errno> {
+        if self.metadata(path, false).is_ok() {
+            return Err(Errno::EEXIST);
+        }
+        self.sockets.lock().unwrap().push(path.to_vec());
         Ok(())
     }
     fn wait(&mut self, _requests: &[PollRequest], timeout_ns: Option<u64>) {

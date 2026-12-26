@@ -39,6 +39,8 @@ const DEVPTS_DEVICE: u64 = 24;
 /// devpts numbers its files from here; 1 is the directory and 2 `ptmx`.
 const FIRST_SLAVE_INODE: u64 = 3;
 const PTMX_INODE: u64 = 2;
+/// What every distribution mounts devpts with (`gid=5`).
+const TTY_GROUP: u32 = 5;
 
 /// Signals that terminals have for process groups. The kernel sends them, because a terminal
 /// does not know processes.
@@ -83,6 +85,8 @@ struct State {
 
 pub(crate) struct Pty {
     number: u32,
+    /// The user who opened the master.
+    owner: u32,
     state: Mutex<State>,
     queue: WaitQueue,
     signals: TerminalSignals,
@@ -449,8 +453,8 @@ impl Pty {
             device: DEVPTS_DEVICE,
             inode: FIRST_SLAVE_INODE + minor,
             links: 1,
-            user: super::credentials::ROOT,
-            group: super::credentials::ROOT,
+            user: self.owner,
+            group: TTY_GROUP,
             // Linux's encoding: the minor's low byte, the major, the rest of the minor.
             special_device: minor & 0xff | UNIX98_SLAVE_MAJOR << 8 | (minor & !0xff) << 12,
             ..Default::default()
@@ -775,8 +779,8 @@ pub(crate) struct Terminals {
 }
 
 impl Terminals {
-    /// `open("/dev/ptmx")`.
-    pub fn open_master(&mut self) -> PtyMaster {
+    /// `open("/dev/ptmx")` by the user `owner`.
+    pub fn open_master(&mut self, owner: u32) -> PtyMaster {
         let number = self
             .ptys
             .iter()
@@ -784,6 +788,7 @@ impl Terminals {
             .unwrap_or(self.ptys.len());
         let pty = Arc::new(Pty {
             number: number as u32,
+            owner,
             state: Mutex::new(State {
                 attributes: Termios::default(),
                 window: WindowSize::default(),

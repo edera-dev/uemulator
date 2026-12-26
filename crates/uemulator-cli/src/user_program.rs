@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 use uemulator::{JitMode, UserConfig, UserExit, run_user_program};
 
 use crate::user_host::StdHost;
@@ -14,6 +14,14 @@ const SIGNAL_EXIT_BASE: u8 = 128;
 /// Under `~/.uemulator`: an x86-64 Linux system for the hosts that are none.
 const DEFAULT_SYSROOT: &str = "sysroot";
 const HOST_RUNS_GUESTS: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Network {
+    /// No sockets but Unix sockets among the program's own processes
+    None,
+    /// This host's network, as this host's programs use it
+    Host,
+}
 
 #[derive(Args)]
 pub struct ProgramArgs {
@@ -32,6 +40,9 @@ pub struct ProgramArgs {
     /// Most memory the program and its children may use, in MiB
     #[arg(long, value_name = "MIB", default_value_t = 2048)]
     memory: u32,
+    /// What network the program has
+    #[arg(long, value_enum, default_value_t = Network::Host)]
+    network: Network,
     /// Print what the emulator has to say (missing system calls, fatal signals) on stderr
     #[arg(long)]
     debug: bool,
@@ -64,7 +75,10 @@ impl ProgramArgs {
 }
 
 pub fn run(args: ProgramArgs) -> Result<u8, Box<dyn std::error::Error>> {
-    let host = args.host()?;
+    let mut host = args.host()?;
+    if args.network == Network::None {
+        host = host.without_network();
+    }
     let directory = host.working_directory();
     let program = host.program_path(&args.command[0]);
     let path = program.clone();
