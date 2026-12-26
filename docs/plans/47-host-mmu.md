@@ -19,7 +19,7 @@ What makes this hard in a system emulator, each something the soft TLB handles t
    - Apple silicon hosts use 16 KiB pages and guest pages are 4 KiB. The host MMU can map a guest page only as part of an aligned 16 KiB group of four guest pages that are contiguous in guest-physical memory and have the same rights.
    - Linux's kernel direct map (2 MiB and 1 GiB leaves) and transparent huge pages qualify. Ordinary user pages, allocated one 4 KiB frame at a time, almost never do.
    - On 4 KiB hosts (x86-64 Linux, most arm64 Linux servers) every guest page qualifies.
-   - **So on the Mac the benchmarks ran on, only large-page memory can ever take this path.**
+   - **So on the Mac the benchmarks ran on, only large-page memory can ever take this path.** (Unless the process has 4 KiB pages, which macOS 26 allows with an entitlement: `52-user-mode.md`, "The macOS entitlement".)
 2. **Fault recovery.**
    - An access to a host address that is not mapped must become the soft-TLB slow path or a guest #PF.
    - On a hosted target that needs a SIGSEGV/SIGBUS handler, or a Mach exception port per thread on macOS, plus a side table from host code addresses to guest instructions. That is how the handler resumes at the instruction's slow path.

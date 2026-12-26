@@ -1,0 +1,178 @@
+# User-mode translation
+
+**Status:** proposal, with a measured spike on an x86-64 Linux host (2026-12-26). Nothing here is built. No number below is from an aarch64 host.
+
+Run one x86-64 program on a macOS, Windows or Linux host with no guest kernel: `uemulator run ./program args`. The CPU and the JIT are the ones the machine emulator has; the operating system under the program is host code.
+
+## Recommendation
+
+- **Guest: x86-64 Linux programs, on all three hosts.** Not x86-64 macOS programs, and Windows programs only later, as a CPU backend for Wine ("Which guests").
+- **Memory: the host MMU, not the soft TLB.** User mode removes most of what made this unattractive in `47-host-mmu.md`, and the spike measured 1.3 to 1.5x on the rows that touch memory. The soft TLB stays as the fallback.
+- **System calls: implemented in the library over provider traits**, as devices are, not passed through to the host. A pass-through for Linux hosts can come later, if running under `binfmt_misc` or in containers is a goal.
+- **On macOS, get Apple's cross-architecture entitlement first.** Since macOS 26 it gives a translator 4 KiB pages, low addresses, and x86 memory ordering. It decides how much of the macOS work is needed at all, and it helps the machine emulator too.
+- **Before starting, compare with the cheap alternative**: resuming a snapshot of a small Linux machine with the host's directory shared into it ("The alternative").
+
+## What the spike showed
+
+About 250 lines around the existing `Cpu`: a static ELF loader, an identity-mapped address space at CPL 3, and a hook in `Cpu::do_syscall` that answers about 60 system calls (some only stubs) from the host instead of entering ring 0. Ubuntu's static busybox ran correctly the first time, on the interpreter and on the JIT. `direct` is the same with `Gen::tlb_probe`, `host_probe` and `stack_run` in `emit_x64.rs` emitting `[guest address + constant]` in place of the probe.
+
+Seconds, medians of 3 interleaved runs, 4-core Xeon at 2.1 GHz, `qemu-x86_64` 8.2.2 `-cpu max`, AVX2 but no AVX-512 offered by the spike; every output matched the native run:
+
+| Row | native | qemu-user | soft TLB | direct | soft TLB / direct |
+|---|---:|---:|---:|---:|---:|
+| busybox gzip, 24 MB | 0.534 | 1.123 | 1.284 | 0.887 | 1.45 |
+| busybox awk | 0.443 | 6.940 | 3.279 | 2.390 | 1.37 |
+| busybox sort | 0.058 | 0.377 | 0.262 | 0.199 | 1.32 |
+| busybox sha256sum, 24 MB | 0.022 | 0.276 | 0.043 | 0.038 | 1.13 |
+| tree inserts and lookups | 0.393 | 0.504 | 0.622 | 0.446 | 1.39 |
+| matrix multiply (double) | 0.017 | 0.871 | 0.056 | 0.037 | 1.51 |
+| integer loop over an array | 0.047 | 0.164 | 0.144 | 0.124 | 1.16 |
+| recursive calls | 0.094 | 0.631 | 0.366 | 0.327 | 1.12 |
+| 1M `getppid` | 0.086 | 0.230 | 0.137 | 0.130 | 1.05 |
+| busybox true (startup) | 0.001 | 0.012 | 0.013 | 0.011 | |
+
+Rows under 0.1 s include about 11 ms of startup, which hides part of their ratio.
+
+- **The CPU side is ready.** The missing part is the operating system, not the translator.
+- **Direct addressing is faster than qemu-user on every row but startup, which is even.** With the soft TLB, gzip and the tree lose to it.
+- **What `direct` leaves out**: write protection of translated code, recovery from guest faults and page permissions. All three cost at `mmap` or on a fault, not per access, but this is an upper bound. The constant is also folded into the displacement, which only a RAM base below 2 GiB allows; elsewhere x86-64 needs a register or the `gs` base.
+- **Startup is 11 to 13 ms for 244k instructions**, and a machine boots in about 2 s (`47-host-mmu.md`). A shell script or a `configure` run starts thousands of processes, so this matters more than any row above. The interpreter takes 16 ms. Where the time goes was not broken down. The persistent translation cache (`40-jit-persistence.md`) applies as it is.
+- The local Hypervisor.framework spike agrees on the size of the gain: 1.32 to 1.37x on gzip (`49-jit-one-to-one.md`).
+
+## Which guests
+
+| Guest | Linux host | macOS host | Windows host |
+|---|---|---|---|
+| Linux x86-64 | FEX, Box64, qemu-user exist | elfuse needs Rosetta for x86-64; blink is an x86-64 translator | flinux is old; WSL2 is a VM |
+| macOS x86-64 | no Apple libraries | Rosetta 2, largely gone in macOS 28 | no Apple libraries |
+| Windows x86-64 | Wine with FEX | CrossOver's arm64 preview, Wine with FEX | built into Windows on Arm |
+
+- **Linux programs** are the only guests whose system-call interface is stable and documented, and they can bring their libraries with them. The macOS and Windows columns are also where the least exists.
+- **macOS programs** look tempting because Rosetta is ending, but they need Apple's x86-64 `dyld` cache. FEXMacx, which is trying this, takes it from the installed Rosetta, so it goes when Rosetta does. Darwin's system-call interface is private and changes between releases. Not a goal.
+- **Windows programs** also have no stable system-call interface, and Wine already solves the operating system. What is needed is a DLL with Wine's ARM64EC and WoW64 emulator interface, as FEX has. It would reuse everything here but the Linux personality, so keep the two apart; it is a separate plan.
+- **32-bit programs**: `JitMode::Flat32` already compiles flat 32-bit user code. They need the i386 system calls and addresses below 4 GiB. Later.
+
+Rosetta for Linux virtual machines is reported to survive macOS 28 (press reports, no Apple release note found). So on a Mac the thing to beat for containers is Rosetta in a VM. This mode is for running a program without one.
+
+## The alternative
+
+`uemulator run` could instead resume a snapshot (`29-snapshots.md`) of a small Linux machine with the host's directory shared into it over virtio-fs, start the program and pass its terminal through.
+
+| | Snapshot of a machine | User mode |
+|---|---|---|
+| Compatibility | complete, it is Linux | what we implement |
+| Works on macOS and Windows | as is | the work below |
+| New code | a virtio-fs device and an agent in the guest | an operating system personality |
+| Speed of the program | soft TLB | 1.1 to 1.5x faster |
+| Speed of its kernel work | emulated | native |
+| Start | a resume (not measured for this) | about 11 ms |
+| Host integration | through the shared directory | direct: processes, sockets, files |
+
+If the goal is "run this Linux tool on my Mac or PC", the snapshot gets there with far less work and no compatibility tail. User mode is worth its cost for speed, for many short processes, and for embedding. **Which of these the mode is for is the first open question.**
+
+## Memory
+
+`47-host-mmu.md` lists six constraints. In user mode:
+
+| Constraint there | Here |
+|---|---|
+| Host page size | still there: 16 KiB hosts, below |
+| Fault recovery | needed, but rare: we make every mapping, so a fault is a guest bug, a guard page, a garbage collector's trick or a write to translated code |
+| Dirty log, code tracking | no dirty log. Translated pages are write-protected with `mprotect`, and the write fault invalidates |
+| Invalidation, CR3 switches | gone: one address space, changed only by our own `mmap`, `munmap` and `mprotect` |
+| Privilege, A/D bits, MMIO | gone |
+| Threads, nested paging | threads share the one mapping. No nested paging |
+
+**Layout.** A guest address space is one reserved host range, `host = base + guest`. The personality picks `mmap`, stack and PIE addresses, so they can all sit in a window much smaller than 128 TiB (1 TiB, say), and many fit in one host process. Programs that insist on high addresses (AddressSanitizer's shadow, for one) fail in a small window. A guest access outside the window must still not reach host memory: either mask the address, which costs an instruction, or accept that the guest can reach the emulator's memory, as other user-mode translators do. **User mode is not a sandbox unless that instruction is paid for.** The spike did not measure it.
+
+**Faults.** As designed in plan 47: a side table from host code offset to guest instruction, a handler body in the library, and the embedder installs it (`sigaction` on Linux and macOS, a vectored exception handler on Windows). The handler only moves the PC to an out-of-line path. The persistent cache stores the side table with the block.
+
+**16 KiB hosts** (Apple silicon without the entitlement, some arm64 Linux kernels). Four guest pages share one host protection. This is the normal case and not a corner: of 1148 x86-64 ELF files on an Ubuntu 24.04 system, 893 (78%) have a writable and a read-only segment in the same 16 KiB granule, and all 1148 are aligned for 4 KiB only. So:
+- A granule whose four pages agree is mapped directly.
+- A mixed granule is `PROT_NONE`; its accesses fault once, and the block is compiled again with the soft-TLB probe for that instruction.
+- `MAP_SHARED` of a file at a 4 KiB offset that is not a 16 KiB multiple has no direct mapping. It goes through the soft TLB as well.
+- Telling the guest `AT_PAGESZ` = 16384 fixes well-behaved `mmap` callers, but not ELF files already linked.
+
+**Hosts that keep the soft TLB**: WebAssembly, iOS, UEFI. They could still run the mode, which is one more reason to write the personality over traits.
+
+## Memory ordering and threads
+
+- A process with one thread and no shared mapping needs no ordering, and most command-line programs are that. `SharedJit`'s `ordered_memory` already drops blocks translated without it when it is switched on; here `clone(CLONE_VM)` and the first writable `MAP_SHARED` do so. The machine emulator cannot do this, because of its device thread (`38-qemu-fork-lessons.md`). The fork measured forced ordering at about 10% on one core in user mode.
+- With threads: `ldapr` and `stlr` as now, or hardware TSO where the host offers it.
+- A guest thread is a host thread with its own `Cpu`, as a vCPU is (`22-smp-threads.md`). Futexes are a table in the personality over the host's parking. `Cpu` carries much that a user thread never uses (devices, SVM, the local APIC), and startup will show whether that must be split off.
+
+## The macOS entitlement
+
+macOS 26 added kernel support for third-party x86 translators. From Apple's published source (xnu-12377.121.6):
+- `com.apple.developer.cross-architecture-support`, and an `-unmanaged` variant, are the entitlements (`osfmk/arm64/x86_64_compat.h`, `bsd/kern/mach_loader.c`).
+- They are what lets a process run with 4 KiB pages; the only other way is Apple's private `com.apple.private.4k-pages`. The spawning process asks with `posix_spawnattr_set_4k_page_size_np` (macOS 26.0), so it is a property of a process from its start: the CLI would start a helper.
+- An arm64 program must reserve the first 4 GiB or it is not started; the entitlement lifts that. Without it even a non-PIE guest at 0x400000 needs a base register.
+- `MAP_JIT` is granted with them (`tests/map_jit_x86_64_compat.c`).
+- `thread_set_x86_64_compat(enable)` is a per-thread Mach trap. Its implementation is not in the published source. The register it presumably sets has bits named `ACTLR_EL1_EnTSO` and `ACTLR_EL1_EnAPFLG`.
+
+From projects that use it, and not checked here:
+- The trap turns on TSO, and x86's PF and AF in NZCV. The latter were reported unstable inside a VM.
+- It needs a provisioning profile, an ad-hoc signature with it is killed, and calls without it return `KERN_FAILURE`. Whether a free developer account gets the unmanaged variant is disputed.
+- CrossOver's arm64 preview needs macOS 26.5.
+
+Consequences:
+- A `cargo build` binary cannot have it. The signed app and a signed CLI release could. So both paths have to work, and the one without the entitlement is what developers run.
+- **It matters to the machine emulator as well**: it answers constraint 1 of plan 47 on a Mac, could drop `ldapr`/`stlr` from SMP guests, and contradicts plan 49's note that PF and AF cannot be enabled from macOS. Trying it there is a small experiment of its own.
+
+## The Linux personality
+
+A module of the library, over traits the embedder implements, with files, sockets, time, terminals and entropy behind them. The CLI provides the host's; tests provide fakes. This keeps the library's rules: no stdio, no global state, no `process::exit`.
+
+**Why not pass system calls through on Linux?** It is less code there, but nothing of it carries over to macOS or Windows, and numbers and structures differ between x86-64 and arm64 anyway. One implementation, tested on Linux against the real kernel, serves all three.
+
+**Processes.** The hard part. Windows has no `fork`, and on macOS forking a threaded process with JIT memory is fragile. So guest processes live in one host process, each with its own window and its own threads:
+- `fork` copies the written pages. Copy-on-write comes later if copying shows up in a profile. `vfork` and `posix_spawn` (`CLONE_VM | CLONE_VFORK`) need no copy.
+- All processes share the code cache, since blocks are position independent. Their key is a guest physical address today; it becomes the backing file and offset, or an anonymous page's identity. This is what would make the second `sh` start fast.
+- The cost: the host sees one process, so `ps`, `kill` and per-process limits on the host do not see guest processes, and a crash of the emulator takes the whole tree with it.
+- It rules out `binfmt_misc` use, where the host's kernel starts each process. That needs the pass-through variant.
+
+**Signals.** Delivered at block boundaries, like interrupts now, with an x86-64 `rt_sigframe` including XSAVE state. Faults are precise already. A blocking host call has to be interruptible.
+
+**Files.** A sysroot for the guest's loader and libraries, with the host's tree behind it. macOS and Windows file systems are case-insensitive by default and Windows lacks modes, symlinks for ordinary users and names with `:`. `/proc/self`, `/dev` and `/etc` need synthetic parts.
+
+**Size.** blink lists over 150 system calls. elfuse, the closest relative on macOS, returns `ENOSYS` outside its table and does without namespaces, cgroups, `io_uring` and eBPF. The same limits are right here: anyone who needs those has the machine emulator.
+
+## Hosts
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| Page size | 4 KiB, some arm64 16 or 64 KiB | 16 KiB, 4 KiB with the entitlement | 4 KiB, x64 and Arm |
+| Placing memory | `mmap(MAP_FIXED)` | the same, above 4 GiB | placeholders (`VirtualAlloc2`, `MapViewOfFile3`), since plain mappings have 64 KiB granularity |
+| Faults | `sigaction` | `sigaction` | vectored exception handler |
+| TSO on arm64 | not on standard kernels | the entitlement | none public known; to check |
+| Events | `poll` | `poll` | sockets, pipes and consoles all wait differently |
+| Order of work | first | second | third |
+
+The Windows entries are from general knowledge and were not checked for this plan.
+
+## Milestones
+
+Each ends with something that runs. M0 decides whether to go on.
+
+- **M0, measure on Apple silicon.** The spike's `direct` switch in `emit.rs`, and the table above on an M-series Mac, natively for macOS or in an arm64 Linux VM. Break down the 11 ms of startup. Go on if gzip gains 1.3x or more.
+- **M1, static programs on Linux hosts.** `UserProcess` beside `EmulatedMachine`, a `Cpu` without devices, ELF loading, direct memory with faults and code invalidation, about 60 system calls, one thread. Exit: static busybox applets match the native run on x86-64 and arm64 Linux, on the interpreter and the JIT.
+- **M2, dynamic programs, threads, signals.** The loader and glibc from a sysroot, `clone`, futexes, `rt_sigframe`. Exit: Python and a threaded compressor run.
+- **M3, processes.** `fork`, `execve`, pipes, `wait4`, job control. Exit: a `configure` script and `make` on a small C project.
+- **M4, macOS.** The provider, 16 KiB granules, and the entitled 4 KiB path in the signed build. Exit: M3's exit on a Mac, both ways.
+- **M5, Windows.** The provider and its memory layer. Exit: M2's exit on Windows x64 and Arm.
+
+Tests follow the rules of `08-testing.md`: hand-assembled static programs, no downloads. The hardware corpus (`37-hardware-corpus.md`) already records ring 3 snippets and can replay through the direct memory path.
+
+## Open questions
+
+1. What is it for: a tool for people on Macs and PCs, speed for many short processes, embedding, or `binfmt_misc` in containers? The first may be better served by the snapshot, the last needs pass-through.
+2. Is a base mask worth its instruction, so that user mode can be called a sandbox?
+3. Can the entitlement be used in the project's signed builds, and what does the trap cost per call?
+4. Where does `awk`'s time go? At 5.4x native it is the worst of the longer rows, even with direct memory.
+
+## Sources
+
+- Apple: [xnu source](https://github.com/apple-oss-distributions/xnu), tag `xnu-12377.121.6`.
+- The entitlement in use, unverified: [hadron's architecture notes](https://github.com/Broyojo/hadron/blob/main/docs/architecture.md), [FEX hardware TSO on macOS](https://github.com/aurora-silicon/fex/pull/94), [FEX PF and AF in NZCV](https://github.com/jdrly/FEX/pull/45), [CrossOver's arm64 preview](https://www.codeweavers.com/blog/mjohnson/2026/7/31/crossover-preview-the-right-to-bear-arm64-on-mac) (read only as a search summary).
+- Rosetta's end: [Wikipedia](https://en.wikipedia.org/wiki/Rosetta_(software)), [apple/container on Rosetta for Linux](https://github.com/apple/container/issues/76) (search summaries).
+- Prior art: [elfuse](https://github.com/sysprog21/elfuse), [blink](https://github.com/jart/blink), [FEXMacx](https://github.com/DoofusPoofus/FEXMacx), [flinux](https://github.com/wishstudio/flinux/wiki/Comparison). blink's README puts its own linear mapping at about 4x its software page tables, which are slower than this soft TLB.
