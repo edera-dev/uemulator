@@ -543,13 +543,26 @@ pub(crate) fn give_jit(cpu: &mut Cpu) {
 }
 
 /// `UEMULATOR_TEST_HOST_MMU=on` runs what the tests run on the JIT in the VM wherever it can
-/// (`docs/plans/53-host-mmu-vm.md`), the whole differential corpus with it. Without it the tests
-/// never touch the hypervisor.
+/// (`docs/plans/53-host-mmu-vm.md`), the whole differential corpus with it; so do `refuse` and
+/// `refuse-odd` (`refuses_host_mapping`). Without it the tests never touch the hypervisor.
 pub(crate) fn test_host_mmu_mode() -> HostMmuMode {
-    if std::env::var_os("UEMULATOR_TEST_HOST_MMU").is_some_and(|value| value == "on") {
-        HostMmuMode::On
-    } else {
-        HostMmuMode::Off
+    match std::env::var("UEMULATOR_TEST_HOST_MMU").as_deref() {
+        Ok("on" | "refuse" | "refuse-odd") => HostMmuMode::On,
+        _ => HostMmuMode::Off,
+    }
+}
+
+/// Whether the VM is not to get the page of `linear`, so that every access to it that runs
+/// directly faults and takes its slow path: with `UEMULATOR_TEST_HOST_MMU=refuse` no page, with
+/// `refuse-odd` every other one, for accesses that lie in two. The results must be the same.
+#[cfg(host_mmu)]
+pub(crate) fn refuses_host_mapping(linear: u64) -> bool {
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("UEMULATOR_TEST_HOST_MMU").ok());
+    match mode.as_deref() {
+        Some("refuse") => true,
+        Some("refuse-odd") => linear >> crate::cpu::PAGE_SHIFT & 1 == 1,
+        _ => false,
     }
 }
 

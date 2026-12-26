@@ -173,10 +173,18 @@ impl Cpu {
         debug_assert_eq!(self.host_mmu_view.user, user);
         self.map_in_vm(page, page_pa, writable, large);
         self.fault_around(page);
+        #[cfg(test)]
+        if crate::testkit::refuses_host_mapping(page) {
+            return false;
+        }
         writable || !write
     }
 
     fn map_in_vm(&mut self, page: u64, page_pa: u64, writable: bool, large: bool) {
+        #[cfg(test)]
+        if crate::testkit::refuses_host_mapping(page) {
+            return;
+        }
         let Some(vm) = &mut self.host_mmu else {
             return;
         };

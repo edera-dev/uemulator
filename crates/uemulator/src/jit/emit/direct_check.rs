@@ -10,8 +10,8 @@
 //! differential corpus and the fuzzer's programs are its input, on hosts without KVM too.
 
 use super::{
-    Addrs, CALL_TARGET, CPU, CompiledBlock, FLUSH_SCRATCH as LINK, LinkEntry, PINNED_HOSTS, SP,
-    TLB_ACTIVE_BASE_OFFSET, TLB_BASE,
+    Addrs, CALL_TARGET, CPU, CompiledBlock, FLUSH_SCRATCH as LINK, LinkEntry, PINNED_HOSTS,
+    RETURN_RING_OFFSET, SP, TLB_ACTIVE_BASE_OFFSET, TLB_BASE,
 };
 use crate::jit::a64::Asm;
 use crate::jit::host_mmu::BIAS_GUARD;
@@ -35,7 +35,7 @@ const UPPER_HALF_BIT: u32 = 63;
 const ZERO_REGISTER: usize = 31;
 /// `State` has sp here; register number 31 is it or zero depending on the instruction.
 const STACK_POINTER: usize = 31;
-/// Rounds of the fixed point after which a register that still changes is `Any`.
+/// Times a jump back may change what is known where it goes before what still changes is `Any`.
 const PATIENCE: u32 = 6;
 
 impl Value {
@@ -375,6 +375,7 @@ fn compute(word: u32, state: &mut State) {
                     result = Register::number(0, high);
                 }
                 0 | 3 if mask >> UPPER_HALF_BIT == 0 => result = Register::clear(),
+                1 if rn == ZERO_REGISTER => result = Register::number(mask as i64, mask as i64),
                 _ => {}
             }
         }
@@ -393,7 +394,7 @@ fn compute(word: u32, state: &mut State) {
                 },
             };
             if let Some(value) = value {
-                let value = value as i64;
+                let value = if is64 { value } else { value & low_ones(32) } as i64;
                 result = Register::number(value, value);
             }
         }
@@ -530,7 +531,8 @@ fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), Str
     entry[SP as usize] = HOST;
     let mut states: Vec<Option<(State, u32)>> = vec![None; words.len()];
     let mut work = Vec::new();
-    let reach = |at: usize,
+    let reach = |from: usize,
+                 at: usize,
                  state: &State,
                  states: &mut Vec<Option<(State, u32)>>,
                  work: &mut Vec<usize>|
@@ -543,8 +545,9 @@ fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), Str
                 if joined == *known {
                     return Ok(());
                 }
-                *rounds += 1;
-                if *rounds > PATIENCE {
+                // Every loop has a jump back.
+                *rounds += (at <= from) as u32;
+                if at <= from && *rounds > PATIENCE {
                     for (new, old) in joined.iter_mut().zip(known.iter()) {
                         if new != old {
                             *new = ANY;
@@ -557,8 +560,9 @@ fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), Str
         work.push(at);
         Ok(())
     };
-    reach(0, &entry, &mut states, &mut work)?;
+    reach(0, 0, &entry, &mut states, &mut work)?;
     reach(
+        0,
         block.body_offset as usize / 4,
         &entry,
         &mut states,
@@ -574,7 +578,7 @@ fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), Str
             if link.code_offset as usize == 4 * at
                 && let LinkEntry::Loop(target) = link.entry
             {
-                reach(target as usize / 4, &state, &mut states, &mut work)?;
+                reach(at, target as usize / 4, &state, &mut states, &mut work)?;
             }
         }
         if word & 0x7c00_0000 == 0x1400_0000 {
@@ -590,12 +594,12 @@ fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), Str
             } else {
                 falls_through = false;
                 if inside {
-                    reach(target, &state, &mut states, &mut work)?;
+                    reach(at, target, &state, &mut states, &mut work)?;
                 }
             }
         } else if word & 0xff00_0010 == 0x5400_0000 || word & 0x7e00_0000 == 0x3400_0000 {
             let target = relative(signed(bits(word, 5, 19), 19));
-            reach(target, &state, &mut states, &mut work)?;
+            reach(at, target, &state, &mut states, &mut work)?;
         } else if word & 0x7e00_0000 == 0x3600_0000 {
             let target = relative(signed(bits(word, 5, 14), 14));
             let register = bits(word, 0, 5) as usize;
@@ -613,7 +617,7 @@ fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), Str
                 true => (state, clear),
                 false => (clear, state),
             };
-            reach(target, &taken, &mut states, &mut work)?;
+            reach(at, target, &taken, &mut states, &mut work)?;
             state = next;
         } else if word & 0xff9f_fc1f == 0xd61f_0000 {
             // br and ret; a blr would leave through no stub.
@@ -651,7 +655,7 @@ fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), Str
                         match site {
                             Some(site) => {
                                 let recovery = site.recovery as usize / 4;
-                                reach(recovery, &state, &mut states, &mut work)?;
+                                reach(at, recovery, &state, &mut states, &mut work)?;
                             }
                             None if access.prefetch => {}
                             None => {
@@ -670,8 +674,13 @@ fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), Str
                 if let Some(added) = access.writeback {
                     state[access.base] = base.plus(Register::number(added, added));
                 }
+                // A pointer the library keeps there for generated code (`native::ReturnRings`).
+                let own = access.base == CPU as usize
+                    && access.index.is_none()
+                    && access.offset == RETURN_RING_OFFSET as i64
+                    && access.bytes == 8;
                 for (register, value) in access.writes.into_iter().flatten() {
-                    state[register] = value;
+                    state[register] = if own { HOST } else { value };
                 }
             } else if bits(word, 26, 1) == 0 && bits(word, 0, 5) as usize != ZERO_REGISTER {
                 state[bits(word, 0, 5) as usize] = ANY;
@@ -687,7 +696,7 @@ fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), Str
                 let field = field << 43 >> 43;
                 let target = relative(field >> 2);
                 if target < words.len() {
-                    reach(target, &entry, &mut states, &mut work)?;
+                    reach(at, target, &entry, &mut states, &mut work)?;
                 }
             }
             compute(word, &mut state);
@@ -699,7 +708,7 @@ fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), Str
             return Err(format!("a register of the library lost at {:#x}", 4 * at));
         }
         if falls_through {
-            reach(at + 1, &state, &mut states, &mut work)?;
+            reach(at, at + 1, &state, &mut states, &mut work)?;
         }
     }
     Ok(())
