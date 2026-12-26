@@ -7,8 +7,6 @@ use super::errno::Errno;
 use super::file::{FileObject, O_ACCMODE, O_RDONLY, O_WRONLY};
 use super::host::{FileKind, Metadata, PollEvents};
 use super::wait_queue::{Changes, WaitQueue, Watcher};
-#[cfg(freestanding)]
-use crate::prelude::*;
 use crate::sync::{Arc, Mutex, Weak};
 
 const DEFAULT_CAPACITY: usize = 64 << 10;

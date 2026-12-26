@@ -202,7 +202,7 @@ The CLI's `user_host/` has one `StdHost` per system: `unix.rs` for Linux and mac
 - *Metadata.* Inode, link count and device are the file index, link count and volume serial number. The owner is always root. Of the permissions only "nobody may write" exists, as the read-only attribute. **Whether a file can be executed is in its contents**: it starts with `#!` or is an ELF program or library. So `chmod +x` changes nothing, a script without `#!` cannot be started, and `stat` reads 18 bytes of each file, except of those that are only in the cloud. It needs no store of its own that copying a file would lose.
 - *Open files* can be removed and renamed (`FILE_SHARE_DELETE`), unless another Windows program holds them without allowing it, which is EBUSY.
 - *Links.* WSL's own kind (`IO_REPARSE_TAG_LX_SYMLINK`), Windows' symbolic links and junctions are read. A junction to a volume without a drive letter is a directory.
-- *Terminal.* The console delivers keys and we edit the line (`console_text.rs`), as reading in Windows' line mode blocks. So the editing keys are Linux's: Ctrl-D ends the input, not Ctrl-Z. Raw mode, no echo, `ISIG` and the window's size work; the other settings are kept and do nothing. Output understands escape sequences. Nothing reports a changed window size (no SIGWINCH).
+- *Terminal.* The console delivers keys and we edit the line (`console_text.rs`), as reading in Windows' line mode blocks. So the editing keys are Linux's: Ctrl-D ends the input, not Ctrl-Z. Raw mode, no echo, `ISIG` and the window's size work; the other settings are kept and do nothing. Output understands escape sequences. Nothing reports a changed window size (no SIGWINCH). `/proc/mounts` knows no drives, so `df` of a path finds no mount point.
 - *Changing directories.* Renaming follows Linux's rules, exchanging two names is EINVAL. `chmod` sets the read-only attribute, `chown` to anybody but root is EPERM, and `O_TMPFILE`, FIFOs and device files are not supported.
 - *Making links.* `symlink` makes WSL's kind, which needs no privilege and which other Windows programs cannot follow; where the file system has none, Windows' own kind, for which Windows wants developer mode; else it is EPERM.
 - *Waiting.* The console can be waited for. A pipe cannot, and is looked at every 1 to 16 ms, less often the longer it is quiet. Writing to a full pipe blocks the whole emulator until its reader takes something.
@@ -212,7 +212,15 @@ The CLI's `user_host/` has one `StdHost` per system: `unix.rs` for Linux and mac
 
 What was checked where is in the table below: "runs" means tests and programs ran, "Wine" that they ran in Wine 9 on Linux, "types" that it only compiles.
 
-@@TABLE@@
+| Host | Library's `user::` tests | CLI tests | Programs |
+|---|---|---|---|
+| x86-64 Linux | runs | runs | busybox's file applets, byte for byte what the native ones print but for `df` and the kernel's version |
+| aarch64 Linux | runs, in `qemu-aarch64` | runs, in `qemu-aarch64` | the same applets with the arm64 JIT, and a glibc `ls` and `bash` with `--sysroot`, in `qemu-aarch64` (without its `-L`, which redirects `/bin`) |
+| Windows | types | Wine | the same applets, a shell and `vi` on the console, pipes and redirected files, in Wine |
+| macOS | types | types, but the `select` path runs on Linux with a pseudo-terminal | none |
+| wasm32-wasip1 | runs, in Node | | |
+
+Wine 9 has neither kind of symbolic link, so making and reading one on a real NTFS has not been seen to work, only the parsing of what Windows returns. Nor has a real Windows console, OneDrive, a case-sensitive directory or a Mac been tried.
 
 ## Milestones
 

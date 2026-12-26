@@ -236,7 +236,7 @@ impl Console {
 
 impl Terminal for Console {
     fn attributes(&self) -> Result<Termios, Errno> {
-        Ok(self.state.lock().unwrap().settings.clone())
+        Ok(self.state.lock().unwrap().settings)
     }
 
     fn set_attributes(&self, new: &Termios, when: TerminalChange) -> Result<(), Errno> {
@@ -246,7 +246,7 @@ impl Terminal for Console {
         let mut state = self.state.lock().unwrap();
         // What was typed until now was typed under the old settings.
         self.collect_input(&mut state);
-        state.settings = new.clone();
+        state.settings = *new;
         state.editor.set_settings(InputSettings {
             canonical: new.local & ICANON != 0,
             echo: new.local & ECHO != 0,
