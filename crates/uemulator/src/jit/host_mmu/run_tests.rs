@@ -25,7 +25,7 @@ impl Guest {
     fn new() -> Option<Guest> {
         let vm = vm_or_skip()?;
         let mut harness = Box::new(Harness::new(&[HLT]));
-        harness.cpu.host_mmu = Some(Box::new(vm));
+        harness.cpu.host_mmu = Some(vm.into());
         Some(Guest {
             harness,
             code: Memory::new(PAGE as usize),
@@ -320,7 +320,7 @@ fn a_fault_with_no_site_says_where_and_leaves_no_usable_vm() {
     assert!(first.contains(&format!("address {SCRATCH:#x}")), "{first}");
     assert!(run().contains("in the middle of a run"));
     // A new VM for the same `Cpu` is as good as the first.
-    guest.harness.cpu.host_mmu = Some(Box::new(HostMmu::new().unwrap()));
+    guest.harness.cpu.host_mmu = Some(HostMmu::new().unwrap().into());
     let sum = fill(&mut guest, 3);
     sum_pages(&mut guest, count_call);
     assert_eq!(guest.run(SCRATCH, 3, 0), sum + 3 * CALLED);

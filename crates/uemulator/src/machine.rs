@@ -1997,6 +1997,7 @@ impl EmulatedMachine {
     /// Validates the configuration and loads the kernel into guest RAM. Nothing executes until
     /// `start`.
     pub fn new(mut cfg: MachineConfig) -> Result<Self, Error> {
+        let host_mmu_obstacle = host_mmu_obstacle(&cfg);
         if !(MIN_MEMORY_MIB..=MAX_MEMORY_MIB).contains(&cfg.memory_mib) {
             return Err(Error::BadConfig(format!(
                 "memory_mib must be between {MIN_MEMORY_MIB} and {MAX_MEMORY_MIB}"
@@ -2461,7 +2462,7 @@ impl EmulatedMachine {
         // would use one.
         let mut host_mmu_unavailable = None;
         if cfg.host_mmu == HostMmuMode::On {
-            host_mmu_unavailable = host_mmu_obstacle(&cfg).map(String::from);
+            host_mmu_unavailable = host_mmu_obstacle.map(String::from);
             #[cfg(host_mmu)]
             if host_mmu_unavailable.is_none()
                 && let Err(why) = crate::jit::host_mmu::HostMmu::new()
