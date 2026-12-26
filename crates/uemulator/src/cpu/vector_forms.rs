@@ -245,6 +245,36 @@ const fn expand(entries: &[Entry], grouped: bool) -> Table {
 static VEX_FORMS: Table = expand(VEX, false);
 static EVEX_FORMS: Table = expand(EVEX, true);
 
+/// Whether ModRM.reg and vvvv name registers that there are. There are eight opmask registers and
+/// sixteen general ones, and an extension bit that names more is #UD. In ModRM.rm it is ignored.
+fn registers_exist(i: &Insn, map: u16, opcode: u8) -> bool {
+    const OPMASK_LAST: u8 = 7;
+    const GENERAL_LAST: u8 = 15;
+    let scalar = i.rep != 0;
+    let opmask = match (i.evex, map) {
+        // kand to kunpck, kmov but the form to a general register (93), kortest, ktest
+        (false, 1) => matches!(opcode, 0x41..=0x4b | 0x90..=0x92 | 0x98 | 0x99),
+        // kshiftr, kshiftl
+        (false, 3) => matches!(opcode, 0x30..=0x33),
+        // vpcmpgt, vpcmpeq, vcmp
+        (true, 1) => matches!(opcode, 0x64..=0x66 | 0x74..=0x76 | 0xc2),
+        // vptestm and vptestnm, vpcmpeqq, vpcmpgtq, vpmovb2m to vpmovq2m, vpshufbitqmb,
+        // vp2intersect
+        (true, 2) => {
+            matches!(opcode, 0x26 | 0x27 | 0x29 | 0x37 | 0x68 | 0x8f) || (opcode == 0x39 && scalar)
+        }
+        // vpcmp, vpcmpu, vfpclass
+        (true, 3) => matches!(opcode, 0x1e | 0x1f | 0x3e | 0x3f | 0x66 | 0x67),
+        _ => false,
+    };
+    if opmask {
+        return i.reg <= OPMASK_LAST && (i.evex || map != 1 || i.vex_v <= OPMASK_LAST);
+    }
+    // vcvt(t)ss2si and its kin
+    let general = i.evex && map == 1 && scalar && matches!(opcode, 0x2c | 0x2d | 0x78 | 0x79);
+    !general || i.reg <= GENERAL_LAST
+}
+
 /// Whether the decoded VEX or EVEX instruction `i` exists. `vvvv` is the field as encoded, before
 /// 32-bit code drops its top bit: a form without that operand needs all four bits set even there.
 pub(super) fn exists(i: &Insn, map: u16, opcode: u8, vvvv_used: bool) -> bool {
@@ -266,6 +296,9 @@ pub(super) fn exists(i: &Insn, map: u16, opcode: u8, vvvv_used: bool) -> bool {
         return false;
     }
     if vvvv_used && !has(VVVV) && !(register && has(VVVV_REGISTER_FORM)) {
+        return false;
+    }
+    if !registers_exist(i, map, opcode) {
         return false;
     }
     let length = if i.evex { i.evex_ll } else { i.vex_l as u8 };

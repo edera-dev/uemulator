@@ -110,6 +110,10 @@ impl Cpu {
                 self.set_eflags_arith(result_flags(result, size));
             }
             (OP_GROUP17, REP_NONE, false) => {
+                // Before the operand is read: a digit that names nothing is #UD, not #PF.
+                if !matches!(i.reg & 7, GROUP17_BLSR..=GROUP17_BLSI) {
+                    return Err(Exception::invalid_opcode());
+                }
                 let loc = self.modrm_location(i, next)?;
                 let source = self.load_operand(loc, size, i)? & operand_mask;
                 let (result, carry) = match i.reg & 7 {

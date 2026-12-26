@@ -721,6 +721,10 @@ impl Cpu {
         if i.md == 3 {
             self.x87_register_form(&mut env, i, op, r, sti)?;
         } else {
+            // Before the operand's segment is checked: #UD, not #GP.
+            if matches!((op, r), (0xd9, 1) | (0xdb, 4 | 6) | (0xdd, 5)) {
+                return Err(self.unimplemented_opcode(i));
+            }
             let a = match self.modrm_location(i, next)? {
                 Loc::Mem(a) => a,
                 _ => unreachable!(),
