@@ -323,7 +323,10 @@ impl Default for MachineConfig {
             tpm: false,
             secure_boot: false,
             jit: JitMode::Auto,
+            #[cfg(not(test))]
             host_mmu: HostMmuMode::Auto,
+            #[cfg(test)]
+            host_mmu: crate::testkit::test_host_mmu_mode(),
             clock: ClockMode::Realtime,
             smp: SmpMode::Auto,
             thread_spawner: None,
@@ -1968,6 +1971,8 @@ pub struct EmulatedMachine {
     jit_cache: Option<Arc<crate::jit_cache::PersistentCache>>,
     #[cfg(host_mmu)]
     host_mmu: (HostMmuMode, Arc<crate::jit::host_mmu::MachineStatus>),
+    #[cfg(not(host_mmu))]
+    host_mmu_wanted: bool,
 }
 
 impl EmulatedMachine {
@@ -2434,9 +2439,25 @@ impl EmulatedMachine {
             cfg.host_mmu,
             Arc::new(crate::jit::host_mmu::MachineStatus::default()),
         );
+        // Whoever asks for the VM by name is told now if there is none; `Auto` finds out when it
+        // would use one.
+        #[cfg(host_mmu)]
+        if cfg.host_mmu == HostMmuMode::On
+            && cfg.jit != JitMode::Off
+            && let Err(why) = crate::jit::host_mmu::HostMmu::new()
+        {
+            #[cfg(test)]
+            crate::testkit::missing_host_mmu(&why.0);
+            host_mmu.1.give_up(&why.0);
+            if let Some(log) = &cfg.log {
+                log(&host_mmu.1.report(cfg.host_mmu));
+            }
+        }
         Ok(Self {
             #[cfg(host_mmu)]
             host_mmu: host_mmu.clone(),
+            #[cfg(not(host_mmu))]
+            host_mmu_wanted: cfg.host_mmu == HostMmuMode::On,
             vcpu: Some(Vcpu {
                 #[cfg(host_mmu)]
                 host_mmu,
@@ -2497,6 +2518,20 @@ impl EmulatedMachine {
         return self.host_mmu.1.report(self.host_mmu.0);
         #[cfg(not(host_mmu))]
         return "host MMU: not in this build".into();
+    }
+
+    #[cfg(all(test, host_mmu))]
+    pub(crate) fn host_mmu_runs(&self) -> u64 {
+        self.host_mmu.1.runs()
+    }
+
+    /// Why the host MMU's VM cannot be used, if that is known: with `HostMmuMode::On` right after
+    /// `new`, with `Auto` once the machine wanted it.
+    pub fn host_mmu_unavailable(&self) -> Option<String> {
+        #[cfg(host_mmu)]
+        return self.host_mmu.1.unavailable();
+        #[cfg(not(host_mmu))]
+        return (self.host_mmu_wanted).then(|| "not in this build".into());
     }
 
     /// The GDB stub, with `MachineConfig::gdb_stub`.

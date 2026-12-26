@@ -61,13 +61,13 @@ pub(super) fn run(mmu: &mut HostMmu, probes: &Probes) -> Result<(), Unavailable>
         executable: false,
     };
     let region = rounded_out(&[piece], map_granule())[0];
-    let region = placed(&mut mmu.space, region)?;
-    mmu.platform.map(&region)?;
+    let region = placed(mmu.space(), region)?;
+    mmu.platform().map(&region)?;
     let result = checks(mmu, probes, &memory, region.physical)
         .map_err(|why| Unavailable(format!("the VM fails its self-test: {why}")));
     mmu.tables.clear_guest();
-    mmu.platform.unmap(&region)?;
-    mmu.space.release(region.physical, region.length);
+    mmu.platform().unmap(&region)?;
+    mmu.space().release(region.physical, region.length);
     result
 }
 

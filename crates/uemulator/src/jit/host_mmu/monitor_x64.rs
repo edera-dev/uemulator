@@ -6,7 +6,8 @@
 
 use core::mem::{offset_of, size_of};
 
-use super::{ARGUMENTS, Fault, Mailbox, Probes, Reason, Rights, Tables, Unavailable, biased};
+use super::tables::{Rights, Tables};
+use super::{ARGUMENTS, Fault, Mailbox, Probes, Reason, Unavailable, biased};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE, XCR0_X87};
 use crate::cpu::{
     CR0_ET, CR0_MP, CR0_NE, CR0_PE, CR0_PG, CR0_WP, CR4_PAE, EFER_LMA, EFER_LME, EFER_NXE,
@@ -49,7 +50,7 @@ const DESCRIPTORS_AT: usize = PAGE;
 const MAILBOX_AT: usize = 2 * PAGE;
 const EXCEPTION_STACK_AT: usize = 3 * PAGE;
 /// What runs on this is one activation of the direct trampoline: some hundred bytes.
-const STACK_AT: usize = 4 * PAGE;
+const STACK_AT: usize = EXCEPTION_STACK_AT + PAGE;
 const STACK_BYTES: usize = 4 * PAGE;
 /// The size of the block `build` fills.
 pub(crate) const BLOCK_BYTES: usize = STACK_AT + STACK_BYTES;
@@ -343,7 +344,11 @@ pub(crate) unsafe fn build(
     let probes = probes(&mut a);
     a.finish();
     assert!(a.code.len() <= PAGE);
-    let descriptors = descriptors(biased(DESCRIPTORS_AT), biased(STACK_AT), &stubs);
+    let descriptors = descriptors(
+        biased(DESCRIPTORS_AT),
+        biased(EXCEPTION_STACK_AT + PAGE),
+        &stubs,
+    );
     // SAFETY: both are within the block, which nothing else refers to yet.
     unsafe {
         block

@@ -38,7 +38,7 @@ use crate::sys::{ExecMem, WordPatches};
 /// first boot runs ~2.6M distinct blocks of ~1 KiB in five minutes, and when a full buffer
 /// threw everything away instead, three quarters of its translations were of blocks a flush had
 /// just dropped (`docs/plans/44-windows-11.md`).
-const SEGMENT_SIZE: usize = 96 << 20;
+pub(crate) const SEGMENT_SIZE: usize = 96 << 20;
 const SEGMENT_COUNT: usize = 5;
 const CODE_SIZE: usize = SEGMENT_SIZE * SEGMENT_COUNT;
 /// Free space required before translating a block; below it the whole cache is flushed. Assumed to
@@ -1605,6 +1605,17 @@ impl Jit {
                         record(),
                     );
                 }
+                #[cfg(all(test, host_mmu, target_arch = "x86_64"))]
+                check_direct(
+                    &shared,
+                    segment,
+                    code_addr,
+                    &insns,
+                    insn_rips,
+                    end_rip,
+                    (ordered, exclusive_loops, shadow_stack, host_float),
+                    resolve,
+                );
                 if let Some(cache) = &persistent {
                     cache.record(record());
                 }
@@ -1882,6 +1893,43 @@ fn check_relocations(
     }
     assert_eq!(relocated.body_offset, expected.body_offset);
     assert_eq!(relocated.links.len(), expected.links.len());
+}
+
+/// Test builds compile every block for the direct tier too, whatever it runs on, and prove that the
+/// guest cannot get at the library's memory with it (`emit_x64::direct_check`).
+#[cfg(all(test, host_mmu, target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+fn check_direct(
+    shared: &SharedJit,
+    segment: usize,
+    code_addr: u64,
+    insns: &[Insn],
+    insn_rips: &[u64],
+    end_rip: u64,
+    (ordered, exclusive_loops, shadow_stack, host_float): (bool, bool, bool, bool),
+    resolve: ResolveTarget,
+) {
+    let addrs = &shared.direct[segment].addrs;
+    let compiled = arch::compile_block(
+        code_addr,
+        addrs,
+        insns,
+        insn_rips,
+        end_rip,
+        ordered,
+        exclusive_loops,
+        shadow_stack,
+        host_float,
+        resolve,
+        &mut Default::default(),
+    );
+    let block = super::emit_x64::direct_check::Block {
+        addr: code_addr,
+        compiled: &compiled,
+        insns,
+        addrs,
+    };
+    super::emit_x64::direct_check::check(&block);
 }
 
 impl Cpu {

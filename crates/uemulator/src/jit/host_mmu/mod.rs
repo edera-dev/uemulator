@@ -32,8 +32,8 @@ use whp as platform;
 
 pub(crate) use monitor::{VcpuState, emit_call};
 pub(crate) use policy::{MachineStatus, Policy};
+use tables::PAGE_BYTES;
 pub(crate) use tables::Tables;
-use tables::{PAGE_BYTES, Rights};
 
 use crate::cpu::Cpu;
 
@@ -365,11 +365,12 @@ fn rounded_out(pieces: &[Region], granule: u64) -> Vec<Region> {
 /// helpers it calls reach `tables` through the `Cpu` to forget translations.
 pub(crate) struct HostMmu {
     // First, so it is dropped before the memory it maps and the space that memory is in.
-    platform: platform::Platform,
+    // It and `space` are `None` only in `without_vm`.
+    platform: Option<platform::Platform>,
     pub tables: Tables,
     /// The monitor's code, descriptors, mailbox and stacks.
     _block: Memory,
-    space: <platform::Platform as Platform>::Space,
+    space: Option<<platform::Platform as Platform>::Space>,
     mailbox: *mut Mailbox,
     /// What the last `set_regions` was given.
     given: Vec<(HostMemory, u64, u64)>,
@@ -377,6 +378,12 @@ pub(crate) struct HostMmu {
     mapped: Vec<Region>,
     pages: Vec<Region>,
     ram_physical: u64,
+    /// Whether the monitor waits for something to enter. Not after a panic that unwound out of
+    /// `run`: the VM is in the middle of something then, and of no more use.
+    idle: bool,
+    /// Fault sites of code that a test wrote itself: where, and the recovery (host addresses).
+    #[cfg(test)]
+    pub test_sites: Vec<(u64, u64)>,
     /// The last fault whose page was mapped, and how often in a row.
     last_fault: Option<Fault>,
     repeated: u32,
@@ -415,15 +422,18 @@ impl HostMmu {
         platform.map(&table_place)?;
         platform.map(&block_place)?;
         let mut mmu = HostMmu {
-            platform,
+            platform: Some(platform),
             tables,
             _block: block,
-            space,
+            space: Some(space),
             mailbox: monitor.mailbox,
             given: Vec::new(),
             mapped: Vec::new(),
             pages: Vec::new(),
             ram_physical: 0,
+            idle: false,
+            #[cfg(test)]
+            test_sites: Vec::new(),
             last_fault: None,
             repeated: 0,
             counts: Counts::default(),
@@ -437,6 +447,36 @@ impl HostMmu {
         self_test::run(&mut mmu, &monitor.probes)?;
         mmu.counts = Counts::default();
         Ok(mmu)
+    }
+
+    fn platform(&mut self) -> &mut platform::Platform {
+        self.platform.as_mut().expect("a VM")
+    }
+
+    fn space(&mut self) -> &mut <platform::Platform as Platform>::Space {
+        self.space.as_mut().expect("a VM")
+    }
+
+    /// Tables to look into, for tests of what goes into them (`cpu/host_mmu_tests.rs`), which
+    /// need no hypervisor then. RAM is at `ram_physical`.
+    #[cfg(test)]
+    pub fn without_vm(ram_physical: u64) -> HostMmu {
+        HostMmu {
+            platform: None,
+            tables: Tables::new(Memory::new(Tables::BYTES), PAGE_BYTES),
+            _block: Memory::new(monitor::BLOCK_BYTES),
+            space: None,
+            mailbox: core::ptr::null_mut(),
+            given: Vec::new(),
+            mapped: Vec::new(),
+            pages: Vec::new(),
+            ram_physical,
+            idle: false,
+            test_sites: Vec::new(),
+            last_fault: None,
+            repeated: 0,
+            counts: Counts::default(),
+        }
     }
 
     /// The host memory generated code uses, which may change between runs (a `Cpu` that moved,
@@ -469,14 +509,14 @@ impl HostMmu {
             if wanted.iter().any(|region| is(&old, region)) {
                 self.mapped.push(old);
             } else {
-                self.platform.unmap(&old)?;
-                self.space.release(old.physical, old.length);
+                self.platform().unmap(&old)?;
+                self.space().release(old.physical, old.length);
             }
         }
         for region in &wanted {
             if !self.mapped.iter().any(|old| is(old, region)) {
-                let region = placed(&mut self.space, *region)?;
-                self.platform.map(&region)?;
+                let region = placed(self.space(), *region)?;
+                self.platform().map(&region)?;
                 self.mapped.push(region);
             }
         }
@@ -549,12 +589,17 @@ impl HostMmu {
                     mmu().finish_call(result);
                 }
                 Ring::Fault(fault) => {
+                    let pc = unbiased(fault.pc);
                     // SAFETY: as for `mmu`.
                     let recovery = unsafe { &(*cpu).jit }
                         .as_ref()
-                        .filter(|_| fault.is_access)
-                        .and_then(|jit| jit.recovery_for(unbiased(fault.pc)));
-                    let Some(recovery) = recovery else {
+                        .and_then(|jit| jit.recovery_for(pc));
+                    #[cfg(test)]
+                    let recovery = recovery.or_else(|| {
+                        let sites = &mmu().test_sites;
+                        sites.iter().find(|site| site.0 == pc).map(|site| site.1)
+                    });
+                    let Some(recovery) = recovery.filter(|_| fault.is_access) else {
                         panic!("generated code in the host MMU's VM: {}", mmu().describe());
                     };
                     let guest = fault
@@ -573,6 +618,10 @@ impl HostMmu {
 
     /// Makes the VM call `function` (biased) with `arguments` when it goes on.
     fn enter(&mut self, function: u64, arguments: [u64; 4]) {
+        assert!(
+            self.idle,
+            "the host MMU's VM was left in the middle of a run"
+        );
         self.counts.runs += 1;
         self.last_fault = None;
         // SAFETY: `mailbox` is in `_block`, and the VM does not run.
@@ -592,11 +641,15 @@ impl HostMmu {
         if self.tables.take_flush() {
             unsafe { (&raw mut (*mailbox).flush).write_volatile(1) };
         }
-        self.platform.run()?;
+        self.idle = false;
+        self.platform().run()?;
         match unsafe { (&raw const (*mailbox).reason).read_volatile() } {
-            IDLE => Ok(Ring::Idle(unsafe {
-                (&raw const (*mailbox).result).read_volatile()
-            })),
+            IDLE => {
+                self.idle = true;
+                Ok(Ring::Idle(unsafe {
+                    (&raw const (*mailbox).result).read_volatile()
+                }))
+            }
             CALL => Ok(Ring::Call(unsafe {
                 Call {
                     function: (&raw const (*mailbox).function).read_volatile(),
