@@ -97,55 +97,68 @@ A transaction may abort for no reason of the program's, so those cases retry unt
 
 **The format** is [spec/hardware-corpus-format.md](../spec/hardware-corpus-format.md): HWC1 and the opcode maps, the starting state from the seed draw by draw, and the environment a case ran in. The other parts' formats have a section each there.
 
-**The reader and the model** are the Lean package in `lean/` (its README has the details). `hack/hwcorpus/lean.sh` builds it, compares its counts with Python's and runs the model on every case, in about a minute. The reader checks each record against its own seed: the scratch it derives, with the recorded changes laid over it, must have the hash the recorder took of the real memory. All 44,360 cases do, so the derivation, the runs and the hashes are right for a reader written from the spec alone.
+**The reader and the model** are the Lean package in `lean/` (its README has the details). `hack/hwcorpus/lean.sh` builds it, compares its counts with Python's and runs the model on every case, in about a minute. The reader checks each record against its own seed: the scratch it derives, with the recorded changes laid over it, must have the hash the recorder took of the real memory. All 47,812 cases do, so the derivation, the runs and the hashes are right for a reader written from the spec alone.
 
-The model covers the general-register instructions in 64-bit and 32-bit user code: the ALU group, shifts and rotates, multiplies and divides, bit tests and scans, BMI and ADX, moves, extensions and exchanges, the stack, branches, string instructions, all addressing forms, and page, protection, stack, divide and invalid-opcode faults with their error codes and CR2. It stops a case at the first instruction it does not have.
+The model covers the general-register instructions in 64-bit and 32-bit user code: the ALU group, shifts and rotates, multiplies and divides, bit tests and scans, BMI and ADX, moves, extensions and exchanges, the stack, branches, string instructions, all addressing forms, the BCD adjustments, and page, protection, stack, divide and invalid-opcode faults with their error codes and CR2. It also has the integer, logic, shuffle, blend and move instructions on xmm and ymm registers, SSE2 to SSE4.2 and AVX2, in both encodings, with what each does to the bits above its result and which operands must be aligned. It writes and runs code through the second mapping of the `smc` cases. It stops a case at the first instruction it does not have.
 
 | category | cases | passed | failed | unspecified | not modelled | too long |
 |---|---|---|---|---|---|---|
 | alu, shifts, muldiv, bmi, flow, strings, addressing | 4946 | 4946 | 0 | 0 | 0 | 0 |
 | bits | 564 | 552 | 0 | 12 | 0 | 0 |
 | moves | 829 | 809 | 0 | 0 | 20 | 0 |
-| faults | 1193 | 504 | 0 | 1 | 684 | 4 |
-| system | 1069 | 150 | 0 | 0 | 919 | 0 |
-| sweep64 | 13160 | 8919 | 0 | 12 | 4229 | 0 |
-| sweep32 | 6536 | 4376 | 0 | 12 | 2148 | 0 |
-| sweep_vex, sweep_vex32 | 3104 | 78 | 0 | 0 | 3026 | 0 |
-| programs (10,000 instructions at most) | 1395 | 409 | 0 | 0 | 620 | 366 |
-| the vector, x87 and state categories | 11564 | 0 | 0 | 0 | 11564 | 0 |
-| all | 44360 | 20743 | 0 | 37 | 23210 | 370 |
+| faults | 1193 | 673 | 0 | 1 | 515 | 4 |
+| system | 1069 | 151 | 0 | 0 | 918 | 0 |
+| sse_int | 584 | 570 | 0 | 0 | 14 | 0 |
+| sse_fp | 515 | 175 | 0 | 0 | 340 | 0 |
+| avx | 1227 | 796 | 0 | 0 | 431 | 0 |
+| lanes | 343 | 106 | 0 | 0 | 237 | 0 |
+| smc | 1114 | 820 | 0 | 0 | 294 | 0 |
+| undefined | 1145 | 914 | 0 | 15 | 216 | 0 |
+| sweep64 | 13256 | 9728 | 0 | 3 | 3525 | 0 |
+| sweep32 | 7017 | 5126 | 0 | 2 | 1889 | 0 |
+| sweep_vex, sweep_vex32 | 3104 | 1851 | 0 | 0 | 1253 | 0 |
+| programs (10,000 instructions at most) | 1395 | 538 | 0 | 0 | 371 | 486 |
+| approx_forms, avx512, crypto, mmx, state, sweep_evex, sweep_evex32, undefined_state, x87 | 9511 | 13 | 0 | 0 | 9498 | 0 |
+| all | 47812 | 27768 | 0 | 33 | 19521 | 490 |
 
-With `--fuel 300000`, which takes four minutes, 684 of the compiled programs run to their end and match, 651 reach an instruction the model does not have (nearly all of them vector ones), and 60 are longer still.
+With `--fuel 300000`, 942 of the compiled programs run to their end and match, 379 reach an instruction the model does not have (mostly floating point and EVEX), and 74 are longer still.
 
-A flag the manuals leave undefined is `none` in the model, not a value. 24 of the 37 unspecified cases are in the sweeps and 12 in `bits`, all scans of zero, whose destination the SDM long left undefined; the last is a call to a non-canonical address. Corrupting one byte of a record (a register, RFLAGS, MXCSR, rip, a memory run, a hash, the seed) made exactly that case fail or contradict its seed, each time.
+A flag the manuals leave undefined is `none` in the model, not a value. Of the 33 unspecified cases 23 are scans of zero, whose destination the SDM long left undefined, 8 double shifts past the width and one a `bswap` of 16 bits; the last is a call to a non-canonical address. Corrupting one byte of a record (a register, RFLAGS, MXCSR, rip, a memory run, a hash, the seed) made exactly that case fail or contradict its seed, each time.
 
-The first complete run had 19 failures, none of them a wrong expectation. Two were bugs of the model: a page fault in a repeated `cmps` or `scas` gives back the flags from before the instruction, and `int3` is a trap. The third is the processor's: **`call rax` to a non-canonical address raises #GP with rsp unchanged and the return address already written below it**, though the SDM's pseudocode has the check before the push (`faults/canonical_target_1`). AMD's processors complete the call and fault on the fetch. The model calls the case unspecified.
+The first complete run had 19 failures, none of them a wrong expectation. Two were bugs of the model: a page fault in a repeated `cmps` or `scas` gives back the flags from before the instruction, and `int3` is a trap. The third is the processor's: **`call rax` to a non-canonical address raises #GP with rsp unchanged and the return address already written below it**, though the SDM's pseudocode has the check before the push (`faults/canonical_target_1`). AMD's processors complete the call and fault on the fetch. The model calls the case unspecified. The BCD and vector instructions had one: 32-bit `vzeroupper` and `vzeroall` leave registers 8 to 15 alone.
 
 The theorems (`lean/X86/Proofs`) say what the formulas the corpus confirmed mean at every input: the flags of an addition are those of a ripple-carry adder, subtraction is addition of the complement, add and adc make a wide addition, and after a compare each condition is the signed or unsigned comparison it is named for, at every width. `step_add_rax_rcx` takes one instruction from its bytes to the next state, for every state. No `sorry`; the bit-vector ones rest on `Lean.ofReduceBool` through `bv_decide`.
 
-**What the corpus gets wrong or leaves out**, found by using it. Correcting any of these changes committed bytes, so they are listed here and not fixed:
+**What using the corpus found wrong with it**, and is now fixed. Of the 44,360 cases 1,168 in the sweeps and 20 in `bmi` changed their mask and nothing else, 120 in the sweeps that recorded the wrong thing were dropped, the rest are byte for byte the same, and 698 new ones bring them to 44,938. The replacements come from a second pass of the sweep with a seed of its own, so that the first pass draws what it always did.
 
-- *Undefined flags that are compared.* `sweep64/lock_*` and `sweep32/lock_*`: LLVM disassembles `lock` as an instruction of its own, so `UNDEFINED_FLAGS` never finds the instruction behind it, and 29 cases compare AF after a locked `and`, `or` or `xor`, or the undefined flags of `bts`, `btr` and `btc`. `bmi/mulx_adx_row_*`: 20 cases compare AF after an `xor`. A model that says "undefined" there must not be marked wrong.
-- *One case for a whole group.* For the same reason every locked instruction of an opcode is one form, `lock`, to the sweep, which made one case where there are seven (`lock add`, `or`, `adc`, ... with an immediate): 54 forms are missing in 64-bit code and 35 in 32-bit code. The x87 forms that share a mnemonic (`fild` of 2 and 8 bytes) lose some in the same way.
-- *A missing immediate.* The sweep takes an instruction's length from LLVM, or from where the probe halted. For a memory operand of the undocumented shl (/6) and test (/1), and for `lock` with an immediate, it has neither, and appends no immediate: the closing `hlt` becomes it. 15 such cases of sweep64 end in the zeros after the code (`sal6_0`, `test1_0`, `lock_14`, ...), and most were dropped for the page fault that follows.
-- *No push or pop in sweep32.* Its esp is random, so every push, pop, pusha, popa, pushf and enter faulted and was dropped: 195 forms. `faults` and `system` have a few.
-- *Defined flags that are masked.* The sweeps leave out CF and OF after every shift and rotate, also for the counts that define them (zero, which changes none; one for OF; less than the width for CF): about 800 CF and 775 OF results. All flags are left out after a #DE, which leaves them alone. The model compares these with the recorded RFLAGS and they all agree; `shifts` has the masks right.
-- *Writes that are not recorded*: in the stack mapping outside its window, and in the code mapping outside the blob.
-- *FS.* Its base is the recorder's thread pointer and is not in the file. A case that sets it first is the only kind possible.
-- `gen.py flow` no longer gives the committed file: a later change renames a test called `loop`, and the ten cases of that name with it. The records are the same.
+- *Undefined flags that were compared.* LLVM disassembles `lock` as an instruction of its own, so the sweeps did not know what was locked, and 29 cases compared AF after a locked `and`, `or` or `xor`, or the undefined flags of `bts`, `btr` and `btc`. `bmi/mulx_adx_row_*` compared AF after an `xor` in 20.
+- *One case for a whole group.* For the same reason every locked instruction of an opcode was one form, where there are up to seven. Each is a form now, `lock_add`, `lock_or` and so on. `fild` and `fistp`, whose sizes share a mnemonic, have a case for each.
+- *A missing immediate.* The sweeps lost the immediate of a memory operand of the undocumented shl (/6) and test (/1), of `lock` with an immediate, and of `vpalignr` with W1, which LLVM does not name.
+- *No push or pop in sweep32.* Its esp was random, so that every push, pop, pusha, popa, pushf and enter faulted and was dropped.
+- *Defined flags that were masked.* The sweeps left out CF and OF after every shift and rotate. The masks now follow the count: zero changes no flag, one defines OF, and CF is defined up to the width (always for `sar` and the rotates). Ten `shld` and nine `shrd` by more than the width, whose result is undefined, were drawn again.
+- `gen.py flow` gives the committed names again.
+
+**A vendor difference** it brought up: a 32-bit push of a selector writes only 16 bits on the recorder and leaves the two bytes above them (SDM vol. 2, PUSH, allows either), in 30 cases. The emulator writes the zero-extended selector, all 32 bits. The sweep pushes selectors onto zeros, where the two agree, so the difference is not in the committed data.
+
+Still so:
+
+- All flags are left out after a #DE, which leaves them alone. The model compares them and they agree.
+- Writes in the stack mapping outside its window, and in the code mapping outside the blob, are not recorded.
+- The FS base is the recorder's thread pointer and is not in the file. A case that sets it first is the only kind possible.
+- **The sweeps depend on the recording host**: which forms exist decides what the random stream is drawn for, so on the second processor ("Which processor" above) `gen.py sweep64` draws other cases. All the new and corrected cases were recorded on the first, before the machine changed, and the second gives the same record for each that it can run.
 
 The recorder relied on a C compiler's order of evaluation for two of its draws; it no longer does, and the pinned hash and the re-recorded `alu` and `crypto` are the same.
 
-**Coverage.** `hack/hwcorpus/coverage.py` asks this host for every encoding `opcode_space.py` enumerates and looks for each in the code the cases reach. A form is an opcode with its mandatory prefix, W, length, broadcast, register or memory operand and, in a group, ModRM.reg.
+**Coverage.** `hack/hwcorpus/coverage.py` asks this host for every encoding `opcode_space.py` enumerates and looks for each in the code the cases reach. A form is an opcode with its mandatory prefix, W, length, broadcast, register or memory operand and, in a group, ModRM.reg. The tables were made on the first processor, before the `undefined`, `undefined_state`, `approx_forms` and `smc` categories came in, and do not count those.
 
 | space | mode | forms | covered | none | 1 case | 2-9 | 10 or more |
 |---|---|---|---|---|---|---|---|
-| legacy | 64-bit | 11292 | 10326 | 966 | 6994 | 3009 | 323 |
-| legacy | 32-bit | 5945 | 5193 | 752 | 4161 | 970 | 62 |
+| legacy | 64-bit | 11292 | 10420 | 872 | 7088 | 3009 | 323 |
+| legacy | 32-bit | 5945 | 5448 | 497 | 4235 | 1148 | 65 |
 | VEX | 64-bit | 2405 | 2371 | 34 | 1460 | 848 | 63 |
 | VEX | 32-bit | 2403 | 738 | 1665 | 720 | 8 | 10 |
 | EVEX | 64-bit | 6241 | 4905 | 1336 | 3913 | 977 | 15 |
-| EVEX | 32-bit | 6241 | 669 | 5572 | 647 | 12 | 10 |
+| EVEX | 32-bit | 6241 | 670 | 5571 | 648 | 12 | 10 |
 
 A case is one input. More than half of the covered forms have one, and that is the honest size of the evidence for them: enough to say that the decoder and the operation are the right ones, not that every flag or corner is. The tables and traces of the other parts are where the depth is.
 
@@ -154,16 +167,16 @@ Why the rest have none:
 | reason | legacy 64-bit | legacy 32-bit | VEX 64-bit | VEX 32-bit | EVEX 64-bit | EVEX 32-bit |
 |---|---|---|---|---|---|---|
 | Intel only | 80 | 87 | 2 | 0 | 1276 | 1276 |
-| another length or operand has a case | 0 | 0 | 0 | 1633 | 0 | 4230 |
+| another length or operand has a case | 0 | 0 | 0 | 1633 | 0 | 4235 |
 | approximation | 24 | 12 | 32 | 32 | 60 | 60 |
 | control flow | 164 | 89 | 0 | 0 | 0 | 0 |
-| no reason: a gap | 95 | 255 | 0 | 0 | 0 | 6 |
+| no reason: a gap | 1 | 0 | 0 | 0 | 0 | 0 |
 | not a function of the state | 275 | 140 | 0 | 0 | 0 | 0 |
 | only in programs | 1 | 0 | 0 | 0 | 0 | 0 |
 | state image | 51 | 19 | 0 | 0 | 0 | 0 |
 | vendors differ | 276 | 150 | 0 | 0 | 0 | 0 |
 
-"Intel only" is AVX512-FP16, AMX and the rest of what a Zen 5 has not. "Not a function of the state" is `rdtsc` and `cpuid`, but also what depends on the recorder's kernel. "Control flow" is counted by its prefixes: the plain jumps, calls and returns are in `flow` and `system`. The gaps are the sweep's defects above, and `vpalignr` with W1 in 32-bit code, which LLVM does not name.
+"Intel only" is AVX512-FP16, AMX and the rest of what a Zen 5 has not. "Not a function of the state" is `rdtsc` and `cpuid`, but also what depends on the recorder's kernel. "Control flow" is counted by its prefixes: the plain jumps, calls and returns are in `flow` and `system`. The gap is `cvttps2pi` from memory: it is dropped when it faults, because Intel's processors enter MMX state before the #XM.
 
 The survey itself leaves out `syscall`, `sysenter`, the hypercalls, the 67 and segment prefixes, repeated or misordered prefixes, REX beside VEX, C5 in place of C4, and AMD's own instructions, which this host lacks (SSE4a, `clzero`, `monitorx`, `rdpru`).
 
@@ -171,20 +184,20 @@ Flags that no case compares, for at least one covered form of each mnemonic:
 
 | flag | mode | mnemonics | which |
 |---|---|---|---|
-| CF | 64-bit | 10 | bsf bsr div idiv sal6 sar shl shld shr shrd |
-| CF | 32-bit | 12 | aad aam bsf bsr div idiv sal6 sar shl shld shr shrd |
-| PF | 64-bit | 18 | andn bextr blsi blsmsk blsr bsf bsr bt btc btr bts bzhi div idiv imul lzcnt mul tzcnt |
-| PF | 32-bit | 20 | aaa aas andn bextr blsi blsmsk blsr bsf bsr bt btc btr bts bzhi div idiv imul lzcnt mul tzcnt |
-| AF | 64-bit | 29 | and andn bextr blsi blsmsk blsr bsf bsr bt btc btr bts bzhi div idiv imul lzcnt mul or sal6 sar shl shld shr shrd test test1 tzcnt xor |
-| AF | 32-bit | 31 | aad aam and andn bextr blsi blsmsk blsr bsf bsr bt btc btr bts bzhi div idiv imul lzcnt mul or sal6 sar shl shld shr shrd test test1 tzcnt xor |
+| CF | 64-bit | 7 | bsf bsr div idiv sal6 shl shr |
+| CF | 32-bit | 9 | aad aam bsf bsr div idiv sal6 shl shr |
+| PF | 64-bit | 19 | andn bextr blsi blsmsk blsr bsf bsr bt btc btr bts bzhi div idiv imul lock lzcnt mul tzcnt |
+| PF | 32-bit | 21 | aaa aas andn bextr blsi blsmsk blsr bsf bsr bt btc btr bts bzhi div idiv imul lock lzcnt mul tzcnt |
+| AF | 64-bit | 30 | and andn bextr blsi blsmsk blsr bsf bsr bt btc btr bts bzhi div idiv imul lock lzcnt mul or sal6 sar shl shld shr shrd test test1 tzcnt xor |
+| AF | 32-bit | 32 | aad aam and andn bextr blsi blsmsk blsr bsf bsr bt btc btr bts bzhi div idiv imul lock lzcnt mul or sal6 sar shl shld shr shrd test test1 tzcnt xor |
 | ZF | 64-bit | 4 | div idiv imul mul |
 | ZF | 32-bit | 6 | aaa aas div idiv imul mul |
-| SF | 64-bit | 13 | bextr bsf bsr bt btc btr bts div idiv imul lzcnt mul tzcnt |
-| SF | 32-bit | 15 | aaa aas bextr bsf bsr bt btc btr bts div idiv imul lzcnt mul tzcnt |
-| OF | 64-bit | 20 | bsf bsr bt btc btr bts div idiv lzcnt rcl rcr rol ror sal6 sar shl shld shr shrd tzcnt |
-| OF | 32-bit | 26 | aaa aad aam aas bsf bsr bt btc btr bts daa das div idiv lzcnt rcl rcr rol ror sal6 sar shl shld shr shrd tzcnt |
+| SF | 64-bit | 14 | bextr bsf bsr bt btc btr bts div idiv imul lock lzcnt mul tzcnt |
+| SF | 32-bit | 16 | aaa aas bextr bsf bsr bt btc btr bts div idiv imul lock lzcnt mul tzcnt |
+| OF | 64-bit | 21 | bsf bsr bt btc btr bts div idiv lock lzcnt rcl rcr rol ror sal6 sar shl shld shr shrd tzcnt |
+| OF | 32-bit | 27 | aaa aad aam aas bsf bsr bt btc btr bts daa das div idiv lock lzcnt rcl rcr rol ror sal6 sar shl shld shr shrd tzcnt |
 
-Most are undefined by the manuals. CF and OF of the shifts and rotates (and of `shld` and `shrd`) are not: they are the sweeps' masks, and `shifts` compares them for the forms it has.
+Most are undefined by the manuals, or are for the counts the form's few cases have. `lock` stands for the locked instructions that share an opcode.
 
 ## Which processor
 
