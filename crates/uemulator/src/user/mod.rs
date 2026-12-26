@@ -19,10 +19,16 @@ pub(crate) mod errno;
 pub(crate) mod event_files;
 pub(crate) mod exec;
 pub(crate) mod file;
+pub(crate) mod free_ranges;
 pub(crate) mod futex;
 pub mod host;
 pub(crate) mod kernel;
+pub(crate) mod lock;
 pub(crate) mod memory;
+pub(crate) mod memory_file;
+#[cfg(test)]
+mod memory_tests;
+pub(crate) mod page_cache;
 pub(crate) mod pidfd;
 pub(crate) mod pipe;
 #[cfg(test)]
@@ -35,6 +41,8 @@ pub(crate) mod signal_frame;
 #[cfg(test)]
 mod signal_tests;
 pub(crate) mod signalfd;
+#[cfg(test)]
+mod speed_tests;
 pub(crate) mod syscall;
 pub(crate) mod task;
 pub(crate) mod terminal;
@@ -44,6 +52,7 @@ pub(crate) mod testkit;
 #[cfg(test)]
 mod tests;
 pub(crate) mod timer;
+pub(crate) mod vfs;
 pub(crate) mod wait_queue;
 
 #[cfg(freestanding)]
@@ -52,8 +61,9 @@ use crate::{Error, JitMode};
 
 pub use errno::Errno;
 pub use host::{
-    ClockKind, FileKind, HostFile, HostToken, Identity, Metadata, OpenOptions, PollEvents,
-    PollRequest, Terminal, TerminalChange, Termios, UserHost, WindowSize,
+    ClockKind, DirectoryEntry, FileAccess, FileAllocation, FileKind, FilesystemStatistics,
+    HostFile, HostToken, Identity, Metadata, OpenOptions, PollEvents, PollRequest, RenameMode,
+    SeekOrigin, Terminal, TerminalChange, Termios, UserHost, WindowSize,
 };
 
 /// How the program ended.
@@ -72,11 +82,18 @@ pub struct UserConfig {
     pub(crate) arguments: Vec<Vec<u8>>,
     pub(crate) environment: Vec<Vec<u8>>,
     pub(crate) working_directory: Vec<u8>,
+    pub(crate) umask: u16,
     pub(crate) memory_mib: u32,
     pub(crate) jit: JitMode,
+    /// Times code is interpreted before it is compiled.
+    pub(crate) cold_runs: u8,
 }
 
 const DEFAULT_MEMORY_MIB: u32 = 2048;
+const DEFAULT_UMASK: u16 = 0o022;
+/// Of 0 to 250, 16 to 64 started programs fastest, and long runs did not mind
+/// (`docs/plans/52-user-mode.md`, "Measurements").
+const DEFAULT_COLD_RUNS: u8 = 16;
 
 impl UserConfig {
     /// `path` is the program's path as the host's filesystem (`UserHost::open`) knows it, or
@@ -88,8 +105,10 @@ impl UserConfig {
             arguments,
             environment: Vec::new(),
             working_directory: b"/".to_vec(),
+            umask: DEFAULT_UMASK,
             memory_mib: DEFAULT_MEMORY_MIB,
             jit: JitMode::Auto,
+            cold_runs: DEFAULT_COLD_RUNS,
         }
     }
 
@@ -101,6 +120,13 @@ impl UserConfig {
 
     pub fn working_directory(mut self, directory: &[u8]) -> Self {
         self.working_directory = directory.to_vec();
+        self
+    }
+
+    /// The permissions that files made by the program do not get. The kernel applies it: the host's
+    /// own should be 0.
+    pub fn umask(mut self, umask: u16) -> Self {
+        self.umask = umask & 0o777;
         self
     }
 

@@ -5,14 +5,20 @@ use std::fs::File;
 use std::io;
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+use std::time::Duration;
 
 use uemulator::{
-    Errno, FileKind, HostFile, HostToken, Metadata, PollEvents, Terminal, TerminalChange, Termios,
-    WindowSize,
+    Errno, FileKind, FilesystemStatistics, HostFile, HostToken, Metadata, PollEvents, SeekOrigin,
+    Terminal, TerminalChange, Termios, WindowSize,
 };
 
 use super::terminal::{self, SavedTerminals};
-use super::unix::{convert_metadata, errno};
+use super::unix::{Tree, convert_metadata, set_file_permissions};
+use super::unix_errors::errno;
+use super::unix_poll::poll;
+use crate::user_files;
 
 /// What a pipe that polls writable takes without blocking (PIPE_BUF on Linux; other systems
 /// promise less, and have at least this much free).
@@ -25,22 +31,23 @@ pub struct StreamFile {
     /// A regular file or a device that never makes anyone wait.
     never_blocks: bool,
     is_terminal: bool,
+    tree: Arc<Tree>,
     saved: SavedTerminals,
 }
 
 impl StreamFile {
     /// The descriptor stays blocking, because other programs share it: every transfer asks first.
-    pub fn standard(number: u32, saved: SavedTerminals) -> Self {
+    pub fn standard(number: u32, tree: Arc<Tree>, saved: SavedTerminals) -> Self {
         // SAFETY: descriptors 0 to 2 stay open for the whole run and are not closed on drop.
         let file = unsafe { File::from_raw_fd(number as RawFd) };
-        Self::with(file, false, saved)
+        Self::with(file, false, tree, saved)
     }
 
-    pub fn owned(file: File, saved: SavedTerminals) -> Self {
-        Self::with(file, true, saved)
+    pub fn owned(file: File, tree: Arc<Tree>, saved: SavedTerminals) -> Self {
+        Self::with(file, true, tree, saved)
     }
 
-    fn with(file: File, is_owned: bool, saved: SavedTerminals) -> Self {
+    fn with(file: File, is_owned: bool, tree: Arc<Tree>, saved: SavedTerminals) -> Self {
         let file = ManuallyDrop::new(file);
         let never_blocks = file
             .metadata()
@@ -50,6 +57,7 @@ impl StreamFile {
             is_terminal: terminal::is_terminal(file.as_raw_fd()),
             file,
             is_owned,
+            tree,
             saved,
         }
     }
@@ -62,14 +70,9 @@ impl StreamFile {
         if self.never_blocks {
             return PollEvents::IN | PollEvents::OUT;
         }
-        let mut entry = libc::pollfd {
-            fd: self.descriptor(),
-            events: libc::POLLIN | libc::POLLOUT,
-            revents: 0,
-        };
-        // SAFETY: one live `pollfd`.
-        unsafe { libc::poll(&mut entry, 1, 0) };
-        PollEvents(entry.revents as u16)
+        let mut entry = [(self.descriptor(), PollEvents::IN | PollEvents::OUT)];
+        poll(&mut entry, Some(Duration::ZERO));
+        entry[0].1
     }
 
     fn check_ready(&self, events: PollEvents) -> Result<(), Errno> {
@@ -117,6 +120,49 @@ impl HostFile for StreamFile {
 
     fn token(&self) -> Option<HostToken> {
         Some(HostToken(self.descriptor() as u64))
+    }
+
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> Result<usize, Errno> {
+        self.file.read_at(buffer, offset).map_err(errno)
+    }
+
+    fn write_at(&self, bytes: &[u8], offset: u64) -> Result<usize, Errno> {
+        self.file.write_at(bytes, offset).map_err(errno)
+    }
+
+    fn set_size(&self, size: u64) -> Result<(), Errno> {
+        self.file.set_len(size).map_err(errno)
+    }
+
+    fn sync(&self) -> Result<(), Errno> {
+        self.file.sync_all().map_err(errno)
+    }
+
+    /// The position is shared with whoever started the emulator, as `(a; b) > file` needs.
+    fn seek(&self, offset: i64, from: SeekOrigin) -> Result<u64, Errno> {
+        user_files::seek(self.descriptor(), offset, from).map_err(errno)
+    }
+
+    /// Only for the standard streams: the others were opened by a path of the program's.
+    fn path(&self) -> Option<Vec<u8>> {
+        let path = user_files::path_of(&self.file)?;
+        path.exists().then(|| self.tree.guest_path(&path))?
+    }
+
+    fn set_permissions(&self, permissions: u16) -> Result<(), Errno> {
+        set_file_permissions(&self.file, permissions)
+    }
+
+    fn set_owner(&self, user: Option<u32>, group: Option<u32>) -> Result<(), Errno> {
+        std::os::unix::fs::fchown(&*self.file, user, group).map_err(errno)
+    }
+
+    fn set_times(&self, accessed: Option<i64>, modified: Option<i64>) -> Result<(), Errno> {
+        user_files::set_file_times(&self.file, accessed, modified).map_err(errno)
+    }
+
+    fn statistics(&self) -> Result<FilesystemStatistics, Errno> {
+        user_files::file_statistics(&self.file).map_err(errno)
     }
 
     fn available(&self) -> Result<usize, Errno> {

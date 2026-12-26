@@ -278,6 +278,7 @@ impl Harness {
                     next_rip,
                 }) => self.cpu.vmexit(code, info1, info2, next_rip),
                 Err(Exception::AtomicRetry) => unreachable!("exec retries locked instructions"),
+                Err(Exception::HostedSystemCall) => unreachable!("only in user mode"),
             }
         }
         Stop::Limit

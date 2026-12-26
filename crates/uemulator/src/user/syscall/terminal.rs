@@ -131,6 +131,14 @@ impl Kernel {
             PTMX | DEVPTS_PTMX => (Box::new(self.terminals.open_master()), PTMX.to_vec()),
             CONTROLLING_TERMINAL => match self.controlling_terminal(task) {
                 Ok(object) => (object, CONTROLLING_TERMINAL.to_vec()),
+                // Not every host or `--root` has the name.
+                Err(errno) if errno != Errno::ENXIO => {
+                    let opened = self.standard_terminal().and_then(|file| {
+                        let mut files = task.files.lock().unwrap();
+                        files.insert(file, flags & O_CLOEXEC != 0, 0)
+                    });
+                    return Some(opened.map(u64::from).map_err(SyscallEnd::from));
+                }
                 Err(errno) => return Some(Err(errno.into())),
             },
             _ => {
@@ -161,7 +169,7 @@ impl Kernel {
     }
 
     /// `stat` of the same paths.
-    pub(super) fn terminal_metadata(&self, path: &[u8]) -> Option<Result<Metadata, Errno>> {
+    pub fn terminal_metadata(&self, path: &[u8]) -> Option<Result<Metadata, Errno>> {
         if matches!(path, PTMX | DEVPTS_PTMX) {
             return Some(Ok(ptmx_metadata()));
         }
@@ -239,6 +247,9 @@ impl Kernel {
         argument: u64,
     ) -> SyscallResult {
         let file = self.file(task, fd)?;
+        if file.flags() & O_PATH != 0 {
+            return Err(Errno::EBADF.into());
+        }
         let slave = file.object_as::<PtySlave>();
         if slave.is_some_and(PtySlave::has_hung_up) {
             return Err(Errno::EIO.into());

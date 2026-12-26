@@ -8,7 +8,6 @@ use super::credentials::Credentials;
 use super::elf::{Elf, PROGRAM_HEADER_BYTES};
 use super::errno::Errno;
 use super::file::OpenFile;
-use super::host::{FileKind, OpenOptions};
 use super::kernel::Kernel;
 use super::memory::{Memory, PAGE_BYTES, PAGE_MASK};
 use super::signal_frame::largest_frame;
@@ -16,19 +15,19 @@ use super::signal_frame::largest_frame;
 use crate::prelude::*;
 use crate::sync::Arc;
 
-pub(crate) const STACK_BYTES: u64 = 8 << 20;
-const STACK_TOP: u64 = USER_END - PAGE_BYTES;
+/// What a program starts with; it grows when it is touched below that.
+const STACK_BYTES: u64 = 132 << 10;
+pub(crate) const STACK_TOP: u64 = USER_END - PAGE_BYTES;
 /// Two thirds up the address space, where Linux puts position-independent programs, which leaves
 /// their heap room to grow.
 const RELOCATABLE_BASE: u64 = 0x5555_5555_4000;
-/// Linux allows a quarter of the stack for the strings and the pointers to them.
-pub(crate) const MAX_ARGUMENT_BYTES: usize = STACK_BYTES as usize / 4;
+/// Linux allows a quarter of the stack's limit for the strings and the pointers to them.
+pub(crate) const MAX_ARGUMENT_BYTES: usize = 2 << 20;
 const MAX_INTERPRETER_PATH: u64 = 4096;
 /// How much of a script Linux reads for its first line.
 const SCRIPT_LINE_BYTES: usize = 256;
 /// Scripts whose interpreter is a script, and so on.
 const MAX_SCRIPT_DEPTH: usize = 5;
-const EXECUTE_PERMISSIONS: u16 = 0o111;
 
 const AT_NULL: u64 = 0;
 const AT_PHDR: u64 = 3;
@@ -103,7 +102,7 @@ impl Kernel {
         };
         let mut depth = 0;
         let file = loop {
-            let file = self.open_program(&path)?;
+            let file = self.open_executable(&path)?;
             let Some(line) = script_line(&file)? else {
                 break file;
             };
@@ -124,7 +123,7 @@ impl Kernel {
             Ok(context) => Ok(Image {
                 address_space,
                 context,
-                executable: path,
+                executable: file.path(),
                 command_line: arguments
                     .iter()
                     .flat_map(|text| text.iter().copied().chain([0]))
@@ -135,23 +134,6 @@ impl Kernel {
                 Err(errno)
             }
         }
-    }
-
-    fn open_program(&mut self, path: &[u8]) -> Result<Arc<OpenFile>, Errno> {
-        let options = OpenOptions {
-            read: true,
-            ..Default::default()
-        };
-        // Before opening it: that has effects on some devices, and waits for a writer on a FIFO.
-        let metadata = self.host.metadata(path, true)?;
-        if metadata.kind != FileKind::Regular || metadata.permissions & EXECUTE_PERMISSIONS == 0 {
-            return Err(Errno::EACCES);
-        }
-        Ok(OpenFile::new(
-            Box::new(self.host.open(path, &options)?),
-            path,
-            0,
-        ))
     }
 
     fn load_into(
@@ -175,7 +157,7 @@ impl Kernel {
             read_exact(file, &mut interpreter, offset)?;
             // The size counts the terminating zero.
             interpreter.pop();
-            let file = self.open_program(&interpreter)?;
+            let file = self.open_executable(&interpreter)?;
             let elf = parse_elf(&file)?;
             let end = elf.segments.iter().map(|s| s.address + s.memory_size).max();
             let length = page_up(end.unwrap_or(0)).ok_or(Errno::ENOEXEC)?;
@@ -195,6 +177,7 @@ impl Kernel {
                 backing: Backing::Anonymous,
             },
         )?;
+        space.set_grows_down(STACK_TOP - STACK_BYTES);
         let mut random = [0; RANDOM_BYTES];
         self.host.random(&mut random);
         let cpu = &self.memory.cpu;
@@ -220,7 +203,7 @@ impl Kernel {
             (AT_CLKTCK, CLOCK_TICKS_PER_SECOND),
             (AT_SECURE, is_secure as u64),
         ];
-        let stack = build_stack(
+        let (stack, strings) = build_stack(
             request.given_path,
             arguments,
             request.environment,
@@ -228,6 +211,10 @@ impl Kernel {
             &vector,
         )?;
         let pointer = STACK_TOP - stack.len() as u64;
+        let bytes =
+            |strings: &[Vec<u8>]| -> u64 { strings.iter().map(|text| text.len() as u64 + 1).sum() };
+        space.arguments = strings..strings + bytes(arguments);
+        space.environment = space.arguments.end..space.arguments.end + bytes(request.environment);
         space.write(&mut self.memory, pointer, &stack)?;
         let mut context = Context {
             rip: entry,
@@ -397,13 +384,14 @@ fn load_elf(
 
 /// The bytes that end at `STACK_TOP`: argc, the pointer arrays, the auxiliary vector, and the
 /// strings they point at. Its first byte is 16-byte aligned, as the ABI wants `rsp` at the entry.
+/// With it comes the address of the strings: the arguments', then the environment's.
 fn build_stack(
     path: &[u8],
     arguments: &[Vec<u8>],
     environment: &[Vec<u8>],
     random: &[u8],
     auxiliary: &[(u64, u64)],
-) -> Result<Vec<u8>, Errno> {
+) -> Result<(Vec<u8>, u64), Errno> {
     const STACK_ALIGNMENT: usize = 16;
     let mut strings: Vec<u8> = Vec::new();
     let mut place = |bytes: &[u8]| {
@@ -449,5 +437,5 @@ fn build_stack(
     }
     stack.resize(total - strings.len(), 0);
     stack.extend_from_slice(&strings);
-    Ok(stack)
+    Ok((stack, strings_at))
 }

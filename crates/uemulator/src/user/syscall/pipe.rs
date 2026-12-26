@@ -12,6 +12,7 @@ use crate::user::file::{
 };
 use crate::user::host::{FileKind, Metadata, PollEvents};
 use crate::user::kernel::Kernel;
+use crate::user::memory::Memory;
 use crate::user::pipe::{Pipe, PipeEnd};
 use crate::user::task::{Task, Wait};
 
@@ -45,17 +46,17 @@ struct SpliceSide {
 }
 
 impl SpliceSide {
-    fn read(&self, buffer: &mut [u8]) -> Result<usize, Errno> {
+    fn read(&self, memory: &mut Memory, buffer: &mut [u8]) -> Result<usize, Errno> {
         match self.offset {
-            Some((_, offset)) => self.file.object.read_at(buffer, offset),
-            None => self.file.read(buffer),
+            Some((_, offset)) => memory.read_file_at(&self.file, buffer, offset),
+            None => memory.read_file(&self.file, buffer),
         }
     }
 
-    fn write(&self, bytes: &[u8]) -> Result<usize, Errno> {
+    fn write(&self, memory: &mut Memory, bytes: &[u8]) -> Result<usize, Errno> {
         match self.offset {
-            Some((_, offset)) => self.file.object.write_at(bytes, offset),
-            None => self.file.write(bytes),
+            Some((_, offset)) => memory.write_file_at(&self.file, bytes, offset),
+            None => memory.write_file(&self.file, bytes),
         }
     }
 }
@@ -192,7 +193,13 @@ impl Kernel {
             let result = self
                 .gather(task, vectors, moved, (total - moved).min(MAX_TRANSFER))
                 .map_err(SyscallEnd::from)
-                .and_then(|bytes| or_wait(file.write(&bytes), &file, PollEvents::OUT));
+                .and_then(|bytes| {
+                    or_wait(
+                        self.memory.write_file(&file, &bytes),
+                        &file,
+                        PollEvents::OUT,
+                    )
+                });
             match result {
                 Ok(count) => {
                     moved += count as u64;
@@ -228,7 +235,7 @@ impl Kernel {
         Ok(SpliceSide { file, offset })
     }
 
-    fn advance(&mut self, task: &Task, side: &SpliceSide, count: usize) -> Result<(), Errno> {
+    fn advance_side(&mut self, task: &Task, side: &SpliceSide, count: usize) -> Result<(), Errno> {
         match side.offset {
             Some((at, offset)) => {
                 self.write(task, at, &offset.wrapping_add(count as u64).to_le_bytes())
@@ -280,7 +287,7 @@ impl Kernel {
         let mut buffer = vec![0; limit];
         let count = match source {
             Some(source) => source.peek(&mut buffer),
-            None => from.read(&mut buffer),
+            None => from.read(&mut self.memory, &mut buffer),
         };
         let count = match count {
             Err(Errno::EAGAIN) => return Err(blocked(&from, PollEvents::IN)),
@@ -288,7 +295,7 @@ impl Kernel {
         };
         let mut moved = 0;
         while moved < count {
-            match to.write(&buffer[moved..count]) {
+            match to.write(&mut self.memory, &buffer[moved..count]) {
                 Ok(0) => break,
                 // Only the first piece goes to an offset of its own.
                 Ok(written) => {
@@ -305,8 +312,8 @@ impl Kernel {
         if let Some(source) = source {
             source.consume(moved);
         }
-        self.advance(task, &from, moved)?;
-        self.advance(task, &to, moved)?;
+        self.advance_side(task, &from, moved)?;
+        self.advance_side(task, &to, moved)?;
         Ok(moved as u64)
     }
 

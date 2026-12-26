@@ -1401,7 +1401,7 @@ fn cross_page_check(asm: &mut Asm) -> u64 {
 
 /// The addresses blocks are compiled against. Without `chaining` the chain address is 0 and
 /// every control transfer returns to the run loop.
-pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
+pub(crate) fn addrs(prologue: &Prologue, chaining: bool, _first: Option<&Addrs>) -> Addrs {
     let mut addrs = prologue.addrs.clone();
     if !chaining {
         addrs.chain = 0;

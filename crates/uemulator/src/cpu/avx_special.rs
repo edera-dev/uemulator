@@ -766,6 +766,15 @@ impl Cpu {
                     }
                     self.set_vector(reg, halves[0], halves[1], l);
                 } else {
+                    // An element that cannot be stored faults before any is.
+                    for k in 0..count {
+                        if active(k) {
+                            self.probe_store(
+                                address + (k * element_bytes) as u64,
+                                element_bytes as u64,
+                            )?;
+                        }
+                    }
                     for k in 0..count {
                         if active(k) {
                             let source = if k * element_bytes < LANE_BYTES {

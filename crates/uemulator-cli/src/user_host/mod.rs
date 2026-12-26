@@ -2,6 +2,10 @@
 //! everywhere is here; each system has its own `StdHost`, for paths, files and waiting have
 //! nothing in common between Unix and Windows (`docs/plans/52-user-mode.md`, "Hosts").
 
+#[cfg(any(windows, test))]
+mod console_text;
+#[cfg(any(windows, target_vendor = "apple", test))]
+mod environment;
 #[cfg(unix)]
 mod signals;
 #[cfg(unix)]
@@ -10,8 +14,14 @@ mod stream;
 mod terminal;
 #[cfg(unix)]
 mod unix;
+#[cfg(unix)]
+mod unix_errors;
+#[cfg(unix)]
+mod unix_poll;
 #[cfg(windows)]
 mod windows;
+#[cfg(any(windows, test))]
+mod windows_names;
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 

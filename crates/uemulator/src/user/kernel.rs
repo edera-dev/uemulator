@@ -12,6 +12,7 @@ use super::exec::{ProgramRequest, absolute};
 use super::file::{FileTable, O_RDWR, OpenFile};
 use super::futex::FutexTable;
 use super::host::{ClockKind, PollEvents, UserHost};
+use super::lock::LockTable;
 use super::memory::Memory;
 use super::pipe::PipeRegistry;
 use super::process::{FIRST_PROCESS, INIT};
@@ -24,6 +25,7 @@ use super::task::{
     Filesystem, Process, Resumed, Scheduling, Shared, Task, TaskId, Usage, Wait, shared, task_name,
 };
 use super::terminal::{TerminalControl, Terminals};
+use super::vfs::Caller;
 use super::wait_queue::Notified;
 use super::{UserConfig, UserExit};
 use crate::cpu::flags::TF;
@@ -38,7 +40,6 @@ const QUANTUM_INSTRUCTIONS: u64 = 200_000;
 /// How often the host is asked about the files that sleeping tasks wait for, while others run: each
 /// file costs it a system call.
 const HOST_POLL_INTERVAL_NS: u64 = Duration::from_millis(1).as_nanos() as u64;
-const DEFAULT_UMASK: u16 = 0o022;
 /// Longest sleep on the host with nothing to wake for, so a lost wake-up is a delay and not a hang.
 const LONGEST_SLEEP_NS: u64 = Duration::from_secs(1).as_nanos() as u64;
 
@@ -131,6 +132,9 @@ pub(crate) struct Kernel {
     pub terminals: Terminals,
     /// Set when the first process has ended.
     pub exit: Option<UserExit>,
+    /// Whose system call runs, for the paths that depend on it (`/proc/self`).
+    pub caller: Caller,
+    pub locks: LockTable,
 }
 
 impl Kernel {
@@ -152,6 +156,10 @@ impl Kernel {
                 return Err(Error::JitUnavailable);
             }
         }
+        if let Some(jit) = &mut cpu.jit {
+            jit.interpret_first(config.cold_runs);
+            cpu.shrink_decode_cache();
+        }
         let mut kernel = Kernel {
             memory: Memory::new(cpu),
             host: config.host,
@@ -171,6 +179,8 @@ impl Kernel {
             ids_wrapped: false,
             futexes: FutexTable::default(),
             exit: None,
+            caller: Caller::default(),
+            locks: LockTable::default(),
         };
         let credentials = Credentials::new(kernel.host.identity());
         let image = kernel
@@ -189,13 +199,18 @@ impl Kernel {
         let mut files = FileTable::default();
         for number in 0..3 {
             if let Some(stream) = kernel.host.standard_stream(number) {
+                let path = stream.path().unwrap_or_default();
                 if stream.terminal().is_some() {
                     kernel.terminals.host = TerminalControl {
                         session: Some(FIRST_PROCESS),
                         foreground: FIRST_PROCESS,
                     };
                 }
-                files.replace(number, OpenFile::new(Box::new(stream), b"", O_RDWR), false);
+                files.replace(
+                    number,
+                    OpenFile::new(Box::new(stream), &path, O_RDWR),
+                    false,
+                );
             }
         }
         let mut signal_handlers = SignalHandlers::default();
@@ -221,7 +236,7 @@ impl Kernel {
             files: shared(files),
             filesystem: shared(Filesystem {
                 working_directory: config.working_directory,
-                umask: DEFAULT_UMASK,
+                umask: config.umask,
             }),
             signal_handlers,
             blocked_signals: SignalSet::default(),
@@ -303,8 +318,9 @@ impl Kernel {
 
     pub fn run(&mut self) -> UserExit {
         loop {
-            if let Some(exit) = &self.exit {
-                return exit.clone();
+            if let Some(exit) = self.exit.clone() {
+                self.memory.write_back_everything();
+                return exit;
             }
             self.raise_due_signals();
             let Some(id) = self.ready.pop_front() else {
@@ -344,8 +360,13 @@ impl Kernel {
                     self.watch(id, &wait);
                     self.put_to_sleep(task, wait);
                 }
-                Turn::Exited => self.release_memory(&task),
+                Turn::Exited => {
+                    self.release_memory(&task);
+                    // Its descriptors and locks end with it.
+                    drop(task);
+                }
             }
+            self.wake_lock_waiters();
             self.resume_sleepers(false);
         }
     }
@@ -454,17 +475,14 @@ impl Kernel {
         loop {
             let ended = match self.memory.cpu.run_quantum() {
                 Ok(()) => return Turn::Preempted,
+                Err(Exception::HostedSystemCall) => self.system_call(task),
                 Err(Exception::Fault {
                     vector,
                     error_code,
                     software,
                 }) => {
-                    if vector == VECTOR_INVALID_OPCODE && self.at_syscall(task) {
-                        self.system_call(task)
-                    } else {
-                        task.usage.page_faults += (vector == VECTOR_PAGE_FAULT) as u64;
-                        self.fault(task, vector, error_code, software)
-                    }
+                    task.usage.page_faults += (vector == VECTOR_PAGE_FAULT) as u64;
+                    self.fault(task, vector, error_code, software)
                 }
                 Err(other) => {
                     self.host.log(&format!("the vCPU stopped: {other:?}"));
@@ -482,21 +500,14 @@ impl Kernel {
         }
     }
 
-    /// Whether the #UD is the `syscall` instruction, which raises one because EFER.SCE is clear
-    /// (`Cpu::enter_hosted_user_mode`). `rip` is still on it, so a call that has to sleep is
-    /// restarted by leaving `rip` alone.
-    fn at_syscall(&mut self, task: &Task) -> bool {
-        let mut bytes = [0; SYSCALL_INSTRUCTION.len()];
-        let rip = self.memory.cpu.rip;
-        self.read(task, rip, &mut bytes).is_ok() && bytes == SYSCALL_INSTRUCTION
-    }
-
-    /// `None`: the task goes on.
+    /// `rip` is on the instruction until the call is done, so one that has to sleep is restarted by
+    /// leaving `rip` alone. `None`: the task goes on.
     fn system_call(&mut self, task: &mut Task) -> Option<Turn> {
         self.fire_timer_files();
         let gpr = &self.memory.cpu.gpr;
         let number = gpr[RAX];
         let arguments = [gpr[RDI], gpr[RSI], gpr[RDX], gpr[R10], gpr[R8], gpr[R9]];
+        self.caller.update(task);
         let result = syscall::dispatch(self, task, number, arguments);
         let value = match result {
             Ok(value) => value,

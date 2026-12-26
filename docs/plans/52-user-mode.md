@@ -24,10 +24,64 @@ Why not one host mapping per address space, as proposed below:
 - The price is the soft TLB, 1.1 to 1.5x in the table below. Mapping the pool with the host MMU behind the same page tables can come later without changing the kernel.
 
 How it runs:
-- `Cpu::enter_hosted_user_mode` (`cpu/hosted.rs`) leaves the CPU at CPL 3 with EFER.SCE clear, so `syscall` raises #UD with RIP still at it. The kernel checks for the `syscall` bytes and handles it. An exception is returned to the kernel and never delivered through an IDT.
+- `Cpu::enter_hosted_user_mode` (`cpu/hosted.rs`) leaves the CPU at CPL 3. `syscall` stops it with `Exception::HostedSystemCall` and RIP still at the instruction (behind any prefixes). An exception is returned to the kernel and never delivered through an IDT.
+- **Code is interpreted the first 16 times it is entered, then compiled** (`Jit::interpret_first`, `Cpu::interpret_straight_line`). Machines still compile at once. The WebAssembly JIT has its own threshold.
 - `Kernel::run` (`user/kernel.rs`) takes tasks in turn on one vCPU: `Context` holds a task's registers, CR3 picks its memory. Guest threads on several host threads are a later step.
 - **A system call that has to sleep returns `SyscallEnd::Sleep` and is executed again when it wakes**, from the start, with `Task::resumed` saying why. It must have had no effect before it sleeps. Nothing else blocks: when no task can run, `UserHost::wait` does.
 - `UserHost` and `HostFile` (`user/host.rs`) are what the embedder provides, in Linux's terms (error numbers, poll bits) but with no numbers that differ between hosts. `FileObject` (`user/file.rs`) is anything a descriptor leads to.
+- **The kernel resolves paths itself**, one component at a time (`user/vfs/`), and the host only sees absolute paths without `.`, `..` or symbolic links in them. That confines `--root`, and lets `/dev` and `/proc` lie over the host's: a name the kernel does not know there is the host's, but a number under `/proc` never is. `/proc` files are made when they are read from the start. An open file and a working directory hold a path, and `path_changed` corrects them all when the program renames or deletes something; a rename from outside the program is not noticed.
+- **The program's umask is the kernel's**, so `uemulator run` clears its own. `flock` and `fcntl` locks (`user/lock.rs`) are between the program's processes only.
+
+### Memory
+
+- `AddressSpace` (`user/address_space.rs`) keeps the mapped ranges as areas, joined where one continues the other, and the free ranges by size (`free_ranges.rs`), so finding room does not walk the areas. Pages come with the first touch. PROT_NONE leaves the page in its table entry with the present bit clear.
+- **One page cache** (`user/page_cache.rs`), keyed by the host's device and inode numbers: all mappings of a file use the same frames, copied when a private one is written. Frames outlive the process, so the next one that runs the same library finds its pages and its translated code. A touch reads and maps 64 KiB around it. A file whose size or times changed on the host is read again when it is next mapped, not before.
+- **The host's file stays the truth for `read`.** Whatever reads, writes, truncates or syncs a file other than through a mapping has to say so: `Memory::before_file_read`, `after_file_write`, `before_file_sync`, `Kernel::file_resized`. Pages written through a shared mapping go to the file then, at `msync`, when their last mapping goes and when the emulator exits, but not on a timer as with Linux: if the emulator is killed they are lost.
+- Shared anonymous memory and `memfd_create` are files that exist only here (`user/memory_file.rs`), through the same cache.
+- **The TLB is flushed by the page, and not at all when a page appears or gains a right**: neither is cached. More than 16 pages at once flush all of it.
+- Without room, unused pages of the cache go first; then the touching program gets SIGKILL. A mapping larger than all memory is refused unless it is `MAP_NORESERVE` or not writable.
+- `Kernel::leave_address_space` is how a task gives its address space up; the last one frees it. A counter of frames in use lets the tests see that nothing is left.
+- Not there: `MADV_REMOVE`, `userfaultfd`, `remap_file_pages`, System V shared memory, huge pages, protection keys.
+
+A page fault costs about 300 ns where the host has the page already (native: 340 ns, on a virtual machine whose page faults are slow). Fresh memory adds the host's own fault, about 900 ns on that machine.
+
+## Measurements
+
+`python3 hack/perf/lock.py quiet -- python3 hack/user/bench.py` prints this table: user + system CPU time in ms, medians of interleaved rounds (20 of the startup rows, 3 of the others, 9 of those marked *), with every output compared with the native run's. Same kind of host as the spike's. **It was never quiet**: other builds kept the load at 8 on 4 CPUs, half the interquartile range was up to 50% of a cell, and only the startup and `getppid` differences between the two uemulator columns are real. "Before" is the foundation.
+
+| Row | native | qemu-user | before | now |
+|---|---:|---:|---:|---:|
+| startup, static (`busybox true`) | 0.8 | 11.8 | 13.5 | **5.3** |
+| startup, dynamic (`/bin/true`) | 0.9 | 19.2 | 25.4 | **9.3** |
+| 1M `getppid` | 79 | 208 | 88 | **62** |
+| awk (shorter than the spike's) | 168 | 3354 | 1918 | 1479 |
+| sort | 34 | 220 | 159 | 145 |
+| sha256sum* | 23 | 334 | 58 | 45 |
+| tree | 606 | 706 | 865 | 971 |
+| matrix* | 32 | 2153 | 112 | 109 |
+| integer* | 92 | 455 | 382 | 379 |
+| calls* | 108 | 845 | 442 | 436 |
+
+Host instructions, counted by callgrind, do not depend on the load: matrix 1821M before and 1809M now, integer 5186M and 5173M, calls 6352M and 6339M. So long runs cost the same. Not measured: an aarch64 host, and gzip, which needs `dup2`.
+
+**Where startup went.** `busybox true` compiled 491 regions at some 20 µs each and ran most of them once. Threshold against CPU ms, on the binary before the other cuts:
+
+| Threshold | 0 | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 250 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `busybox true` | 11.2 | 9.3 | 8.2 | 8.0 | 7.2 | 7.1 | 7.1 | 7.0 | 8.1 |
+| `/bin/true` | 22.4 | | | | 12.8 | 12.1 | 12.2 | 12.7 | 14.2 |
+| sort | 158 | | | 144 | 147 | 147 | | 159 | 183 |
+
+With 16, 40 regions are compiled. gcc's `cc1 -O2` on a small file went from 645 to 459 ms, `bash -c :` from 72 to 47, `perl -e 'print(1)'` from 74 to 39.
+
+The rest, about 2 ms, was memory touched for the first time (a page fault is 2 µs here) and one-time work: 4 MiB of decode cache, now 4096 entries in user mode with the JIT (6.8 to 5.5 ms); 2 MiB of jump cache written at the start; CPUID run once per code segment, a hypervisor exit each; and clap describing every command to parse `run`. The process alone is still about 2 ms.
+
+**A persistent translation cache does not pay, and `run` has none.** With interpretation first, a warm cache file saved 0.2 ms of `busybox true` (6.1 to 5.9), 0.7 of `/bin/true` (9.8 to 9.1), 4 of `bash -c :` (47 to 43) and 28 of `cc1`'s 459, less than 10% each. Every run loads and parses the whole file, and writes it again. A cache for this needs to be mapped and shared, not read.
+
+**Between tasks.** Measured on a scratch merge with the branch that has `fork` and pipes:
+- 50,000 round trips through two pipes (100,000 switches): 166 ms, native 220, qemu-user 488. A switch and the read and write around it are 1.7 µs. Emptying the TLB is 12% of the profile and the walks after it about 8%.
+- So **tagging the TLB by address space is not worth it**: it would save at most a fifth of a program that does nothing but switch, and each parked TLB would have to follow translated-code marks and unmapping.
+- 200 times `fork`, `exec` and `wait` of `busybox true`: 926 ms, native 124, qemu-user 273. That is 4.6 ms each, as much as a new `uemulator run`, because every `exec` read the program into new pages, and code is found by physical address: all of it was cold and then compiled again. **When `exec` maps the pages of a page cache, both the translations and the counts carry over.** Measure `bench.py --rows spawn` again then, before anything else here.
 
 ## What the spike showed
 
@@ -53,7 +107,7 @@ Rows under 0.1 s include about 11 ms of startup, which hides part of their ratio
 - **The CPU side is ready.** The missing part is the operating system, not the translator.
 - **Direct addressing is faster than qemu-user on every row but startup, which is even.** With the soft TLB, gzip and the tree lose to it.
 - **What `direct` leaves out**: write protection of translated code, recovery from guest faults and page permissions. All three cost at `mmap` or on a fault, not per access, but this is an upper bound. The constant is also folded into the displacement, which only a RAM base below 2 GiB allows; elsewhere x86-64 needs a register or the `gs` base.
-- **Startup is 11 to 13 ms for 244k instructions**, and a machine boots in about 2 s (`47-host-mmu.md`). A shell script or a `configure` run starts thousands of processes, so this matters more than any row above. The interpreter takes 16 ms. Where the time goes was not broken down. The persistent translation cache (`40-jit-persistence.md`) applies as it is.
+- **Startup is 11 to 13 ms for 244k instructions** (now 5, "Measurements"), and a machine boots in about 2 s (`47-host-mmu.md`). A shell script or a `configure` run starts thousands of processes, so this matters more than any row above. The interpreter takes 16 ms. Where the time goes was not broken down. The persistent translation cache (`40-jit-persistence.md`) applies as it is.
 - The local Hypervisor.framework spike agrees on the size of the gain: 1.32 to 1.37x on gzip (`49-jit-one-to-one.md`).
 
 ## Which guests
@@ -167,7 +221,50 @@ A module of the library, over traits the embedder implements, with files, socket
 | Events | `poll` | `poll` | sockets, pipes and consoles all wait differently |
 | Order of work | first | second | third |
 
-The Windows entries are from general knowledge and were not checked for this plan.
+The Windows entries are from general knowledge and were not checked for this plan. The memory rows are about the later direct addressing. What is built needs none of it: pages are the emulator's own, always 4 KiB, whatever the host's are.
+
+### As built
+
+The CLI's `user_host/` has one `StdHost` per system: `unix.rs` for Linux and macOS, `windows/` for Windows. What does not need the system it is for (`windows_names.rs`, `console_text.rs`, `environment.rs`) is tested on every host.
+
+**Where files come from.** Three ways, the same everywhere:
+
+| | `/` of the program | Host files |
+|---|---|---|
+| nothing | the host's `/`; on Windows a list of its drives | all |
+| `--root DIR` | `DIR` | none |
+| `--sysroot DIR` | `DIR` | beside it: `/c`, `/d`... on Windows; `/Users`, `/Volumes`, `/private` on macOS; `/home`, `/root`, `/mnt`, `/media`, `/tmp` on Linux |
+
+- A dynamically linked program needs a loader and libraries that macOS, Windows and an arm64 Linux do not have. `--sysroot` is for them: the root directory of some x86-64 Linux system, an unpacked container image for example. If `~/.uemulator/sysroot` exists (`UEMULATOR_HOME` moves it; on Windows it must be set) it is the default there. On x86-64 Linux nothing is the default.
+- The top-level names are divided, not merged: a path is either the host's or the sysroot's, so there is no question where a new file goes.
+- Without a sysroot, static programs run. `run` says which loader a dynamic one lacks, and says so too when it is given a program for another system or processor (`user_program_check.rs`).
+- Later: a command that fetches and unpacks a sysroot. Unpacking has to go through this host code, because a Windows `tar` cannot make the links.
+
+**aarch64 Linux** is the same code as x86-64 Linux.
+
+**macOS**: the same file as Linux. What differs there:
+- Error numbers above ERANGE, translated by name (`unix_errors.rs`); device numbers, split into major and minor and put together as Linux does.
+- `poll` reports POLLNVAL for terminals on many versions, so `select` waits as soon as one is involved (`unix_poll.rs`).
+- The environment loses `PATH`, `MANPATH`, `INFOPATH`, `DYLD_*` and `__CF*`, and with `--root` also `HOME`, `TMPDIR` and `PWD`. `PATH` is what a Linux login has.
+- The file system ignores case by default, and a program that has `Makefile` and `makefile` gets one file. Nothing is done about it.
+
+**Windows**:
+- *Paths.* `C:\Users` is `/c/Users`. The program may be named either way on the command line. `\\server\share` has no name in the guest; a program started from there starts in `/`.
+- *Names.* A character that Windows does not allow (`< > : " | ? * \`, control characters, a dot or a space at the end, the first letter of `con`, `aux` and so on, a byte that is no UTF-8) becomes U+F000 plus its code. WSL, Cygwin and MSYS2 do the same for the characters. The way back is exact. Windows' case is kept and ignored, unless the directory has been made case sensitive (`fsutil file setCaseSensitiveInfo`).
+- *Metadata.* Inode, link count and device are the file index, link count and volume serial number. The owner is always root. Of the permissions only "nobody may write" exists, as the read-only attribute. **Whether a file can be executed is in its contents**: it starts with `#!` or is an ELF program or library. So `chmod +x` changes nothing, a script without `#!` cannot be started, and `stat` reads 18 bytes of each file, except of those that are only in the cloud. It needs no store of its own that copying a file would lose.
+- *Open files* can be removed and renamed (`FILE_SHARE_DELETE`), unless another Windows program holds them without allowing it, which is EBUSY.
+- *Links.* WSL's own kind (`IO_REPARSE_TAG_LX_SYMLINK`), Windows' symbolic links and junctions are read. A junction to a volume without a drive letter is a directory.
+- *Terminal.* The console delivers keys and we edit the line (`console_text.rs`), as reading in Windows' line mode blocks. So the editing keys are Linux's: Ctrl-D ends the input, not Ctrl-Z. Raw mode, no echo, `ISIG` and the window's size work; the other settings are kept and do nothing. Output understands escape sequences. Nothing reports a changed window size (no SIGWINCH).
+- *Changing directories.* Renaming follows Linux's rules, exchanging two names is EINVAL. `chmod` sets the read-only attribute, `chown` to anybody but root is EPERM, and `O_TMPFILE`, FIFOs and device files are not supported.
+- *Making links.* `symlink` makes WSL's kind, which needs no privilege and which other Windows programs cannot follow; where the file system has none, Windows' own kind, for which Windows wants developer mode; else it is EPERM.
+- *Waiting.* The console can be waited for. A pipe cannot, and is looked at every 1 to 16 ms, less often the longer it is quiet. Writing to a full pipe blocks the whole emulator until its reader takes something.
+- *Environment.* Windows' own variables and every variable that holds a Windows path stay behind. `PATH` is a Linux login's, `HOME` the user's directory (`/root` with `--root`), `TERM` is `xterm-256color` unless set.
+
+**WebAssembly and UEFI** build the library's side, and its tests run on `wasm32-wasip1`; there is no host for `run` there.
+
+What was checked where is in the table below: "runs" means tests and programs ran, "Wine" that they ran in Wine 9 on Linux, "types" that it only compiles.
+
+@@TABLE@@
 
 ## Milestones
 

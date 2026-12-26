@@ -524,14 +524,7 @@ impl Cpu {
             jit.set_ordered_memory(true);
         }
         if self.decode_cache.is_empty() {
-            self.decode_cache = vec![
-                DecodeCacheEntry {
-                    gpa: 0,
-                    generation: 0,
-                    insn: Insn::default(),
-                };
-                DECODE_CACHE_ENTRIES
-            ];
+            self.decode_cache = super::empty_decode_cache(super::DECODE_CACHE_ENTRIES);
         }
     }
 

@@ -426,6 +426,7 @@ mod stub {
         ) {
         }
         pub fn stop_recording(&self) {}
+        pub fn interpret_first(&mut self, _times: u8) {}
         pub fn chains(&self) -> bool {
             false
         }

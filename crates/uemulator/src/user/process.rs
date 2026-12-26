@@ -108,6 +108,8 @@ impl Kernel {
         request: &CloneRequest,
     ) -> Result<TaskId, Errno> {
         let has = |flag| request.flags & flag != 0;
+        // Before the address space, whose pages somebody has to give back.
+        let id = self.allocate_id()?;
         let address_space = if has(CLONE_VM) {
             task.address_space.clone()
         } else {
@@ -115,7 +117,6 @@ impl Kernel {
             let copy = space.duplicate(&mut self.memory).ok_or(Errno::ENOMEM)?;
             shared(copy)
         };
-        let id = self.allocate_id()?;
         let mut child = Box::new(task.clone());
         child.id = id;
         child.context = self.context_after_call(0);

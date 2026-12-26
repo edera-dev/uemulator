@@ -231,9 +231,11 @@ pub(crate) struct Limit {
 }
 
 pub(crate) const LIMIT_COUNT: usize = 16;
+pub(crate) const RLIMIT_DATA: usize = 2;
 pub(crate) const RLIMIT_STACK: usize = 3;
 pub(crate) const RLIMIT_CORE: usize = 4;
 pub(crate) const RLIMIT_NOFILE: usize = 7;
+pub(crate) const RLIMIT_AS: usize = 9;
 pub(crate) const UNLIMITED: u64 = u64::MAX;
 
 /// By `RLIMIT_*`. They are kept and inherited. TODO(files): RLIMIT_NOFILE should bound
@@ -245,7 +247,7 @@ impl Default for Limits {
     fn default() -> Self {
         let limit = |soft, hard| Limit { soft, hard };
         let mut limits = [limit(UNLIMITED, UNLIMITED); LIMIT_COUNT];
-        limits[RLIMIT_STACK].soft = super::exec::STACK_BYTES;
+        limits[RLIMIT_STACK].soft = super::address_space::DEFAULT_STACK_LIMIT;
         limits[RLIMIT_CORE].soft = 0;
         let descriptors = super::file::MAX_DESCRIPTORS as u64;
         limits[RLIMIT_NOFILE] = limit(descriptors, descriptors);

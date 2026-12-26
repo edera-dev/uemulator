@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use uemulator::termios as linux;
 use uemulator::{Errno, TerminalChange, Termios, WindowSize};
 
-use super::unix::errno;
+use super::unix_errors::errno;
 
 /// A Linux flag and the host's for the same.
 type Flags = &'static [(u32, libc::tcflag_t)];

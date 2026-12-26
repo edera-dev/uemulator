@@ -90,8 +90,9 @@ pub use snapshot::{
     MemorySnapshot, SnapshotError, SnapshotId, SnapshotInfo, SnapshotSink, SnapshotSource,
 };
 pub use user::{
-    ClockKind, Errno, FileKind, HostFile, HostToken, Identity, Metadata, OpenOptions, PollEvents,
-    PollRequest, UserConfig, UserExit, UserHost, run_user_program,
+    ClockKind, DirectoryEntry, Errno, FileAccess, FileAllocation, FileKind, FilesystemStatistics,
+    HostFile, HostToken, Identity, Metadata, OpenOptions, PollEvents, PollRequest, RenameMode,
+    SeekOrigin, UserConfig, UserExit, UserHost, run_user_program,
 };
 pub use user::{Terminal, TerminalChange, Termios, WindowSize, termios};
 pub use wisp::{WispClient, WispState, WispStatus};

@@ -808,6 +808,9 @@ impl Cpu {
     /// and SS from that plus 8, always flat, and masks RFLAGS with SFMASK.
     pub fn do_syscall(&mut self, next: u64) -> ExecResult<()> {
         if self.efer & EFER_SCE == 0 {
+            if self.hosted {
+                return Err(self.hosted_system_call(next));
+            }
             return Err(Exception::invalid_opcode());
         }
         // SYSCALL only exists in IA-32e mode here (legacy-mode SYSCALL is not implemented); from

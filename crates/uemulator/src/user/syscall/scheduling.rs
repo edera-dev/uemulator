@@ -7,7 +7,10 @@ use crate::user::errno::Errno;
 use crate::user::exec::CLOCK_TICKS_PER_SECOND;
 use crate::user::kernel::Kernel;
 use crate::user::memory::PAGE_BYTES;
-use crate::user::task::{LIMIT_COUNT, Limit, RLIMIT_NOFILE, Scheduling, Task, TaskId, Usage};
+use crate::user::task::{
+    LIMIT_COUNT, Limit, RLIMIT_AS, RLIMIT_DATA, RLIMIT_NOFILE, RLIMIT_STACK, Scheduling, Task,
+    TaskId, Usage,
+};
 
 const NS_PER_SECOND: u64 = 1_000_000_000;
 const NS_PER_TICK: u64 = NS_PER_SECOND / CLOCK_TICKS_PER_SECOND;
@@ -155,6 +158,17 @@ impl Kernel {
                 return Err(Errno::EPERM.into());
             }
             *limit = wanted;
+            let tasks = process.tasks.iter().filter_map(|id| self.tasks.get(id));
+            let own = (id == task.process).then_some(task);
+            if let Some(member) = own.into_iter().chain(tasks.map(|task| &**task)).next() {
+                let limits = &mut member.address_space.lock().unwrap().limits;
+                match resource {
+                    RLIMIT_DATA => limits.data = wanted.soft,
+                    RLIMIT_STACK => limits.stack = wanted.soft,
+                    RLIMIT_AS => limits.address_space = wanted.soft,
+                    _ => {}
+                }
+            }
         }
         if old != 0 {
             self.write(task, old, &before.soft.to_le_bytes())?;

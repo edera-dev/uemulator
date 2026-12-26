@@ -1,5 +1,6 @@
 //! Descriptors, reading and writing, and paths.
 
+use super::descriptor::{F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETLK, F_SETLKW};
 use super::pipe::pipe_end;
 use super::{SyscallEnd, SyscallResult};
 #[cfg(freestanding)]
@@ -7,21 +8,23 @@ use crate::prelude::*;
 use crate::sync::Arc;
 use crate::user::errno::Errno;
 use crate::user::file::{
-    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDWR,
-    O_TRUNC, O_WRONLY, OpenFile,
+    Generated, GeneratedSource, MAX_DESCRIPTORS, O_APPEND, O_CLOEXEC, O_NONBLOCK, O_PATH, O_TRUNC,
+    OpenFile,
 };
-use crate::user::host::{FileKind, Metadata, OpenOptions, PollEvents};
+use crate::user::host::{FileKind, Metadata, PollEvents, SeekOrigin};
 use crate::user::kernel::Kernel;
 use crate::user::task::{Task, Wait};
+use crate::user::vfs::device::Device;
+use crate::user::vfs::{Lookup, Node};
 
 /// -100, as a 32-bit argument in a 64-bit register.
 pub(super) const AT_FDCWD: u64 = -100i64 as u64;
 pub(super) const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-const AT_EMPTY_PATH: u64 = 0x1000;
+pub(super) const AT_EMPTY_PATH: u64 = 0x1000;
 pub(super) const MAX_PATH: usize = 4095;
 /// The most one read or write moves; Linux stops at 2 GiB, and callers handle short counts.
 pub(super) const MAX_TRANSFER: u64 = 1 << 20;
-const MAX_VECTORS: u64 = 1024;
+pub(super) const MAX_VECTORS: u64 = 1024;
 const VECTOR_BYTES: u64 = 16;
 const STAT_BYTES: usize = 144;
 const BLOCK_BYTES: u64 = 4096;
@@ -30,6 +33,8 @@ const NS_PER_SECOND: i64 = 1_000_000_000;
 const SEEK_SET: u64 = 0;
 const SEEK_CUR: u64 = 1;
 const SEEK_END: u64 = 2;
+const SEEK_DATA: u64 = 3;
+const SEEK_HOLE: u64 = 4;
 
 const F_DUPFD: u64 = 0;
 const F_GETFD: u64 = 1;
@@ -39,6 +44,8 @@ const F_SETFL: u64 = 4;
 const F_DUPFD_CLOEXEC: u64 = 1030;
 const F_SETPIPE_SZ: u64 = 1031;
 const F_GETPIPE_SZ: u64 = 1032;
+const F_ADD_SEALS: u64 = 1033;
+const F_GET_SEALS: u64 = 1034;
 const FD_CLOEXEC: u64 = 1;
 
 impl Kernel {
@@ -64,8 +71,9 @@ impl Kernel {
         at: u64,
         size: u64,
     ) -> SyscallResult {
+        self.refresh_generated(file, file.position())?;
         let mut buffer = vec![0; size.min(MAX_TRANSFER) as usize];
-        let result = match file.read(&mut buffer) {
+        let result = match self.memory.read_file(file, &mut buffer) {
             Err(Errno::EAGAIN) => self.read_raw_terminal(task, file, &mut buffer)?,
             other => other,
         };
@@ -93,8 +101,12 @@ impl Kernel {
         offset: u64,
     ) -> SyscallResult {
         let file = self.file(task, fd)?;
+        if (offset as i64) < 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        self.refresh_generated(&file, offset)?;
         let mut buffer = vec![0; size.min(MAX_TRANSFER) as usize];
-        let count = file.object.read_at(&mut buffer, offset)?;
+        let count = self.memory.read_file_at(&file, &mut buffer, offset)?;
         self.write(task, at, &buffer[..count])?;
         Ok(count as u64)
     }
@@ -108,9 +120,12 @@ impl Kernel {
         offset: u64,
     ) -> SyscallResult {
         let file = self.file(task, fd)?;
+        if (offset as i64) < 0 {
+            return Err(Errno::EINVAL.into());
+        }
         let mut buffer = vec![0; size.min(MAX_TRANSFER) as usize];
         self.read(task, at, &mut buffer)?;
-        Ok(file.object.write_at(&buffer, offset)? as u64)
+        Ok(self.memory.write_file_at(&file, &buffer, offset)? as u64)
     }
 
     pub(super) fn vectors(
@@ -135,7 +150,7 @@ impl Kernel {
 
     /// Runs `transfer` over the vectors until one comes back short. An error, or a wait, after the
     /// first bytes have moved is not reported: the count is.
-    fn for_vectors(
+    pub(super) fn for_vectors(
         &mut self,
         vectors: Vec<(u64, u64)>,
         mut transfer: impl FnMut(&mut Self, u64, u64) -> SyscallResult,
@@ -183,8 +198,7 @@ impl Kernel {
         self.write_vectors(task, fd, &vectors)
     }
 
-    /// The absolute path that `path` names from the directory `directory`.
-    /// TODO(vfs): `.`, `..`, links and mounts resolved here and not by the host.
+    /// The absolute path that `path` names from the directory `directory`, not yet resolved.
     pub(super) fn absolute_path(
         &self,
         task: &Task,
@@ -200,7 +214,7 @@ impl Kernel {
         let mut absolute = if directory as i32 == AT_FDCWD as i32 {
             task.filesystem.lock().unwrap().working_directory.clone()
         } else {
-            self.file(task, directory)?.path.clone()
+            self.file(task, directory)?.path()
         };
         absolute.push(b'/');
         absolute.extend_from_slice(path);
@@ -216,37 +230,55 @@ impl Kernel {
         permissions: u64,
     ) -> SyscallResult {
         let path = self.read_string(task, path, MAX_PATH)?;
-        let path = self.absolute_path(task, directory, &path)?;
-        let flags = flags as u32;
+        let base = self.base_directory(task, directory, &path)?;
+        self.open_at(
+            task,
+            &base,
+            &path,
+            flags as u32,
+            permissions,
+            Lookup::FOLLOW,
+        )
+    }
+
+    pub(super) fn open_at(
+        &mut self,
+        task: &mut Task,
+        base: &[u8],
+        path: &[u8],
+        flags: u32,
+        permissions: u64,
+        lookup: Lookup,
+    ) -> SyscallResult {
         let umask = task.filesystem.lock().unwrap().umask;
-        let access = flags & O_ACCMODE;
-        let options = OpenOptions {
-            read: access != O_WRONLY,
-            write: matches!(access, O_WRONLY | O_RDWR),
-            create: flags & O_CREAT != 0,
-            exclusive: flags & O_EXCL != 0,
-            truncate: flags & O_TRUNC != 0,
-            directory: flags & O_DIRECTORY != 0,
-            no_follow: flags & O_NOFOLLOW != 0,
-            permissions: permissions as u16 & 0o7777 & !umask,
-        };
-        let special = self.open_terminal(task, &path, flags);
-        if let Some(result) = special.or_else(|| self.open_fifo(task, &path, flags)) {
-            return result;
+        let permissions = permissions as u16 & 0o7777 & !umask;
+        let resolved = self.resolve_for_open(base, path, flags, lookup)?;
+        if flags & O_PATH == 0
+            && let Some(found) = &resolved.found
+        {
+            let special = match found.node {
+                Node::PseudoTerminal | Node::Device(Device::Terminal) => {
+                    self.open_terminal(task, &resolved.path, flags)
+                }
+                Node::Host if found.metadata.kind == FileKind::Fifo => {
+                    self.open_fifo(task, &resolved.path, flags)
+                }
+                _ => None,
+            };
+            if let Some(result) = special {
+                return result;
+            }
         }
-        let object = Box::new(self.host.open(&path, &options)?);
-        let file = OpenFile::new(object, &path, flags & (O_ACCMODE | O_APPEND | O_NONBLOCK));
+        let file = self.open_resolved(resolved, flags, permissions)?;
+        if flags & O_TRUNC != 0 && flags & O_PATH == 0 {
+            self.file_resized(task, &file, 0);
+        }
         let mut files = task.files.lock().unwrap();
         Ok(files.insert(file, flags & O_CLOEXEC != 0, 0)? as u64)
     }
 
-    pub(super) fn sys_close(&mut self, task: &Task, fd: u64) -> SyscallResult {
-        task.files.lock().unwrap().close(fd as u32)?;
-        Ok(0)
-    }
-
-    pub(super) fn sys_fstat(&mut self, task: &Task, fd: u64, at: u64) -> SyscallResult {
-        let metadata = self.file(task, fd)?.object.metadata()?;
+    pub(super) fn sys_fstat(&mut self, task: &mut Task, fd: u64, at: u64) -> SyscallResult {
+        let metadata = self.descriptor_metadata(task, fd)?;
         self.write(task, at, &stat_bytes(&metadata))?;
         Ok(0)
     }
@@ -259,35 +291,9 @@ impl Kernel {
         at: u64,
         flags: u64,
     ) -> SyscallResult {
-        let path = self.read_string(task, path, MAX_PATH)?;
-        if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
-            return self.sys_fstat(task, directory, at);
-        }
-        let path = self.absolute_path(task, directory, &path)?;
-        let metadata = match self.terminal_metadata(&path) {
-            Some(metadata) => metadata?,
-            None => self
-                .host
-                .metadata(&path, flags & AT_SYMLINK_NOFOLLOW == 0)?,
-        };
+        let metadata = self.metadata_at(task, directory, path, flags)?;
         self.write(task, at, &stat_bytes(&metadata))?;
         Ok(0)
-    }
-
-    pub(super) fn sys_readlinkat(
-        &mut self,
-        task: &Task,
-        directory: u64,
-        path: u64,
-        at: u64,
-        size: u64,
-    ) -> SyscallResult {
-        let path = self.read_string(task, path, MAX_PATH)?;
-        let path = self.absolute_path(task, directory, &path)?;
-        let target = self.host.read_link(&path)?;
-        let count = target.len().min(size as usize);
-        self.write(task, at, &target[..count])?;
-        Ok(count as u64)
     }
 
     pub(super) fn sys_lseek(
@@ -298,12 +304,32 @@ impl Kernel {
         whence: u64,
     ) -> SyscallResult {
         let file = self.file(task, fd)?;
+        if file.flags() & O_PATH != 0 {
+            return Err(Errno::EBADF.into());
+        }
         if !file.object.is_seekable() {
-            return Err(Errno::ESPIPE.into());
+            let origin = match whence {
+                SEEK_SET => SeekOrigin::Start,
+                SEEK_CUR => SeekOrigin::Current,
+                SEEK_END => SeekOrigin::End,
+                _ => return Err(Errno::EINVAL.into()),
+            };
+            return Ok(file.object.seek(offset as i64, origin)?);
+        }
+        if matches!(whence, SEEK_DATA | SEEK_HOLE) {
+            let wants_hole = whence == SEEK_HOLE;
+            let position = match file.object.host_file() {
+                Some(host) => host.find_extent(offset, wants_hole)?,
+                None => return Err(Errno::EINVAL.into()),
+            };
+            file.set_position(position);
+            return Ok(position);
         }
         let base = match whence {
             SEEK_SET => 0,
             SEEK_CUR => file.position(),
+            // A size of 0 is all Linux has for these, and it refuses instead of saying so.
+            SEEK_END if is_process_file(&file) => return Err(Errno::EINVAL.into()),
             SEEK_END => file.object.metadata()?.size,
             _ => return Err(Errno::EINVAL.into()),
         };
@@ -323,6 +349,12 @@ impl Kernel {
         argument: u64,
     ) -> SyscallResult {
         const CHANGEABLE: u32 = O_APPEND | O_NONBLOCK;
+        if matches!(
+            command,
+            F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW
+        ) {
+            return self.sys_range_lock(task, fd, command, argument);
+        }
         let mut files = task.files.lock().unwrap();
         let descriptor = files.descriptor_mut(fd as u32)?;
         let file = descriptor.file.clone();
@@ -337,17 +369,25 @@ impl Kernel {
                 file.set_flags((file.flags() & !CHANGEABLE) | (argument as u32 & CHANGEABLE));
                 0
             }
+            F_DUPFD | F_DUPFD_CLOEXEC if argument >= MAX_DESCRIPTORS as u64 => {
+                return Err(Errno::EINVAL.into());
+            }
             F_DUPFD | F_DUPFD_CLOEXEC => {
                 files.insert(file, command == F_DUPFD_CLOEXEC, argument as u32)? as u64
             }
             F_SETPIPE_SZ => pipe_end(&file)?.set_capacity(argument)? as u64,
             F_GETPIPE_SZ => pipe_end(&file)?.capacity() as u64,
+            F_ADD_SEALS => self.add_seals(&file, argument as u32)?,
+            F_GET_SEALS => file.object.seals()? as u64,
             _ => return Err(Errno::EINVAL.into()),
         })
     }
 
     pub(super) fn sys_getcwd(&mut self, task: &Task, at: u64, size: u64) -> SyscallResult {
         let mut path = task.filesystem.lock().unwrap().working_directory.clone();
+        if path.is_empty() {
+            return Err(Errno::ENOENT.into());
+        }
         path.push(0);
         if path.len() as u64 > size {
             return Err(Errno::ERANGE.into());
@@ -411,4 +451,14 @@ fn stat_bytes(metadata: &Metadata) -> [u8; STAT_BYTES] {
         put(at + 8, &time.rem_euclid(NS_PER_SECOND).to_le_bytes());
     }
     bytes
+}
+
+fn is_process_file(file: &OpenFile) -> bool {
+    matches!(
+        file.object.generated(),
+        Some(Generated {
+            source: GeneratedSource::Process(_),
+            ..
+        })
+    )
 }

@@ -1,23 +1,26 @@
 //! System calls, by Linux's x86-64 numbers. A handler is a method of `Kernel` in the module of its
 //! subject that takes the calling task and returns a `SyscallResult`.
 
+mod descriptor;
 mod file;
 mod futex;
 mod identity;
 mod memory;
+mod path;
 mod pidfd;
 mod pipe;
 mod poll;
 mod process;
 mod scheduling;
 mod signal;
-mod system;
+pub(crate) mod system;
 mod terminal;
 mod time;
 mod timer;
 
 use self::identity::IdKind;
 use super::errno::Errno;
+use super::file::{O_CREAT, O_TRUNC, O_WRONLY};
 use super::kernel::Kernel;
 use super::process::{CLONE_VFORK, CLONE_VM};
 use super::task::{Task, Wait};
@@ -64,15 +67,23 @@ pub(crate) mod number {
     pub const PWRITE64: u64 = 18;
     pub const READV: u64 = 19;
     pub const WRITEV: u64 = 20;
+    pub const ACCESS: u64 = 21;
     pub const PIPE: u64 = 22;
     pub const SELECT: u64 = 23;
     pub const SCHED_YIELD: u64 = 24;
+    pub const MREMAP: u64 = 25;
+    pub const MSYNC: u64 = 26;
+    pub const MINCORE: u64 = 27;
+    pub const MADVISE: u64 = 28;
+    pub const DUP: u64 = 32;
+    pub const DUP2: u64 = 33;
     pub const PAUSE: u64 = 34;
     pub const NANOSLEEP: u64 = 35;
     pub const GETITIMER: u64 = 36;
     pub const ALARM: u64 = 37;
     pub const SETITIMER: u64 = 38;
     pub const GETPID: u64 = 39;
+    pub const SENDFILE: u64 = 40;
     pub const CLONE: u64 = 56;
     pub const FORK: u64 = 57;
     pub const VFORK: u64 = 58;
@@ -82,8 +93,29 @@ pub(crate) mod number {
     pub const KILL: u64 = 62;
     pub const UNAME: u64 = 63;
     pub const FCNTL: u64 = 72;
+    pub const FLOCK: u64 = 73;
+    pub const FSYNC: u64 = 74;
+    pub const FDATASYNC: u64 = 75;
+    pub const TRUNCATE: u64 = 76;
+    pub const FTRUNCATE: u64 = 77;
+    pub const GETDENTS: u64 = 78;
     pub const GETCWD: u64 = 79;
+    pub const CHDIR: u64 = 80;
+    pub const FCHDIR: u64 = 81;
+    pub const RENAME: u64 = 82;
+    pub const MKDIR: u64 = 83;
+    pub const RMDIR: u64 = 84;
+    pub const CREAT: u64 = 85;
+    pub const LINK: u64 = 86;
+    pub const UNLINK: u64 = 87;
+    pub const SYMLINK: u64 = 88;
     pub const READLINK: u64 = 89;
+    pub const CHMOD: u64 = 90;
+    pub const FCHMOD: u64 = 91;
+    pub const CHOWN: u64 = 92;
+    pub const FCHOWN: u64 = 93;
+    pub const LCHOWN: u64 = 94;
+    pub const UMASK: u64 = 95;
     pub const GETTIMEOFDAY: u64 = 96;
     pub const GETRLIMIT: u64 = 97;
     pub const GETRUSAGE: u64 = 98;
@@ -118,6 +150,10 @@ pub(crate) mod number {
     pub const RT_SIGQUEUEINFO: u64 = 129;
     pub const RT_SIGSUSPEND: u64 = 130;
     pub const SIGALTSTACK: u64 = 131;
+    pub const UTIME: u64 = 132;
+    pub const MKNOD: u64 = 133;
+    pub const STATFS: u64 = 137;
+    pub const FSTATFS: u64 = 138;
     pub const GETPRIORITY: u64 = 140;
     pub const SETPRIORITY: u64 = 141;
     pub const SCHED_SETPARAM: u64 = 142;
@@ -127,18 +163,38 @@ pub(crate) mod number {
     pub const SCHED_GET_PRIORITY_MAX: u64 = 146;
     pub const SCHED_GET_PRIORITY_MIN: u64 = 147;
     pub const SCHED_RR_GET_INTERVAL: u64 = 148;
+    pub const MLOCK: u64 = 149;
+    pub const MUNLOCK: u64 = 150;
+    pub const MLOCKALL: u64 = 151;
+    pub const MUNLOCKALL: u64 = 152;
     pub const PRCTL: u64 = 157;
     pub const ARCH_PRCTL: u64 = 158;
     pub const SETRLIMIT: u64 = 160;
+    pub const SYNC: u64 = 162;
     pub const GETTID: u64 = 186;
+    pub const READAHEAD: u64 = 187;
+    pub const SETXATTR: u64 = 188;
+    pub const LSETXATTR: u64 = 189;
+    pub const FSETXATTR: u64 = 190;
+    pub const GETXATTR: u64 = 191;
+    pub const LGETXATTR: u64 = 192;
+    pub const FGETXATTR: u64 = 193;
+    pub const LISTXATTR: u64 = 194;
+    pub const LLISTXATTR: u64 = 195;
+    pub const FLISTXATTR: u64 = 196;
+    pub const REMOVEXATTR: u64 = 197;
+    pub const LREMOVEXATTR: u64 = 198;
+    pub const FREMOVEXATTR: u64 = 199;
     pub const TKILL: u64 = 200;
     pub const TIME: u64 = 201;
     pub const FUTEX: u64 = 202;
     pub const SCHED_SETAFFINITY: u64 = 203;
     pub const SCHED_GETAFFINITY: u64 = 204;
     pub const EPOLL_CREATE: u64 = 213;
+    pub const GETDENTS64: u64 = 217;
     pub const SET_TID_ADDRESS: u64 = 218;
     pub const RESTART_SYSCALL: u64 = 219;
+    pub const FADVISE64: u64 = 221;
     pub const TIMER_CREATE: u64 = 222;
     pub const TIMER_SETTIME: u64 = 223;
     pub const TIMER_GETTIME: u64 = 224;
@@ -151,39 +207,70 @@ pub(crate) mod number {
     pub const EPOLL_WAIT: u64 = 232;
     pub const EPOLL_CTL: u64 = 233;
     pub const TGKILL: u64 = 234;
+    pub const UTIMES: u64 = 235;
     pub const WAITID: u64 = 247;
     pub const OPENAT: u64 = 257;
+    pub const MKDIRAT: u64 = 258;
+    pub const MKNODAT: u64 = 259;
+    pub const FCHOWNAT: u64 = 260;
+    pub const FUTIMESAT: u64 = 261;
     pub const NEWFSTATAT: u64 = 262;
+    pub const UNLINKAT: u64 = 263;
+    pub const RENAMEAT: u64 = 264;
+    pub const LINKAT: u64 = 265;
+    pub const SYMLINKAT: u64 = 266;
     pub const READLINKAT: u64 = 267;
+    pub const FCHMODAT: u64 = 268;
+    pub const FACCESSAT: u64 = 269;
     pub const PSELECT6: u64 = 270;
     pub const PPOLL: u64 = 271;
     pub const SET_ROBUST_LIST: u64 = 273;
     pub const GET_ROBUST_LIST: u64 = 274;
     pub const SPLICE: u64 = 275;
     pub const TEE: u64 = 276;
+    pub const SYNC_FILE_RANGE: u64 = 277;
     pub const VMSPLICE: u64 = 278;
+    pub const UTIMENSAT: u64 = 280;
     pub const EPOLL_PWAIT: u64 = 281;
     pub const SIGNALFD: u64 = 282;
     pub const TIMERFD_CREATE: u64 = 283;
     pub const EVENTFD: u64 = 284;
+    pub const FALLOCATE: u64 = 285;
     pub const TIMERFD_SETTIME: u64 = 286;
     pub const TIMERFD_GETTIME: u64 = 287;
     pub const SIGNALFD4: u64 = 289;
     pub const EVENTFD2: u64 = 290;
     pub const EPOLL_CREATE1: u64 = 291;
+    pub const DUP3: u64 = 292;
     pub const PIPE2: u64 = 293;
+    pub const PREADV: u64 = 295;
+    pub const PWRITEV: u64 = 296;
     pub const RT_TGSIGQUEUEINFO: u64 = 297;
     pub const PRLIMIT64: u64 = 302;
+    pub const SYNCFS: u64 = 306;
     pub const GETCPU: u64 = 309;
+    pub const RENAMEAT2: u64 = 316;
     pub const GETRANDOM: u64 = 318;
+    pub const MEMFD_CREATE: u64 = 319;
     pub const EXECVEAT: u64 = 322;
     pub const MEMBARRIER: u64 = 324;
+    pub const MLOCK2: u64 = 325;
+    pub const COPY_FILE_RANGE: u64 = 326;
+    pub const PREADV2: u64 = 327;
+    pub const PWRITEV2: u64 = 328;
+    pub const PKEY_MPROTECT: u64 = 329;
+    pub const PKEY_ALLOC: u64 = 330;
+    pub const STATX: u64 = 332;
     pub const RSEQ: u64 = 334;
     pub const PIDFD_SEND_SIGNAL: u64 = 424;
     pub const PIDFD_OPEN: u64 = 434;
     pub const CLONE3: u64 = 435;
+    pub const CLOSE_RANGE: u64 = 436;
+    pub const OPENAT2: u64 = 437;
     pub const PIDFD_GETFD: u64 = 438;
+    pub const FACCESSAT2: u64 = 439;
     pub const EPOLL_PWAIT2: u64 = 441;
+    pub const FCHMODAT2: u64 = 452;
 }
 
 pub(crate) fn dispatch(
@@ -192,7 +279,9 @@ pub(crate) fn dispatch(
     number: u64,
     arguments: [u64; 6],
 ) -> SyscallResult {
+    use file::{AT_FDCWD, AT_SYMLINK_NOFOLLOW};
     use number::*;
+    use path::AT_REMOVEDIR;
     let [a, b, c, d, e, f] = arguments;
     match number {
         READ => kernel.sys_read(task, a, b, c),
@@ -234,6 +323,78 @@ pub(crate) fn dispatch(
         GETCWD => kernel.sys_getcwd(task, a, b),
         READLINK => kernel.sys_readlinkat(task, file::AT_FDCWD, a, b, c),
         READLINKAT => kernel.sys_readlinkat(task, a, b, c, d),
+        CREAT => {
+            let flags = O_CREAT | O_WRONLY | O_TRUNC;
+            kernel.sys_openat(task, AT_FDCWD, a, flags as u64, b)
+        }
+        OPENAT2 => kernel.sys_openat2(task, a, b, c, d),
+        CLOSE_RANGE => kernel.sys_close_range(task, a, b, c),
+        DUP => kernel.sys_dup(task, a),
+        DUP2 => kernel.sys_dup2(task, a, b),
+        DUP3 => kernel.sys_dup3(task, a, b, c),
+        STATX => kernel.sys_statx(task, a, b, c, d, e),
+        STATFS => kernel.sys_statfs(task, a, b),
+        FSTATFS => kernel.sys_fstatfs(task, a, b),
+        ACCESS => kernel.sys_faccessat2(task, AT_FDCWD, a, b, 0),
+        FACCESSAT => kernel.sys_faccessat2(task, a, b, c, 0),
+        FACCESSAT2 => kernel.sys_faccessat2(task, a, b, c, d),
+        GETDENTS => kernel.sys_getdents(task, a, b, c, true),
+        GETDENTS64 => kernel.sys_getdents(task, a, b, c, false),
+        MKDIR => kernel.sys_mkdirat(task, AT_FDCWD, a, b),
+        MKDIRAT => kernel.sys_mkdirat(task, a, b, c),
+        MKNOD => kernel.sys_mknodat(task, AT_FDCWD, a, b, c),
+        MKNODAT => kernel.sys_mknodat(task, a, b, c, d),
+        RMDIR => kernel.sys_unlinkat(task, AT_FDCWD, a, AT_REMOVEDIR),
+        UNLINK => kernel.sys_unlinkat(task, AT_FDCWD, a, 0),
+        UNLINKAT => kernel.sys_unlinkat(task, a, b, c),
+        RENAME => kernel.sys_renameat2(task, [AT_FDCWD, a, AT_FDCWD, b], 0),
+        RENAMEAT => kernel.sys_renameat2(task, [a, b, c, d], 0),
+        RENAMEAT2 => kernel.sys_renameat2(task, [a, b, c, d], e),
+        LINK => kernel.sys_linkat(task, [AT_FDCWD, a, AT_FDCWD, b], 0),
+        LINKAT => kernel.sys_linkat(task, [a, b, c, d], e),
+        SYMLINK => kernel.sys_symlinkat(task, a, AT_FDCWD, b),
+        SYMLINKAT => kernel.sys_symlinkat(task, a, b, c),
+        CHMOD => kernel.sys_fchmodat(task, AT_FDCWD, a, b, 0),
+        FCHMOD => kernel.sys_fchmod(task, a, b),
+        FCHMODAT => kernel.sys_fchmodat(task, a, b, c, 0),
+        FCHMODAT2 => kernel.sys_fchmodat(task, a, b, c, d),
+        CHOWN => kernel.sys_fchownat(task, AT_FDCWD, a, [b, c], 0),
+        LCHOWN => kernel.sys_fchownat(task, AT_FDCWD, a, [b, c], AT_SYMLINK_NOFOLLOW),
+        FCHOWN => kernel.sys_fchown(task, a, [b, c]),
+        FCHOWNAT => kernel.sys_fchownat(task, a, b, [c, d], e),
+        UTIME => kernel.sys_utime(task, a, b),
+        UTIMES => kernel.sys_futimesat(task, AT_FDCWD, a, b),
+        FUTIMESAT => kernel.sys_futimesat(task, a, b, c),
+        UTIMENSAT => kernel.sys_utimensat(task, a, b, c, d),
+        TRUNCATE => kernel.sys_truncate(task, a, b),
+        FTRUNCATE => kernel.sys_ftruncate(task, a, b),
+        FALLOCATE => kernel.sys_fallocate(task, a, b, c, d),
+        FSYNC | FDATASYNC | SYNC_FILE_RANGE => kernel.sys_fsync(task, a),
+        SYNCFS => kernel.sys_syncfs(task, a),
+        SYNC => {
+            kernel.memory.write_back_everything();
+            kernel.host.sync();
+            Ok(0)
+        }
+        FADVISE64 => kernel.sys_advise(task, a, d),
+        READAHEAD => kernel.sys_advise(task, a, 0),
+        CHDIR => kernel.sys_chdir(task, a),
+        FCHDIR => kernel.sys_fchdir(task, a),
+        UMASK => kernel.sys_umask(task, a),
+        PREADV => kernel.sys_vectors_at(task, [a, b, c, d], None, false),
+        PWRITEV => kernel.sys_vectors_at(task, [a, b, c, d], None, true),
+        PREADV2 => kernel.sys_vectors_at(task, [a, b, c, d], Some(f), false),
+        PWRITEV2 => kernel.sys_vectors_at(task, [a, b, c, d], Some(f), true),
+        SENDFILE => kernel.sys_sendfile(task, a, b, c, d),
+        COPY_FILE_RANGE => kernel.sys_copy_file_range(task, [a, b, c, d, e, f]),
+        FLOCK => kernel.sys_flock(task, a, b),
+        GETXATTR | SETXATTR | LISTXATTR | REMOVEXATTR => kernel.sys_path_attributes(task, a, true),
+        LGETXATTR | LSETXATTR | LLISTXATTR | LREMOVEXATTR => {
+            kernel.sys_path_attributes(task, a, false)
+        }
+        FGETXATTR | FSETXATTR | FLISTXATTR | FREMOVEXATTR => {
+            kernel.sys_descriptor_attributes(task, a)
+        }
         MMAP => kernel.sys_mmap(task, [a, b, c, d, e, f]),
         MPROTECT => kernel.sys_mprotect(task, a, b, c),
         MUNMAP => kernel.sys_munmap(task, a, b),
@@ -263,6 +424,19 @@ pub(crate) fn dispatch(
         TIMER_GETTIME => kernel.sys_timer_gettime(task, a, b),
         TIMER_GETOVERRUN => kernel.sys_timer_getoverrun(task, a),
         TIMER_DELETE => kernel.sys_timer_delete(task, a),
+        MREMAP => kernel.sys_mremap(task, arguments),
+        MSYNC => kernel.sys_msync(task, a, b, c),
+        MINCORE => kernel.sys_mincore(task, a, b, c),
+        MADVISE => kernel.sys_madvise(task, a, b, c),
+        MLOCK => kernel.sys_mlock(task, a, b, 0),
+        MLOCK2 => kernel.sys_mlock(task, a, b, c),
+        MUNLOCK => kernel.sys_munlock(task, a, b),
+        MLOCKALL => kernel.sys_mlockall(a),
+        MUNLOCKALL => Ok(0),
+        MEMFD_CREATE => kernel.sys_memfd_create(task, a, b),
+        PKEY_MPROTECT => kernel.sys_pkey_mprotect(task, a, b, c, d),
+        // What Linux says on a CPU without protection keys.
+        PKEY_ALLOC => Err(Errno::ENOSPC.into()),
         NANOSLEEP => kernel.sys_nanosleep(task, a, b),
         CLOCK_NANOSLEEP => kernel.sys_clock_nanosleep(task, a, b, c, d),
         CLOCK_GETTIME => kernel.sys_clock_gettime(task, a, b),

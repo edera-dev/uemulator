@@ -4,8 +4,12 @@ use alloc::collections::BTreeMap;
 use core::any::Any;
 
 use super::errno::Errno;
-use super::host::{HostFile, HostToken, Metadata, PollEvents, PollRequest, Terminal};
+use super::host::{
+    DirectoryEntry, HostFile, HostToken, Metadata, PollEvents, PollRequest, SeekOrigin, Terminal,
+};
+use super::page_cache::FileIdentity;
 use super::signalfd::SignalFile;
+use super::vfs::process::ProcessNode;
 use super::wait_queue::{Changes, WaitQueue, Watcher};
 #[cfg(freestanding)]
 use crate::prelude::*;
@@ -24,7 +28,11 @@ pub(crate) const O_NONBLOCK: u32 = 0o4000;
 pub(crate) const O_DIRECTORY: u32 = 0o200000;
 pub(crate) const O_NOFOLLOW: u32 = 0o400000;
 pub(crate) const O_CLOEXEC: u32 = 0o2000000;
+/// Linux adds it to every file a 64-bit program opens.
+pub(crate) const O_LARGEFILE: u32 = 0o100000;
 pub(crate) const O_PATH: u32 = 0o10000000;
+/// Its own bit and O_DIRECTORY's, so that old kernels refuse it.
+pub(crate) const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
 
 /// What a descriptor leads to: a host file, a pipe, a socket, something synthetic. No method
 /// blocks: EAGAIN means "not now", and the system call waits for `poll` to say otherwise.
@@ -53,12 +61,31 @@ pub(crate) trait FileObject: Send + Sync {
     fn sync(&self) -> Result<(), Errno> {
         Err(Errno::EINVAL)
     }
+    /// `F_GET_SEALS`; only files that exist in memory have them.
+    fn seals(&self) -> Result<u32, Errno> {
+        Err(Errno::EINVAL)
+    }
+    fn add_seals(&self, _seals: u32) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
     fn poll(&self) -> PollEvents {
         PollEvents::IN | PollEvents::OUT
     }
     /// What the host can wait for on this object's behalf. `None`: only another task can change
     /// what `poll` says.
     fn host_token(&self) -> Option<HostToken> {
+        None
+    }
+    /// Moves a position that is not `OpenFile::position`.
+    fn seek(&self, _offset: i64, _from: SeekOrigin) -> Result<u64, Errno> {
+        Err(Errno::ESPIPE)
+    }
+    /// The host's file, if it is one, for what only those have (owners, times, holes).
+    fn host_file(&self) -> Option<&dyn HostFile> {
+        None
+    }
+    /// Contents that the kernel makes when they are read, and again when read from the start.
+    fn generated(&self) -> Option<&Generated> {
         None
     }
     /// The process it stands for, if it is a PID file descriptor.
@@ -130,6 +157,12 @@ impl FileObject for Box<dyn HostFile> {
     fn host_token(&self) -> Option<HostToken> {
         (**self).token()
     }
+    fn seek(&self, offset: i64, from: SeekOrigin) -> Result<u64, Errno> {
+        (**self).seek(offset, from)
+    }
+    fn host_file(&self) -> Option<&dyn HostFile> {
+        Some(&**self)
+    }
     fn available(&self) -> Result<usize, Errno> {
         (**self).available()
     }
@@ -138,35 +171,113 @@ impl FileObject for Box<dyn HostFile> {
     }
 }
 
+/// Contents made by the kernel (`Kernel::refresh_generated`).
+pub(crate) struct Generated {
+    pub source: GeneratedSource,
+    /// `None` until something reads it.
+    pub contents: Mutex<Option<GeneratedContents>>,
+}
+
+pub(crate) enum GeneratedSource {
+    Directory,
+    Process(ProcessNode),
+}
+
+#[derive(Default)]
+pub(crate) struct GeneratedContents {
+    pub text: Vec<u8>,
+    pub entries: Vec<DirectoryEntry>,
+}
+
+const DELETED_SUFFIX: &[u8] = b" (deleted)";
+
 /// An open file description: what `dup` and `fork` share.
 pub(crate) struct OpenFile {
     pub object: Box<dyn FileObject>,
-    /// The path it was opened by, for `/proc/self/fd` and `fchdir`. Empty if it has none.
-    pub path: Vec<u8>,
+    name: Mutex<OpenName>,
     /// Told of each transfer the program tries on it. After one, whatever the object is ready for
     /// counts as new: a host file cannot say when more arrived.
     pub transfers: WaitQueue,
     state: Mutex<OpenState>,
 }
 
+struct OpenName {
+    path: Vec<u8>,
+    deleted: bool,
+}
+
 struct OpenState {
     position: u64,
     /// The access mode and the status flags `fcntl(F_SETFL)` changes.
     flags: u32,
+    /// Set when the page cache first asks (`PageCache::identity`).
+    identity: Option<FileIdentity>,
 }
 
 impl OpenFile {
     pub fn new(object: Box<dyn FileObject>, path: &[u8], flags: u32) -> Arc<OpenFile> {
         Arc::new(OpenFile {
             object,
-            path: path.to_vec(),
+            name: Mutex::new(OpenName {
+                path: path.to_vec(),
+                deleted: false,
+            }),
             transfers: WaitQueue::default(),
-            state: Mutex::new(OpenState { position: 0, flags }),
+            state: Mutex::new(OpenState {
+                position: 0,
+                flags,
+                identity: None,
+            }),
         })
+    }
+
+    /// Its path, resolved, for `/proc/self/fd`, `fchdir` and the `*at` calls. Empty if it never had
+    /// one, or was deleted, or has only a name like `pipe:[1]`.
+    pub fn path(&self) -> Vec<u8> {
+        let name = self.name.lock().unwrap();
+        if name.deleted || !name.path.starts_with(b"/") {
+            Vec::new()
+        } else {
+            name.path.clone()
+        }
+    }
+
+    /// The path as `/proc` shows it. Empty if it never had one.
+    pub fn shown_path(&self) -> Vec<u8> {
+        let name = self.name.lock().unwrap();
+        let mut path = name.path.clone();
+        if name.deleted {
+            path.extend_from_slice(DELETED_SUFFIX);
+        }
+        path
+    }
+
+    /// The file `from`, or everything under the directory `from`, is called `to` now, or nothing.
+    pub fn renamed(&self, from: &[u8], to: Option<&[u8]>) {
+        let mut name = self.name.lock().unwrap();
+        if name.deleted {
+            return;
+        }
+        match to {
+            Some(to) => {
+                if let Some(rest) = path_below(&name.path, from) {
+                    name.path = [to, rest].concat();
+                }
+            }
+            None => name.deleted = name.path == from,
+        }
     }
 
     pub fn object_as<T: Any>(&self) -> Option<&T> {
         self.object.as_any()?.downcast_ref()
+    }
+
+    pub fn identity(&self) -> Option<FileIdentity> {
+        self.state.lock().unwrap().identity
+    }
+
+    pub fn set_identity(&self, identity: FileIdentity) {
+        self.state.lock().unwrap().identity = Some(identity);
     }
 
     pub fn flags(&self) -> u32 {
@@ -191,9 +302,7 @@ impl OpenFile {
 
     pub fn read(&self, buffer: &mut [u8]) -> Result<usize, Errno> {
         let mut state = self.state.lock().unwrap();
-        if state.flags & O_ACCMODE == O_WRONLY {
-            return Err(Errno::EBADF);
-        }
+        state.check_readable()?;
         if !self.object.is_seekable() {
             drop(state);
             return self.object.read(buffer);
@@ -205,9 +314,7 @@ impl OpenFile {
 
     pub fn write(&self, bytes: &[u8]) -> Result<usize, Errno> {
         let mut state = self.state.lock().unwrap();
-        if state.flags & O_ACCMODE == 0 {
-            return Err(Errno::EBADF);
-        }
+        state.check_writable()?;
         if !self.object.is_seekable() {
             drop(state);
             return self.object.write(bytes);
@@ -219,6 +326,45 @@ impl OpenFile {
         state.position += count as u64;
         Ok(count)
     }
+
+    pub fn read_at(&self, buffer: &mut [u8], offset: u64) -> Result<usize, Errno> {
+        self.state.lock().unwrap().check_readable()?;
+        self.object.read_at(buffer, offset)
+    }
+
+    /// Linux appends with O_APPEND here too, whatever the offset.
+    pub fn write_at(&self, bytes: &[u8], offset: u64) -> Result<usize, Errno> {
+        let state = self.state.lock().unwrap();
+        state.check_writable()?;
+        let offset = if state.flags & O_APPEND != 0 && self.object.is_seekable() {
+            self.object.metadata()?.size
+        } else {
+            offset
+        };
+        self.object.write_at(bytes, offset)
+    }
+}
+
+impl OpenState {
+    fn check_readable(&self) -> Result<(), Errno> {
+        if self.flags & O_ACCMODE == O_WRONLY || self.flags & O_PATH != 0 {
+            return Err(Errno::EBADF);
+        }
+        Ok(())
+    }
+
+    fn check_writable(&self) -> Result<(), Errno> {
+        if self.flags & O_ACCMODE == 0 || self.flags & O_PATH != 0 {
+            return Err(Errno::EBADF);
+        }
+        Ok(())
+    }
+}
+
+/// What follows `directory` in `path`: empty if they are the same, else from the slash on.
+pub(crate) fn path_below<'a>(path: &'a [u8], directory: &[u8]) -> Option<&'a [u8]> {
+    path.strip_prefix(directory)
+        .filter(|rest| rest.is_empty() || rest[0] == b'/')
 }
 
 #[derive(Clone)]
@@ -283,6 +429,10 @@ impl FileTable {
     pub fn close_on_exec(&mut self) {
         self.descriptors
             .retain(|_, descriptor| !descriptor.close_on_exec);
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = &Arc<OpenFile>> {
+        self.descriptors.values().map(|descriptor| &descriptor.file)
     }
 
     pub fn numbers(&self) -> impl Iterator<Item = u32> + '_ {

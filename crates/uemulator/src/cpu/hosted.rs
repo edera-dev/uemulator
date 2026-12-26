@@ -5,7 +5,7 @@ use super::decode::Insn;
 
 use super::sys::{CR4_FSGSBASE, CR4_OSFXSR, CR4_OSXMMEXCPT, CR4_OSXSAVE, RAX, RDX};
 use super::xsave::enabled_area_size;
-use super::{Cpu, ExecResult, FCW_RESET, MXCSR_RESET, PAGE_SHIFT};
+use super::{Cpu, Exception, ExecResult, FCW_RESET, MXCSR_RESET, PAGE_SHIFT};
 
 const EFER_SCE: u64 = 1 << 0;
 const EFER_NXE: u64 = 1 << 11;
@@ -14,10 +14,11 @@ const STAR_LINUX: u64 = (0x23 << 48) | (0x10 << 32);
 /// x87, SSE, AVX and the three AVX-512 components.
 const XCR0_LINUX: u64 = 0xe7;
 const OPERAND_SIZE_64: u8 = 8;
+const SYSCALL_INSTRUCTION_BYTES: u64 = 2;
 
 impl Cpu {
     /// Leaves the CPU at CPL 3 in 64-bit mode with the features a Linux kernel would have turned
-    /// on. EFER.SCE stays clear, so `syscall` is a #UD with RIP still at it.
+    /// on. EFER.SCE stays clear, which sends `syscall` to `hosted_system_call`.
     pub(crate) fn enter_hosted_user_mode(&mut self) {
         self.cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_FSGSBASE | CR4_OSXSAVE;
         self.xcr0 = XCR0_LINUX;
@@ -31,7 +32,15 @@ impl Cpu {
         let entered = self.do_sysret(&sysretq);
         debug_assert!(entered.is_ok());
         self.efer &= !EFER_SCE;
+        self.hosted = true;
         self.flush_tlb();
+    }
+
+    /// Leaves RIP on the `syscall`, so that a call can be run again. Prefixes, which do nothing,
+    /// are skipped: whoever finishes the call adds the length of the bare instruction.
+    pub(super) fn hosted_system_call(&mut self, next: u64) -> Exception {
+        self.rip = next.wrapping_sub(SYSCALL_INSTRUCTION_BYTES);
+        Exception::HostedSystemCall
     }
 
     /// Makes the page table in physical page `root` the current one.
@@ -102,5 +111,47 @@ impl Cpu {
         self.zmm_hi = Default::default();
         self.zmm_extra = Default::default();
         self.opmask = Default::default();
+    }
+
+    /// For a CPU with a JIT, which interprets only what is cold: entries of neighbouring
+    /// instructions are pages apart in the full-size cache, and touching those for the first time
+    /// costs more than the decoding.
+    pub(crate) fn shrink_decode_cache(&mut self) {
+        const ENTRIES: usize = 1 << 12;
+        self.decode_cache = super::empty_decode_cache(ENTRIES);
+    }
+
+    /// Interprets from RIP, whose first instruction the caller has counted, up to the first taken
+    /// branch: whoever enters the code there next counts it (`Jit::interpret_first`).
+    #[cfg(feature = "jit")]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn interpret_straight_line(&mut self) -> ExecResult<()> {
+        loop {
+            let insn = self.fetch_decode()?;
+            let next = self.rip.wrapping_add(insn.len as u64);
+            self.exec_interpreted(&insn)?;
+            if self.rip != next || self.icount >= self.next_event {
+                return Ok(());
+            }
+            self.interrupt_shadow = false;
+            self.icount += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::empty_decode_cache;
+    use super::*;
+
+    #[test]
+    fn a_zeroed_decode_cache_entry_is_an_empty_one() {
+        for entry in empty_decode_cache(4) {
+            assert_eq!((entry.gpa, entry.generation), (0, 0));
+            assert_eq!(
+                format!("{:?}", entry.insn),
+                format!("{:?}", Insn::default())
+            );
+        }
     }
 }

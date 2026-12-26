@@ -637,9 +637,7 @@ impl Cpu {
         for k in 0..bytes / element_bytes {
             if mask >> k & 1 == 1 {
                 let at = address.wrapping_add((k * element_bytes) as u64);
-                self.translate(at, mem::AccessKind::Write, false)?;
-                let last = at.wrapping_add(element_bytes as u64 - 1);
-                self.translate(last, mem::AccessKind::Write, false)?;
+                self.probe_store(at, element_bytes as u64)?;
             }
         }
         for k in 0..bytes / element_bytes {

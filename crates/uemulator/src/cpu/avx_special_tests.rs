@@ -1746,6 +1746,23 @@ fn masked_out_elements_never_fault() {
     ok.cpu.gpr[RDI] = address;
     set(&mut ok, 1, low_only);
     assert_eq!(ok.run(10), Stop::Halted);
+    // and before any is written
+    const UNMAPPED: u64 = 0xa0_0000;
+    const TABLE_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+    let mut faulting = harness(MASKMOVPS_STORE_Y);
+    let mut table = faulting.cpu.cr3 & TABLE_ADDRESS;
+    for shift in [39, 30] {
+        table = faulting.read_u64(table + (UNMAPPED >> shift & 0x1ff) * 8) & TABLE_ADDRESS;
+    }
+    faulting.write_u64(table + (UNMAPPED >> 21 & 0x1ff) * 8, 0);
+    faulting.cpu.flush_tlb();
+    faulting.cpu.gpr[RDI] = UNMAPPED - 18;
+    set(&mut faulting, 0, [0x77; 32]);
+    set(&mut faulting, 1, upper_active);
+    let stop = faulting.run(10);
+    assert!(is_fault(&stop, PAGE_FAULT), "{stop:?}");
+    assert_eq!(faulting.cpu.cr2, UNMAPPED);
+    assert_eq!(faulting.read_u64(UNMAPPED - 18), 0);
 }
 
 fn gather_reference(

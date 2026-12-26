@@ -5,6 +5,7 @@ use super::{SyscallEnd, SyscallResult};
 use crate::cpu::{SEG_FS, SEG_GS};
 #[cfg(freestanding)]
 use crate::prelude::*;
+use crate::sync::Arc;
 use crate::user::UserExit;
 use crate::user::address_space::USER_END;
 use crate::user::errno::Errno;
@@ -18,6 +19,7 @@ use crate::user::signal::{
     CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, SIGCHLD, SIGCONT, SIGNAL_COUNT, TaskSignals,
 };
 use crate::user::task::{ChildChange, Process, Task, TaskId, Usage, Wait, shared, task_name};
+use crate::user::vfs::Lookup;
 
 const ARCH_SET_GS: u64 = 0x1001;
 const ARCH_SET_FS: u64 = 0x1002;
@@ -303,7 +305,9 @@ impl Kernel {
         let mut given_path = self.read_string(task, path, MAX_PATH)?;
         let is_descriptor = given_path.is_empty() && flags & AT_EMPTY_PATH != 0;
         let path = if is_descriptor {
-            self.file(task, directory)?.path.clone()
+            // Fails if there is no such descriptor. Its file may have lost its name.
+            self.file(task, directory)?;
+            format!("/proc/self/fd/{}", directory as i32).into_bytes()
         } else {
             self.absolute_path(task, directory, &given_path)?
         };
@@ -318,7 +322,12 @@ impl Kernel {
             .concat();
         }
         if flags & AT_SYMLINK_NOFOLLOW != 0
-            && self.host.metadata(&path, false)?.kind == FileKind::Symlink
+            && self
+                .resolve_existing(b"/", &path, Lookup::NO_FOLLOW)?
+                .1
+                .metadata
+                .kind
+                == FileKind::Symlink
         {
             return Err(Errno::ELOOP.into());
         }
@@ -328,7 +337,7 @@ impl Kernel {
         let working_directory = task.filesystem.lock().unwrap().working_directory.clone();
         let mut credentials = task.credentials.clone();
         credentials.follow_exec();
-        let image = self.load_program(&ProgramRequest {
+        let mut image = self.load_program(&ProgramRequest {
             path: &path,
             given_path: &given_path,
             arguments: &arguments,
@@ -340,6 +349,7 @@ impl Kernel {
         // Nothing can fail from here on.
         self.kill_other_tasks(task);
         self.release_address_users(task);
+        image.address_space.limits = task.address_space.lock().unwrap().limits;
         self.release_memory(task);
         task.address_space = shared(image.address_space);
         let leader = task.process;
@@ -348,9 +358,12 @@ impl Kernel {
         task.name = task_name(&given_path);
         task.signals = TaskSignals::default();
         // The table may be shared with another process.
-        let mut files = task.files.lock().unwrap().clone();
-        files.close_on_exec();
-        task.files = shared(files);
+        if Arc::strong_count(&task.files) > 1 {
+            let files = task.files.lock().unwrap().clone();
+            task.files = shared(files);
+        }
+        // Otherwise the same table: it is what `fcntl` locks belong to, and they stay.
+        task.files.lock().unwrap().close_on_exec();
         task.signal_handlers = shared(reset_handlers(&task.signal_handlers, false));
         if let Some(process) = self.processes.get_mut(&leader) {
             process.tasks = vec![leader];
