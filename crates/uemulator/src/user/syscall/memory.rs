@@ -3,7 +3,7 @@
 use super::SyscallResult;
 #[cfg(freestanding)]
 use crate::prelude::*;
-use crate::sync::{Arc, Mutex};
+use crate::sync::Arc;
 use crate::user::address_space::{
     AccessFault, AddressSpace, Backing, Destination, MapRequest, OnFork, Protection, USER_END,
     page_up,
@@ -501,7 +501,7 @@ impl Kernel {
     /// A task has stopped using `space`: the last one gives its memory back.
     pub fn leave_address_space(&mut self, space: Shared<AddressSpace>) {
         if let Some(space) = Arc::into_inner(space) {
-            Mutex::into_inner(space).unwrap().destroy(&mut self.memory);
+            space.lock().unwrap().destroy(&mut self.memory);
         }
     }
 }

@@ -29,6 +29,19 @@ How it runs:
 - **A system call that has to sleep returns `SyscallEnd::Sleep` and is executed again when it wakes**, from the start, with `Task::resumed` saying why. It must have had no effect before it sleeps. Nothing else blocks: when no task can run, `UserHost::wait` does.
 - `UserHost` and `HostFile` (`user/host.rs`) are what the embedder provides, in Linux's terms (error numbers, poll bits) but with no numbers that differ between hosts. `FileObject` (`user/file.rs`) is anything a descriptor leads to.
 
+### Memory
+
+- `AddressSpace` (`user/address_space.rs`) keeps the mapped ranges as areas, joined where one continues the other, and the free ranges by size (`free_ranges.rs`), so finding room does not walk the areas. Pages come with the first touch. PROT_NONE leaves the page in its table entry with the present bit clear.
+- **One page cache** (`user/page_cache.rs`), keyed by the host's device and inode numbers: all mappings of a file use the same frames, copied when a private one is written. Frames outlive the process, so the next one that runs the same library finds its pages and its translated code. A touch reads and maps 64 KiB around it. A file whose size or times changed on the host is read again when it is next mapped, not before.
+- **The host's file stays the truth for `read`.** Whatever reads, writes, truncates or syncs a file other than through a mapping has to say so: `Memory::before_file_read`, `after_file_write`, `before_file_sync`, `Kernel::file_resized`. Pages written through a shared mapping go to the file then, at `msync`, when their last mapping goes and when the emulator exits, but not on a timer as with Linux: if the emulator is killed they are lost.
+- Shared anonymous memory and `memfd_create` are files that exist only here (`user/memory_file.rs`), through the same cache.
+- **The TLB is flushed by the page, and not at all when a page appears or gains a right**: neither is cached. More than 16 pages at once flush all of it.
+- Without room, unused pages of the cache go first; then the touching program gets SIGKILL. A mapping larger than all memory is refused unless it is `MAP_NORESERVE` or not writable.
+- `Kernel::leave_address_space` is how a task gives its address space up; the last one frees it. A counter of frames in use lets the tests see that nothing is left.
+- Not there: `MADV_REMOVE`, `userfaultfd`, `remap_file_pages`, System V shared memory, huge pages, protection keys.
+
+A page fault costs about 300 ns where the host has the page already (native: 340 ns, on a virtual machine whose page faults are slow). Fresh memory adds the host's own fault, about 900 ns on that machine.
+
 ## What the spike showed
 
 About 250 lines around the existing `Cpu`: a static ELF loader, an identity-mapped address space at CPL 3, and a hook in `Cpu::do_syscall` that answers about 60 system calls (some only stubs) from the host instead of entering ring 0. Ubuntu's static busybox ran correctly the first time, on the interpreter and on the JIT. `direct` is the same with `Gen::tlb_probe`, `host_probe` and `stack_run` in `emit_x64.rs` emitting `[guest address + constant]` in place of the probe.
