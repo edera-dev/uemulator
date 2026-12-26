@@ -6,8 +6,8 @@
 
 use core::mem::{offset_of, size_of};
 
-use super::tables::Rights;
-use super::{ARGUMENTS, Fault, Mailbox, Probes, Reason, Tables, Unavailable, biased};
+use super::tables::{Rights, Tables};
+use super::{ARGUMENTS, Fault, Mailbox, Probes, Reason, Unavailable, biased};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE, XCR0_X87};
 use crate::cpu::{
     CR0_ET, CR0_MP, CR0_NE, CR0_PE, CR0_PG, CR0_WP, CR4_PAE, EFER_LMA, EFER_LME, EFER_NXE,
