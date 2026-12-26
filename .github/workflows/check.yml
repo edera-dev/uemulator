@@ -135,7 +135,7 @@ jobs:
           filter: test(/^jit::/)
         - name: smp and dirty log
           id: machine
-          filter: test(/^cpu::(dirty_tests|smp|host_mmu)/) | test(/^machine::/)
+          filter: test(/^(cpu::(dirty_tests|smp|host_mmu)|machine::|jit::host_mmu::)/)
     steps:
     - name: harden runner
       uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -180,8 +180,9 @@ jobs:
 
     - name: cargo nextest
       env:
-        # `on` for every machine and vCPU the tests make, and a failure where the VM cannot be had,
-        # so a runner without KVM does not pass by testing the soft TLB again.
+        # `on` for the JITs the tests make. REQUIRE fails the `jit::host_mmu` tests, which both
+        # jobs run, where the VM cannot be had, so a runner without KVM does not pass by testing
+        # the soft TLB again.
         UEMULATOR_TEST_HOST_MMU: "on"
         UEMULATOR_TEST_REQUIRE_HOST_MMU: "1"
       run: cargo nextest run --release -p uemulator --lib -E '${{ matrix.filter }}'

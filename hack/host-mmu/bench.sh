@@ -15,7 +15,8 @@
 # must not get slower under `auto`, the gzip and mem rows the ones that should get faster.
 #
 # --machine runs hack/perf/guest/ab.py on a `quick` machine that logs in to a root shell by itself,
-# with one shell command line per line of FILE (default hack/perf/guest/all.txt).
+# with one shell command line per line of FILE (default hack/perf/guest/all.txt). Whether the
+# hypervisor was used is not printed then: `quick boot NAME --host-mmu on --debug` says at its end.
 #
 # env: UEMU (default target/release/uemulator).
 set -euo pipefail
@@ -69,4 +70,9 @@ else
     export IMAGE=${IMAGE:-$root/target/tcg-bench}
     [ -f "$IMAGE/initramfs.gz" ] || python3 "$root/hack/perf/tcg/image.py" "$IMAGE"
 fi
+# Whether the table below compares anything: the library's word on the hypervisor, after one boot.
+"$UEMU" advanced boot --firmware none --kernel "$IMAGE/vmlinuz-virt" --initramfs "$IMAGE/initramfs.gz" \
+    --console serial --cmdline "console=ttyS0 quiet bench.mode=boot" --timeout 120 --debug --host-mmu on \
+    </dev/null 2>&1 | tr -d '\r' | grep -a '^host MMU:' | tail -1 || echo "host MMU: the build did not say"
+echo
 python3 "$root/hack/perf/tcg/ab.py" --rounds "$rounds" ${options[@]+"${options[@]}"} "${builds[@]}"
