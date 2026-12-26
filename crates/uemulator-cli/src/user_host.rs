@@ -11,12 +11,18 @@ use uemulator::{
     ClockKind, Errno, FileKind, HostFile, HostToken, Metadata, OpenOptions, PollEvents,
     PollRequest, UserHost,
 };
+#[cfg(unix)]
+use uemulator::{HostSocket, NetworkInterface, SocketFamily, SocketKind};
+
+#[cfg(unix)]
+use crate::user_sockets;
 
 pub struct StdHost {
     root: PathBuf,
     /// Paths go to the host as they are.
     is_host_root: bool,
     debug: bool,
+    has_network: bool,
     started: Instant,
 }
 
@@ -26,8 +32,15 @@ impl StdHost {
             is_host_root: root.is_none(),
             root: root.map_or_else(|| Ok(PathBuf::from("/")), |root| root.canonicalize())?,
             debug,
+            has_network: true,
             started: Instant::now(),
         })
+    }
+
+    /// No sockets of this host's, neither internet ones nor connections to its programs.
+    pub fn without_network(mut self) -> Self {
+        self.has_network = false;
+        self
     }
 
     /// Where the program starts: here, unless it cannot see here.
@@ -112,6 +125,43 @@ impl UserHost for StdHost {
     fn read_link(&mut self, path: &[u8]) -> Result<Vec<u8>, Errno> {
         let target = std::fs::read_link(self.host_path(path)?).map_err(errno)?;
         Ok(target.as_os_str().as_encoded_bytes().to_vec())
+    }
+
+    #[cfg(unix)]
+    fn socket(
+        &mut self,
+        family: SocketFamily,
+        kind: SocketKind,
+    ) -> Result<Box<dyn HostSocket>, Errno> {
+        if !self.has_network {
+            return Err(Errno::EAFNOSUPPORT);
+        }
+        user_sockets::open(family, kind)
+    }
+
+    #[cfg(unix)]
+    fn connect_unix(
+        &mut self,
+        path: &[u8],
+        kind: SocketKind,
+    ) -> Result<Box<dyn HostSocket>, Errno> {
+        if !self.has_network {
+            return Err(Errno::ECONNREFUSED);
+        }
+        user_sockets::connect_unix(&self.host_path(path)?, kind)
+    }
+
+    #[cfg(unix)]
+    fn create_socket_file(&mut self, path: &[u8], permissions: u16) -> Result<(), Errno> {
+        user_sockets::create_socket_file(&self.host_path(path)?, permissions)
+    }
+
+    #[cfg(unix)]
+    fn network_interfaces(&mut self) -> Vec<NetworkInterface> {
+        if !self.has_network {
+            return vec![NetworkInterface::loopback()];
+        }
+        user_sockets::network_interfaces()
     }
 
     fn wait(&mut self, requests: &[PollRequest], timeout_ns: Option<u64>) {

@@ -3,6 +3,9 @@
 
 mod file;
 mod memory;
+mod net;
+mod net_ioctl;
+mod net_option;
 mod process;
 mod system;
 mod time;
@@ -55,6 +58,21 @@ pub(crate) mod number {
     pub const WRITEV: u64 = 20;
     pub const NANOSLEEP: u64 = 35;
     pub const GETPID: u64 = 39;
+    pub const SOCKET: u64 = 41;
+    pub const CONNECT: u64 = 42;
+    pub const ACCEPT: u64 = 43;
+    pub const SENDTO: u64 = 44;
+    pub const RECVFROM: u64 = 45;
+    pub const SENDMSG: u64 = 46;
+    pub const RECVMSG: u64 = 47;
+    pub const SHUTDOWN: u64 = 48;
+    pub const BIND: u64 = 49;
+    pub const LISTEN: u64 = 50;
+    pub const GETSOCKNAME: u64 = 51;
+    pub const GETPEERNAME: u64 = 52;
+    pub const SOCKETPAIR: u64 = 53;
+    pub const SETSOCKOPT: u64 = 54;
+    pub const GETSOCKOPT: u64 = 55;
     pub const EXIT: u64 = 60;
     pub const UNAME: u64 = 63;
     pub const FCNTL: u64 = 72;
@@ -78,7 +96,10 @@ pub(crate) mod number {
     pub const NEWFSTATAT: u64 = 262;
     pub const READLINKAT: u64 = 267;
     pub const SET_ROBUST_LIST: u64 = 273;
+    pub const ACCEPT4: u64 = 288;
+    pub const RECVMMSG: u64 = 299;
     pub const PRLIMIT64: u64 = 302;
+    pub const SENDMMSG: u64 = 307;
     pub const GETRANDOM: u64 = 318;
 }
 
@@ -91,6 +112,29 @@ pub(crate) fn dispatch(
     use number::*;
     let [a, b, c, d, e, f] = arguments;
     match number {
+        // Before the calls for any file: sockets have time limits, and their messages are whole.
+        READ | READV | WRITE | WRITEV if kernel.is_socket(task, a) => {
+            kernel.sys_socket_transfer(task, number, a, b, c)
+        }
+        IOCTL if kernel.is_socket(task, a) => kernel.sys_socket_ioctl(task, a, b, c),
+        SOCKET => kernel.sys_socket(task, a, b, c),
+        SOCKETPAIR => kernel.sys_socketpair(task, a, b, c, d),
+        BIND => kernel.sys_bind(task, a, b, c),
+        LISTEN => kernel.sys_listen(task, a, b),
+        ACCEPT => kernel.sys_accept4(task, a, b, c, 0),
+        ACCEPT4 => kernel.sys_accept4(task, a, b, c, d),
+        CONNECT => kernel.sys_connect(task, a, b, c),
+        GETSOCKNAME => kernel.sys_getsockname(task, a, b, c),
+        GETPEERNAME => kernel.sys_getpeername(task, a, b, c),
+        SHUTDOWN => kernel.sys_shutdown(task, a, b),
+        SENDTO => kernel.sys_sendto(task, [a, b, c, d, e, f]),
+        RECVFROM => kernel.sys_recvfrom(task, [a, b, c, d, e, f]),
+        SENDMSG => kernel.sys_sendmsg(task, a, b, c),
+        RECVMSG => kernel.sys_recvmsg(task, a, b, c),
+        SENDMMSG => kernel.sys_sendmmsg(task, a, b, c, d),
+        RECVMMSG => kernel.sys_recvmmsg(task, a, b, c, d, e),
+        SETSOCKOPT => kernel.sys_setsockopt(task, a, b, c, d, e),
+        GETSOCKOPT => kernel.sys_getsockopt(task, a, b, c, d, e),
         READ => kernel.sys_read(task, a, b, c),
         WRITE => kernel.sys_write(task, a, b, c),
         OPEN => kernel.sys_openat(task, file::AT_FDCWD, a, b, c),

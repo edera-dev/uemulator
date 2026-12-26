@@ -12,6 +12,7 @@ use super::memory::Memory;
 use super::signal::{
     FaultSignal, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGTRAP, SignalHandlers, SignalSet,
 };
+use super::socket::SocketRegistry;
 use super::syscall::{self, SyscallEnd};
 use super::task::{Filesystem, Process, Resumed, Shared, Task, TaskId, Wait, shared};
 use super::{UserConfig, UserExit};
@@ -71,6 +72,7 @@ pub(crate) struct Kernel {
     /// Every task but the running one, which its handler holds.
     pub tasks: BTreeMap<TaskId, Task>,
     pub processes: BTreeMap<TaskId, Process>,
+    pub sockets: SocketRegistry,
     /// Tasks that can run, next first.
     ready: VecDeque<TaskId>,
     /// Set when the first process has ended.
@@ -101,6 +103,7 @@ impl Kernel {
             host: config.host,
             tasks: BTreeMap::new(),
             processes: BTreeMap::new(),
+            sockets: SocketRegistry::default(),
             ready: VecDeque::new(),
             exit: None,
         };
@@ -145,6 +148,7 @@ impl Kernel {
                 wait: None,
                 resumed: None,
                 sleep_deadline_ns: None,
+                transferred: 0,
                 clear_child_tid: 0,
             },
         );
@@ -327,6 +331,7 @@ impl Kernel {
         };
         task.resumed = None;
         task.sleep_deadline_ns = None;
+        task.transferred = 0;
         let flags = self.memory.cpu.eflags_full();
         let cpu = &mut self.memory.cpu;
         cpu.rip += SYSCALL_INSTRUCTION.len() as u64;

@@ -19,7 +19,9 @@ pub(crate) mod file;
 pub mod host;
 pub(crate) mod kernel;
 pub(crate) mod memory;
+pub mod network;
 pub(crate) mod signal;
+pub(crate) mod socket;
 pub(crate) mod syscall;
 pub(crate) mod task;
 #[cfg(test)]
@@ -35,6 +37,10 @@ pub use errno::Errno;
 pub use host::{
     ClockKind, FileKind, HostFile, HostToken, Metadata, OpenOptions, PollEvents, PollRequest,
     UserHost,
+};
+pub use network::{
+    HostSocket, InterfaceAddress, NetworkInterface, ReceiveFlags, Received, SendFlags,
+    SocketAddress, SocketFamily, SocketKind, SocketOption,
 };
 
 /// How the program ended.

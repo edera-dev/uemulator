@@ -4,6 +4,7 @@ use alloc::collections::BTreeMap;
 
 use super::errno::Errno;
 use super::host::{HostFile, HostToken, Metadata, PollEvents};
+use super::socket::Socket;
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::sync::{Arc, Mutex};
@@ -53,6 +54,9 @@ pub(crate) trait FileObject: Send + Sync {
     /// What the host can wait for on this object's behalf. `None`: only another task can change
     /// what `poll` says.
     fn host_token(&self) -> Option<HostToken> {
+        None
+    }
+    fn as_socket(&self) -> Option<&Socket> {
         None
     }
 }

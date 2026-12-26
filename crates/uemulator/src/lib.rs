@@ -93,6 +93,10 @@ pub use user::{
     ClockKind, Errno, FileKind, HostFile, HostToken, Metadata, OpenOptions, PollEvents,
     PollRequest, UserConfig, UserExit, UserHost, run_user_program,
 };
+pub use user::{
+    HostSocket, InterfaceAddress, NetworkInterface, ReceiveFlags, Received, SendFlags,
+    SocketAddress, SocketFamily, SocketKind, SocketOption,
+};
 pub use wisp::{WispClient, WispState, WispStatus};
 
 #[cfg(test)]

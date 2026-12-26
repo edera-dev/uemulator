@@ -98,7 +98,12 @@ impl Kernel {
         Ok(file.object.write_at(&buffer, offset)? as u64)
     }
 
-    fn vectors(&mut self, task: &Task, at: u64, count: u64) -> Result<Vec<(u64, u64)>, Errno> {
+    pub(super) fn vectors(
+        &mut self,
+        task: &Task,
+        at: u64,
+        count: u64,
+    ) -> Result<Vec<(u64, u64)>, Errno> {
         if count > MAX_VECTORS {
             return Err(Errno::EINVAL);
         }

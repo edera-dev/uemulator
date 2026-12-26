@@ -2,13 +2,21 @@
 
 use std::path::PathBuf;
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 use uemulator::{JitMode, UserConfig, UserExit, run_user_program};
 
 use crate::user_host::StdHost;
 
 /// Shells add the signal's number to this.
 const SIGNAL_EXIT_BASE: u8 = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Network {
+    /// No sockets but Unix sockets among the program's own processes
+    None,
+    /// This host's network, as this host's programs use it
+    Host,
+}
 
 #[derive(Args)]
 pub struct ProgramArgs {
@@ -21,6 +29,9 @@ pub struct ProgramArgs {
     /// Most memory the program and its children may use, in MiB
     #[arg(long, value_name = "MIB", default_value_t = 2048)]
     memory: u32,
+    /// What network the program has
+    #[arg(long, value_enum, default_value_t = Network::Host)]
+    network: Network,
     /// Print what the emulator has to say (missing system calls, fatal signals) on stderr
     #[arg(long)]
     debug: bool,
@@ -32,7 +43,10 @@ pub struct ProgramArgs {
 }
 
 pub fn run(args: ProgramArgs) -> Result<u8, Box<dyn std::error::Error>> {
-    let host = StdHost::new(args.root.clone(), args.debug)?;
+    let mut host = StdHost::new(args.root.clone(), args.debug)?;
+    if args.network == Network::None {
+        host = host.without_network();
+    }
     let directory = host.working_directory();
     let path = if args.program.starts_with('/') {
         args.program.clone().into_bytes()

@@ -62,6 +62,9 @@ pub(crate) struct Task {
     pub resumed: Option<Resumed>,
     /// The deadline of a sleeping call, kept over its restarts.
     pub sleep_deadline_ns: Option<u64>,
+    /// What a sleeping call has moved already, bytes or messages, kept over its restarts. If a
+    /// signal ends the call, this is its result unless it is 0, which makes it EINTR.
+    pub transferred: u64,
     /// Where to write 0 and wake a futex when it exits (`CLONE_CHILD_CLEARTID`).
     pub clear_child_tid: u64,
 }
