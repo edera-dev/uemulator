@@ -282,12 +282,23 @@ impl Kernel {
         if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
             return Err(Errno::EINVAL.into());
         }
-        let path = self.read_string(task, path, MAX_PATH)?;
-        let path = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+        let mut given_path = self.read_string(task, path, MAX_PATH)?;
+        let is_descriptor = given_path.is_empty() && flags & AT_EMPTY_PATH != 0;
+        let path = if is_descriptor {
             self.file(task, directory)?.path.clone()
         } else {
-            self.absolute_path(task, directory, &path)?
+            self.absolute_path(task, directory, &given_path)?
         };
+        // Linux names what is relative to a descriptor this way, for scripts and AT_EXECFN.
+        if is_descriptor {
+            given_path = format!("/dev/fd/{}", directory as i32).into_bytes();
+        } else if directory as i32 != AT_FDCWD as i32 && !given_path.starts_with(b"/") {
+            given_path = [
+                format!("/dev/fd/{}/", directory as i32).as_bytes(),
+                &given_path,
+            ]
+            .concat();
+        }
         if flags & AT_SYMLINK_NOFOLLOW != 0
             && self.host.metadata(&path, false)?.kind == FileKind::Symlink
         {
@@ -301,6 +312,7 @@ impl Kernel {
         credentials.follow_exec();
         let image = self.load_program(&ProgramRequest {
             path: &path,
+            given_path: &given_path,
             arguments: &arguments,
             environment: &environment,
             working_directory: &working_directory,
@@ -315,7 +327,7 @@ impl Kernel {
         let leader = task.process;
         task.id = leader;
         task.credentials = credentials;
-        task.name = task_name(&path);
+        task.name = task_name(&given_path);
         // The table may be shared with another process.
         let mut files = task.files.lock().unwrap().clone();
         files.close_on_exec();

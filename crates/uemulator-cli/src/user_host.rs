@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use uemulator::{
-    ClockKind, Errno, FileKind, HostFile, HostToken, Metadata, OpenOptions, PollEvents,
+    ClockKind, Errno, FileKind, HostFile, HostToken, Identity, Metadata, OpenOptions, PollEvents,
     PollRequest, UserHost,
 };
 
@@ -68,6 +68,22 @@ impl UserHost for StdHost {
 
     fn random(&mut self, buffer: &mut [u8]) {
         getrandom::fill(buffer).expect("the host has random numbers");
+    }
+
+    #[cfg(unix)]
+    fn identity(&self) -> Identity {
+        // SAFETY: these take no pointers but `groups`, which has room for as many as it says.
+        unsafe {
+            let count = libc::getgroups(0, std::ptr::null_mut()).max(0);
+            let mut groups = vec![0; count as usize];
+            let count = libc::getgroups(count, groups.as_mut_ptr()).max(0);
+            groups.truncate(count as usize);
+            Identity {
+                user: libc::geteuid(),
+                group: libc::getegid(),
+                groups,
+            }
+        }
     }
 
     fn standard_stream(&mut self, number: u32) -> Option<Box<dyn HostFile>> {

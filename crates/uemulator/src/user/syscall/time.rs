@@ -23,7 +23,6 @@ const TIMER_ABSTIME: u64 = 1;
 fn clock_kind(clock: u64) -> Result<ClockKind, Errno> {
     match clock {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE => Ok(ClockKind::Realtime),
-        // TODO(time): processor time that is not the wall's.
         CLOCK_MONOTONIC
         | CLOCK_PROCESS_CPUTIME
         | CLOCK_THREAD_CPUTIME
@@ -53,7 +52,11 @@ impl Kernel {
     }
 
     pub(super) fn sys_clock_gettime(&mut self, task: &Task, clock: u64, at: u64) -> SyscallResult {
-        let now = self.host.now_ns(clock_kind(clock)?);
+        let now = match clock {
+            CLOCK_PROCESS_CPUTIME => self.process_usage(task).cpu_ns,
+            CLOCK_THREAD_CPUTIME => self.task_usage(task).cpu_ns,
+            _ => self.host.now_ns(clock_kind(clock)?),
+        };
         self.write_timespec(task, at, now)?;
         Ok(0)
     }

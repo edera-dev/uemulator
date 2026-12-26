@@ -12,6 +12,7 @@ const ALL_CAPABILITIES: u64 = (1 << (LAST_CAPABILITY + 1)) - 1;
 const CAP_SETGID: u64 = 6;
 const CAP_SETUID: u64 = 7;
 pub(crate) const CAP_SETPCAP: u64 = 8;
+const CAP_SYS_NICE: u64 = 23;
 pub(crate) const CAP_SYS_RESOURCE: u64 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +154,10 @@ impl Credentials {
 
     pub fn may_set_groups(&self) -> bool {
         self.is_capable(CAP_SETGID)
+    }
+
+    pub fn may_raise_priority(&self) -> bool {
+        self.is_capable(CAP_SYS_NICE)
     }
 
     pub fn change_user(&mut self, change: IdChange) -> Result<(), Errno> {
