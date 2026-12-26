@@ -3882,9 +3882,16 @@ mod tests {
         sibling.reset();
         jit.sync();
         assert_eq!(stale_returns(&jit), 0);
-        let chain_stub = jit.shared.segment_addrs[0].chain;
-        let mut entries = jit.returns.rings.iter().flatten();
-        assert!(entries.all(|entry| entry.landing == chain_stub));
+        // The direct tier's rings lead to its own stub, by the address it has in the VM.
+        let chain_stubs = jit.shared.chain_stubs();
+        for (ring, entries) in jit.returns.rings.iter().enumerate() {
+            let chain_stub = chain_stubs.for_ring(ring);
+            let mut entries = entries.iter();
+            assert!(
+                entries.all(|entry| entry.landing == chain_stub),
+                "ring {ring}"
+            );
+        }
     }
 
     /// A landing does not look at the exec TLB, so what drops translations drops the entries,
@@ -3950,16 +3957,21 @@ mod tests {
         let _guard = serialize_jit_tests();
         let mut cpu = cpu_running(&CALL_AND_RETURN);
         cpu.jit = Some(Box::new(new_jit()));
+        // For direct code `Cpu::return_ring` is the address in the VM.
+        #[cfg(host_mmu)]
+        let ring = |cpu: &Cpu| unbiased(cpu.return_ring) as *mut ReturnEntry;
+        #[cfg(not(host_mmu))]
+        let ring = |cpu: &Cpu| cpu.return_ring as *mut ReturnEntry;
         let stale_after = |cpu: &mut Cpu, change: &dyn Fn(&mut Cpu)| {
             cpu.set_code_tag(0);
-            let selected = cpu.return_ring as *mut ReturnEntry;
+            let selected = ring(cpu);
             // SAFETY: the ring belongs to `cpu.jit`, which stays.
             unsafe {
                 (*selected).landing = STALE_LANDING;
             }
             change(cpu);
             // SAFETY: as above.
-            unsafe { (*(cpu.return_ring as *const ReturnEntry)).landing == STALE_LANDING }
+            unsafe { (*ring(cpu)).landing == STALE_LANDING }
         };
         assert!(stale_after(&mut cpu, &|cpu| cpu.set_code_tag(0)));
         for bit in (0..u64::BITS).filter(|bit| CODE_TAG_MASK & 1 << bit != 0) {
