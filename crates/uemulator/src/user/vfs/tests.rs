@@ -546,6 +546,8 @@ fn a_process_that_waits_for_a_lock_wakes_when_the_other_ends() {
         resumed: None,
         sleep_deadline_ns: None,
         clear_child_tid: 0,
+        transferred: 0,
+        opened_fifo: None,
     };
     let kernel = &mut fixture.kernel;
     let arguments = [fd, LOCK_EX, 0, 0, 0, 0];

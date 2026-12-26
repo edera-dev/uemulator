@@ -1,19 +1,25 @@
 //! Open files and descriptor tables.
 
 use alloc::collections::BTreeMap;
+use core::any::Any;
 
 use super::errno::Errno;
-use super::host::{DirectoryEntry, HostFile, HostToken, Metadata, PollEvents, SeekOrigin};
+use super::host::{
+    DirectoryEntry, HostFile, HostToken, Metadata, PollEvents, PollRequest, SeekOrigin, Terminal,
+};
 use super::vfs::process::ProcessNode;
+use super::wait_queue::{Changes, WaitQueue, Watcher};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::sync::{Arc, Mutex};
 
 pub(crate) const O_ACCMODE: u32 = 0o3;
+pub(crate) const O_RDONLY: u32 = 0;
 pub(crate) const O_WRONLY: u32 = 0o1;
 pub(crate) const O_RDWR: u32 = 0o2;
 pub(crate) const O_CREAT: u32 = 0o100;
 pub(crate) const O_EXCL: u32 = 0o200;
+pub(crate) const O_NOCTTY: u32 = 0o400;
 pub(crate) const O_TRUNC: u32 = 0o1000;
 pub(crate) const O_APPEND: u32 = 0o2000;
 pub(crate) const O_NONBLOCK: u32 = 0o4000;
@@ -73,6 +79,34 @@ pub(crate) trait FileObject: Send + Sync {
     fn generated(&self) -> Option<&Generated> {
         None
     }
+    /// The same for an object that stands for several (epoll).
+    fn host_requests(&self, events: PollEvents, requests: &mut Vec<PollRequest>) {
+        if let Some(token) = self.host_token() {
+            requests.push(PollRequest { token, events });
+        }
+    }
+    /// Whether every change of what `poll` says is told to those who `watch`. If not, a task that
+    /// sleeps on it has to be looked at over and over.
+    fn notifies(&self) -> bool {
+        false
+    }
+    fn watch(&self, _watcher: &Watcher) {}
+    /// Counts of new input and new room for output, for edge-triggered epoll. `None`: the object
+    /// cannot tell, and `OpenFile::transfers` stands in.
+    fn changes(&self) -> Option<Changes> {
+        None
+    }
+    /// Bytes a read could take now (FIONREAD).
+    fn available(&self) -> Result<usize, Errno> {
+        Err(Errno::ENOTTY)
+    }
+    fn terminal(&self) -> Option<&dyn Terminal> {
+        None
+    }
+    /// For the calls that only one kind of object has.
+    fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
 }
 
 impl FileObject for Box<dyn HostFile> {
@@ -112,6 +146,12 @@ impl FileObject for Box<dyn HostFile> {
     fn host_file(&self) -> Option<&dyn HostFile> {
         Some(&**self)
     }
+    fn available(&self) -> Result<usize, Errno> {
+        (**self).available()
+    }
+    fn terminal(&self) -> Option<&dyn Terminal> {
+        (**self).terminal()
+    }
 }
 
 /// Contents made by the kernel (`Kernel::refresh_generated`).
@@ -138,6 +178,9 @@ const DELETED_SUFFIX: &[u8] = b" (deleted)";
 pub(crate) struct OpenFile {
     pub object: Box<dyn FileObject>,
     name: Mutex<OpenName>,
+    /// Told of each transfer the program tries on it. After one, whatever the object is ready for
+    /// counts as new: a host file cannot say when more arrived.
+    pub transfers: WaitQueue,
     state: Mutex<OpenState>,
 }
 
@@ -160,15 +203,16 @@ impl OpenFile {
                 path: path.to_vec(),
                 deleted: false,
             }),
+            transfers: WaitQueue::default(),
             state: Mutex::new(OpenState { position: 0, flags }),
         })
     }
 
     /// Its path, resolved, for `/proc/self/fd`, `fchdir` and the `*at` calls. Empty if it never had
-    /// one or was deleted.
+    /// one, or was deleted, or has only a name like `pipe:[1]`.
     pub fn path(&self) -> Vec<u8> {
         let name = self.name.lock().unwrap();
-        if name.deleted {
+        if name.deleted || !name.path.starts_with(b"/") {
             Vec::new()
         } else {
             name.path.clone()
@@ -199,6 +243,10 @@ impl OpenFile {
             }
             None => name.deleted = name.path == from,
         }
+    }
+
+    pub fn object_as<T: Any>(&self) -> Option<&T> {
+        self.object.as_any()?.downcast_ref()
     }
 
     pub fn flags(&self) -> u32 {

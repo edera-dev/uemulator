@@ -113,6 +113,8 @@ pub(crate) enum Node {
     Host,
     Device(Device),
     Process(ProcessNode),
+    /// One of ours or `/dev/ptmx`, not the host's.
+    PseudoTerminal,
     /// Reached through a descriptor's link in `/proc` and without a name of its own.
     Open(Arc<OpenFile>),
 }
@@ -364,6 +366,13 @@ impl Kernel {
 
     /// What is at a path whose directories are resolved, without following it.
     pub fn find(&mut self, path: &[u8]) -> Result<Option<Found>, Errno> {
+        // A number that is not ours is a terminal of the host.
+        if let Some(Ok(metadata)) = self.terminal_metadata(path) {
+            return Ok(Some(Found {
+                node: Node::PseudoTerminal,
+                metadata,
+            }));
+        }
         let node = match self.overlay(path) {
             Overlay::Absent => return Ok(None),
             Overlay::Node(node) => node,
@@ -391,7 +400,7 @@ impl Kernel {
                 own
             }
             Node::Process(node) => self.process_metadata(node),
-            Node::Host | Node::Open(_) => unreachable!("not in the overlay"),
+            Node::Host | Node::PseudoTerminal | Node::Open(_) => unreachable!("not in the overlay"),
         };
         metadata.inode = synthetic_inode(path);
         metadata.device = match node {
@@ -407,7 +416,7 @@ impl Kernel {
             Node::Host => Ok(plain(self.host.read_link(path)?)),
             Node::Device(device) => Ok(plain(device.link().ok_or(Errno::EINVAL)?.to_vec())),
             Node::Process(node) => self.process_link(node),
-            Node::Open(_) => Err(Errno::EINVAL),
+            Node::PseudoTerminal | Node::Open(_) => Err(Errno::EINVAL),
         }
     }
 
@@ -427,15 +436,48 @@ impl Kernel {
         permissions: u16,
         lookup: Lookup,
     ) -> Result<Arc<OpenFile>, Errno> {
+        let resolved = self.resolve_for_open(base, path, flags, lookup)?;
+        self.open_resolved(resolved, flags, permissions)
+    }
+
+    pub fn resolve_for_open(
+        &mut self,
+        base: &[u8],
+        path: &[u8],
+        flags: u32,
+        lookup: Lookup,
+    ) -> Result<Resolved, Errno> {
+        const MAKE_NEW: u32 = O_CREAT | O_EXCL;
+        let is_only_path = flags & O_PATH != 0;
+        let is_unnamed = flags & O_TMPFILE == O_TMPFILE;
+        if !is_only_path
+            && (is_unnamed && flags & O_ACCMODE == 0
+                || !is_unnamed && flags & O_CREAT != 0 && flags & O_DIRECTORY != 0)
+        {
+            return Err(Errno::EINVAL);
+        }
+        let makes_new = !is_only_path && !is_unnamed && flags & MAKE_NEW == MAKE_NEW;
+        let lookup = Lookup {
+            follow: flags & O_NOFOLLOW == 0 && !makes_new,
+            ..lookup
+        };
+        self.resolve(base, path, lookup)
+    }
+
+    /// Opens what `resolve_for_open` found. A FIFO's other end, a pseudo-terminal and the session's
+    /// terminal need the task that opens them, and are not for here.
+    pub fn open_resolved(
+        &mut self,
+        resolved: Resolved,
+        flags: u32,
+        permissions: u16,
+    ) -> Result<Arc<OpenFile>, Errno> {
         let access = flags & O_ACCMODE;
         let writes = access != 0;
         if flags & O_PATH != 0 {
             let kept = flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW);
-            let lookup = Lookup {
-                follow: flags & O_NOFOLLOW == 0,
-                ..lookup
-            };
-            let (path, found) = self.resolve_existing(base, path, lookup)?;
+            let path = resolved.path;
+            let found = resolved.found.ok_or(Errno::ENOENT)?;
             if flags & O_DIRECTORY != 0 {
                 check_directory(Some(&found))?;
             }
@@ -447,14 +489,6 @@ impl Kernel {
         let unnamed = flags & O_TMPFILE == O_TMPFILE;
         let create = flags & O_CREAT != 0 && !unnamed;
         let exclusive = flags & O_EXCL != 0;
-        if (unnamed && !writes) || (create && flags & O_DIRECTORY != 0) {
-            return Err(Errno::EINVAL);
-        }
-        let lookup = Lookup {
-            follow: flags & O_NOFOLLOW == 0 && !(create && exclusive),
-            ..lookup
-        };
-        let resolved = self.resolve(base, path, lookup)?;
         let options = OpenOptions {
             read: access != O_WRONLY,
             write: writes,
@@ -516,7 +550,6 @@ impl Kernel {
             _ => {}
         }
         let object: Box<dyn FileObject> = match &found.node {
-            // TODO(pipes): a FIFO whose two ends are both open here.
             Node::Host => {
                 let options = OpenOptions {
                     create: false,
@@ -524,7 +557,8 @@ impl Kernel {
                 };
                 Box::new(self.host.open(&resolved.path, &options)?)
             }
-            Node::Device(Device::Terminal) => return self.open_terminal(),
+            Node::Device(Device::Terminal) => return self.standard_terminal(),
+            Node::PseudoTerminal => return Err(Errno::ENXIO),
             Node::Device(device) => self.open_device(*device, found.metadata)?,
             Node::Process(node) => self.open_process_node(node, writes)?,
             Node::Open(file) => match file.object.host_file().map(|host| host.reopen(&options)) {
@@ -549,8 +583,8 @@ impl Kernel {
         Ok(file)
     }
 
-    /// TODO(terminal): the session's terminal, whatever its descriptors are.
-    fn open_terminal(&mut self) -> Result<Arc<OpenFile>, Errno> {
+    /// The one that the program was started on.
+    pub fn standard_terminal(&mut self) -> Result<Arc<OpenFile>, Errno> {
         const STANDARD_STREAMS: u32 = 3;
         let files = self.caller.files.upgrade().ok_or(Errno::ENXIO)?;
         let files = files.lock().unwrap();
@@ -639,7 +673,7 @@ impl Kernel {
         match &found.node {
             Node::Host => self.host.statistics(path),
             Node::Open(file) => file.object.host_file().ok_or(Errno::ENOSYS)?.statistics(),
-            Node::Device(_) => Ok(self
+            Node::Device(_) | Node::PseudoTerminal => Ok(self
                 .host
                 .statistics(DEVICE_DIRECTORY)
                 .unwrap_or_else(|_| synthetic_statistics(TMPFS_MAGIC))),

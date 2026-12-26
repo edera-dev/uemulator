@@ -68,6 +68,7 @@ fn entry_type(kind: FileKind) -> u8 {
         FileKind::Regular => 8,
         FileKind::Symlink => 10,
         FileKind::Socket => 12,
+        FileKind::Anonymous => 0,
     }
 }
 
@@ -226,7 +227,7 @@ impl Kernel {
 
     pub(super) fn sys_openat2(
         &mut self,
-        task: &Task,
+        task: &mut Task,
         directory: u64,
         path: u64,
         how: u64,
@@ -370,7 +371,7 @@ impl Kernel {
     /// file's position.
     pub(super) fn sys_vectors_at(
         &mut self,
-        task: &Task,
+        task: &mut Task,
         [fd, at, count, offset]: [u64; 4],
         flags: Option<u64>,
         writes: bool,

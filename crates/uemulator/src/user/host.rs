@@ -3,6 +3,7 @@
 //! embedder's choice. Errors are Linux's, so an implementation translates its host's.
 
 use super::errno::Errno;
+pub use super::termios::{Terminal, TerminalChange, Termios, WindowSize};
 #[cfg(freestanding)]
 use crate::prelude::*;
 
@@ -16,12 +17,58 @@ pub struct PollEvents(pub u16);
 
 impl PollEvents {
     pub const IN: PollEvents = PollEvents(0x1);
+    pub const PRI: PollEvents = PollEvents(0x2);
     pub const OUT: PollEvents = PollEvents(0x4);
     pub const ERR: PollEvents = PollEvents(0x8);
     pub const HUP: PollEvents = PollEvents(0x10);
+    pub const NVAL: PollEvents = PollEvents(0x20);
+    /// The other side will send no more, but may still read.
+    pub const RDHUP: PollEvents = PollEvents(0x2000);
+    /// Not Linux's, and never shown to a program: a FIFO has had both its ends open.
+    pub(crate) const PEER: PollEvents = PollEvents(0x8000);
+    /// Set together with IN and OUT for everything that has no out-of-band data.
+    const RDNORM: PollEvents = PollEvents(0x40);
+    const WRNORM: PollEvents = PollEvents(0x100);
 
     pub fn intersects(self, other: PollEvents) -> bool {
         self.0 & other.0 != 0
+    }
+
+    /// Adds the second names of IN and OUT, which a program may ask for instead.
+    pub(crate) fn with_aliases(self) -> PollEvents {
+        let mut events = self;
+        if self.intersects(PollEvents::IN) {
+            events = events | PollEvents::RDNORM;
+        }
+        if self.intersects(PollEvents::OUT) {
+            events = events | PollEvents::WRNORM;
+        }
+        events
+    }
+
+    /// The opposite: what a program asks for in terms of what `poll` returns.
+    pub(crate) fn without_aliases(self) -> PollEvents {
+        let mut events = self;
+        if self.intersects(PollEvents::RDNORM) {
+            events = events | PollEvents::IN;
+        }
+        if self.intersects(PollEvents::WRNORM) {
+            events = events | PollEvents::OUT;
+        }
+        let known = PollEvents::IN
+            | PollEvents::PRI
+            | PollEvents::OUT
+            | PollEvents::ERR
+            | PollEvents::HUP
+            | PollEvents::RDHUP;
+        events & known
+    }
+}
+
+impl core::ops::BitAnd for PollEvents {
+    type Output = PollEvents;
+    fn bitand(self, other: PollEvents) -> PollEvents {
+        PollEvents(self.0 & other.0)
     }
 }
 
@@ -56,6 +103,8 @@ pub enum FileKind {
     BlockDevice,
     Fifo,
     Socket,
+    /// Has no type bits: an epoll instance, an event counter.
+    Anonymous,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -238,6 +287,14 @@ pub trait HostFile: Send + Sync {
     /// Gives a file opened with `OpenOptions::unnamed` a name.
     fn link_to(&self, _path: &[u8]) -> Result<(), Errno> {
         Err(Errno::EOPNOTSUPP)
+    }
+    /// Bytes a `read` could return now, where the host can say (FIONREAD).
+    fn available(&self) -> Result<usize, Errno> {
+        Err(Errno::ENOTTY)
+    }
+    /// Its settings, if it is a terminal.
+    fn terminal(&self) -> Option<&dyn Terminal> {
+        None
     }
 }
 

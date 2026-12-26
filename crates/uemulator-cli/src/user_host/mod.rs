@@ -7,6 +7,10 @@ mod console_text;
 #[cfg(any(windows, target_vendor = "apple", test))]
 mod environment;
 #[cfg(unix)]
+mod stream;
+#[cfg(unix)]
+mod terminal;
+#[cfg(unix)]
 mod unix;
 #[cfg(unix)]
 mod unix_errors;

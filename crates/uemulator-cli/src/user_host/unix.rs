@@ -171,7 +171,15 @@ impl UserHost for StdHost {
     }
 
     fn read_directory(&mut self, path: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
-        user_files::read_directory(&self.host_path(path)?).map_err(errno)
+        let mut entries = user_files::read_directory(&self.host_path(path)?).map_err(errno)?;
+        if self.tree.sysroot.is_some() && relative(path).is_empty() {
+            // The sysroot's own directories of these names cannot be reached.
+            entries.retain(|entry| !HOST_DIRECTORIES.contains(&entry.name.as_slice()));
+            let host = user_files::read_directory(&self.tree.root).map_err(errno)?;
+            let is_shown = |entry: &DirectoryEntry| HOST_DIRECTORIES.contains(&&*entry.name);
+            entries.extend(host.into_iter().filter(is_shown));
+        }
+        Ok(entries)
     }
     fn create_directory(&mut self, path: &[u8], permissions: u16) -> Result<(), Errno> {
         user_files::create_directory(&self.host_path(path)?, permissions).map_err(errno)
@@ -295,8 +303,7 @@ impl HostFile for DiskFile {
         }
     }
     fn set_permissions(&self, permissions: u16) -> Result<(), Errno> {
-        let permissions = Permissions::from_mode(permissions as u32);
-        self.file.set_permissions(permissions).map_err(errno)
+        set_file_permissions(&self.file, permissions)
     }
     fn set_owner(&self, user: Option<u32>, group: Option<u32>) -> Result<(), Errno> {
         std::os::unix::fs::fchown(&self.file, user, group).map_err(errno)
@@ -317,6 +324,11 @@ impl HostFile for DiskFile {
     fn link_to(&self, path: &[u8]) -> Result<(), Errno> {
         user_files::link_to(&self.file, &self.tree.host_path(path)).map_err(errno)
     }
+}
+
+pub(super) fn set_file_permissions(file: &File, permissions: u16) -> Result<(), Errno> {
+    let permissions = Permissions::from_mode(permissions as u32);
+    file.set_permissions(permissions).map_err(errno)
 }
 
 pub(super) fn convert_metadata(metadata: &std::fs::Metadata) -> Metadata {

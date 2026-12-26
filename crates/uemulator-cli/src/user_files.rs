@@ -2,12 +2,14 @@
 //! host's, and a symbolic link at their end is never followed.
 
 use std::ffi::CString;
+#[cfg(target_vendor = "apple")]
+use std::ffi::{CStr, OsStr};
 use std::fs::{DirBuilder, File, OpenOptions as StdOpenOptions, Permissions};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, DirEntryExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use uemulator::{
     DirectoryEntry, FileAccess, FileAllocation, FileKind, FilesystemStatistics, OpenOptions,
@@ -368,4 +370,24 @@ pub fn link_to(file: &File, path: &Path) -> io::Result<()> {
         let _ = (file, path);
         Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
     }
+}
+/// Where a file is, if the system can say.
+#[cfg(target_os = "linux")]
+pub fn path_of(file: &File) -> Option<PathBuf> {
+    let link = format!("/proc/self/fd/{}", file.as_raw_fd());
+    std::fs::read_link(link)
+        .ok()
+        .filter(|path| path.is_absolute())
+}
+#[cfg(target_vendor = "apple")]
+pub fn path_of(file: &File) -> Option<PathBuf> {
+    let mut buffer = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes a string of at most PATH_MAX bytes.
+    let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) };
+    let path = CStr::from_bytes_until_nul(&buffer).ok()?;
+    (result == 0).then(|| PathBuf::from(OsStr::from_bytes(path.to_bytes())))
+}
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+pub fn path_of(_file: &File) -> Option<PathBuf> {
+    None
 }
