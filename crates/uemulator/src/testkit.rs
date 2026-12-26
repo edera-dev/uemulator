@@ -518,6 +518,26 @@ impl SmpRun {
 /// `ExitReason::Stopped`).
 const SMP_WATCHDOG: Duration = Duration::from_secs(30);
 
+/// How many times fewer rounds the tests that repeat something thousands of times are to run:
+/// `UEMULATOR_TEST_FEWER_ROUNDS=N`, for a VM whose exits are emulated, where a round that takes
+/// one costs a thousand times what it does elsewhere.
+pub(crate) fn fewer_rounds() -> u64 {
+    std::env::var("UEMULATOR_TEST_FEWER_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1)
+}
+
+/// `SMP_WATCHDOG`, or much longer where each exit of a VM may itself be emulated
+/// (`hack/host-mmu/kvm-rig.sh`).
+fn smp_watchdog() -> Duration {
+    const NESTED_SLOWDOWN: u32 = 10;
+    match test_host_mmu_mode() {
+        HostMmuMode::On => SMP_WATCHDOG * NESTED_SLOWDOWN,
+        _ => SMP_WATCHDOG,
+    }
+}
+
 /// Runs `code` (as the bootstrap processor's 64-bit snippet, like `Harness`) on a machine with
 /// `cpus` vCPUs until it exits. `setup` may place more code and data in RAM first, typically a
 /// real-mode trampoline for the others. With `jit` the vCPUs run the host JIT where they can
@@ -596,7 +616,7 @@ pub(crate) fn run_smp_with(
     let watchdog = {
         let finished = finished.clone();
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + SMP_WATCHDOG;
+            let deadline = std::time::Instant::now() + smp_watchdog();
             while std::time::Instant::now() < deadline {
                 if finished.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
@@ -689,7 +709,7 @@ pub(crate) fn run_threads_with(
     let watchdog = {
         let finished = finished.clone();
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + SMP_WATCHDOG;
+            let deadline = std::time::Instant::now() + smp_watchdog();
             while std::time::Instant::now() < deadline {
                 if finished.load(std::sync::atomic::Ordering::Relaxed) {
                     return;

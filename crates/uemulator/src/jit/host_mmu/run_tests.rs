@@ -3,6 +3,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::*;
+#[cfg(target_arch = "aarch64")]
+use crate::jit::a64::*;
+#[cfg(target_arch = "x86_64")]
 use crate::jit::x64::*;
 use crate::testkit::{HLT, Harness, SCRATCH};
 
@@ -22,7 +25,7 @@ impl Guest {
     fn new() -> Option<Guest> {
         let vm = vm_or_skip()?;
         let mut harness = Box::new(Harness::new(&[HLT]));
-        harness.cpu.host_mmu = Some(Box::new(vm));
+        harness.cpu.host_mmu = Some(vm.into());
         Some(Guest {
             harness,
             code: Memory::new(PAGE as usize),
@@ -38,13 +41,16 @@ impl Guest {
     }
 
     /// Takes the code, whose accesses at the first of each pair go on at the second (biased).
-    fn load(&mut self, a: Asm, sites: &[(u64, u64)]) {
-        assert!(a.code.len() <= PAGE as usize);
+    fn load(&mut self, mut a: Asm, sites: &[(u64, u64)]) {
+        a.finish();
+        let bytes = size_of_val(a.code.as_slice());
+        assert!(bytes <= PAGE as usize);
         // SAFETY: a page, which nothing runs.
         unsafe {
             self.code
                 .base()
-                .copy_from_nonoverlapping(a.code.as_ptr(), a.code.len())
+                .copy_from_nonoverlapping(a.code.as_ptr().cast(), bytes);
+            crate::sys::flush_code(self.code.base(), bytes);
         };
         let regions = self.regions();
         let vm = self.vm();
@@ -86,6 +92,7 @@ type Helper = extern "C" fn(&mut Cpu, u64) -> u64;
 
 /// Loads 8 bytes from each of `count` pages from `linear` on, and calls `helper` with the address
 /// after each. Returns the sum of the loads (or `RECOVERED`) and the results.
+#[cfg(target_arch = "x86_64")]
 fn sum_pages(guest: &mut Guest, helper: Helper) {
     let (cpu, address, left, sum) = (RBX, R12, R13, R14);
     let mut a = guest.assembler();
@@ -119,8 +126,72 @@ fn sum_pages(guest: &mut Guest, helper: Helper) {
     let recovery = a.here();
     a.mov_imm(RAX, RECOVERED);
     a.jmp(after);
-    a.finish();
     guest.load(a, &[(access, recovery)]);
+}
+
+/// As above.
+#[cfg(target_arch = "aarch64")]
+fn sum_pages(guest: &mut Guest, helper: Helper) {
+    let (cpu, address, left, sum) = (19, 20, 21, 22);
+    let mut a = guest.assembler();
+    a.stp_pre(29, 30, SP, -48);
+    a.stp_off(cpu, address, SP, 16);
+    a.stp_off(left, sum, SP, 32);
+    a.mov(cpu, 0);
+    a.mov(address, 1);
+    a.mov(left, 2);
+    a.mov_imm(sum, 0);
+    let again = a.label();
+    a.bind(again);
+    let access = a.here();
+    a.ldr(0, address, 0);
+    let after = a.label();
+    a.bind(after);
+    a.add(sum, sum, 0, true);
+    a.mov_imm(16, helper as *const () as u64);
+    a.mov(0, cpu);
+    a.mov(1, address);
+    emit_call(&mut a);
+    a.add(sum, sum, 0, true);
+    a.add_imm_lsl12(address, address, 1);
+    a.sub_imm(left, left, 1, true);
+    a.cbnz(left, again, true);
+    a.mov(0, sum);
+    a.ldp_off(left, sum, SP, 32);
+    a.ldp_off(cpu, address, SP, 16);
+    a.ldp_post(29, 30, SP, 48);
+    a.ret();
+    let recovery = a.here();
+    a.mov_imm(0, RECOVERED);
+    a.b(after);
+    guest.load(a, &[(access, recovery)]);
+}
+
+/// Calls `helper` and adds the 8 bytes at its own second argument, which faults for good if they
+/// are not there.
+#[cfg(target_arch = "x86_64")]
+fn call_and_load(guest: &mut Guest, helper: Helper) {
+    let mut a = guest.assembler();
+    a.push(RBX);
+    a.mov_rr(RBX, ARGS[1], true);
+    a.mov_imm(RAX, helper as *const () as u64);
+    emit_call(&mut a);
+    a.alu_rm(ADD, RAX, mem(RBX, 0));
+    a.pop(RBX);
+    a.ret();
+    guest.load(a, &[]);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn call_and_load(guest: &mut Guest, helper: Helper) {
+    let mut a = guest.assembler();
+    a.mov(4, 1);
+    a.mov_imm(16, helper as *const () as u64);
+    emit_call(&mut a);
+    a.ldr(4, 4, 0);
+    a.add(0, 0, 4, true);
+    a.ret();
+    guest.load(a, &[]);
 }
 
 extern "C" fn count_call(cpu: &mut Cpu, _linear: u64) -> u64 {
@@ -213,15 +284,7 @@ fn a_helper_may_move_the_regions() {
     // SAFETY: this test's.
     unsafe { memory.base().cast::<u64>().write(5) };
     PLACE.store(memory.base() as u64, Ordering::Relaxed);
-    let mut a = guest.assembler();
-    a.push(RBX);
-    a.mov_rr(RBX, ARGS[1], true);
-    a.mov_imm(RAX, add_a_region as *const () as u64);
-    emit_call(&mut a);
-    a.alu_rm(ADD, RAX, mem(RBX, 0));
-    a.pop(RBX);
-    a.ret();
-    guest.load(a, &[]);
+    call_and_load(&mut guest, add_a_region);
     let address = biased(memory.base() as u64);
     assert_eq!(guest.run(address, 0, 0), CALLED + 5);
     // The `Cpu` and the code go as they came: back to the first regions.
@@ -235,10 +298,7 @@ fn a_fault_with_no_site_says_where_and_leaves_no_usable_vm() {
     let Some(mut guest) = Guest::new() else {
         return;
     };
-    let mut a = guest.assembler();
-    a.ld(RAX, mem(ARGS[1], 0));
-    a.ret();
-    guest.load(a, &[]);
+    call_and_load(&mut guest, count_call);
     let message = |outcome: std::thread::Result<u64>| {
         let panic = outcome.expect_err("it must panic");
         match panic.downcast_ref::<&str>() {
@@ -252,11 +312,15 @@ fn a_fault_with_no_site_says_where_and_leaves_no_usable_vm() {
         )))
     };
     let first = run();
-    assert!(first.contains("exception 14"), "{first}");
+    let exception = match cfg!(target_arch = "x86_64") {
+        true => "exception 14",
+        false => "class 0x25",
+    };
+    assert!(first.contains(exception), "{first}");
     assert!(first.contains(&format!("address {SCRATCH:#x}")), "{first}");
     assert!(run().contains("in the middle of a run"));
     // A new VM for the same `Cpu` is as good as the first.
-    guest.harness.cpu.host_mmu = Some(Box::new(HostMmu::new().unwrap()));
+    guest.harness.cpu.host_mmu = Some(HostMmu::new().unwrap().into());
     let sum = fill(&mut guest, 3);
     sum_pages(&mut guest, count_call);
     assert_eq!(guest.run(SCRATCH, 3, 0), sum + 3 * CALLED);

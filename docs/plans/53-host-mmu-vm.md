@@ -56,6 +56,17 @@ Whenever the library removed or narrowed a mapping it sets `Mailbox::flush`, and
 
 Each emulated vCPU has a VM of its own (Hypervisor.framework allows one per process: there the vCPUs share it, in separate ranges of its physical space), made on its own thread at the first use. So no tables are shared, and a shootdown reaches another vCPU as it did before: that vCPU leaves generated code and flushes its own.
 
+## arm64
+
+- **Registers**: EL1 on SP_EL1 with interrupts masked and the MMU on from the first instruction, a 4 KiB granule and 48-bit addresses in both halves, no top-byte-ignore. TPIDR_EL1 is the mailbox; the fault handler puts two registers aside in TPIDR_EL0 and TPIDRRO_EL0, so it needs no stack. PSTATE.SSBS is what the host process has: a hypervisor starts vCPUs with it clear, which holds loads back behind stores.
+- **Memory**: normal write-back inner-shareable, as a process's own memory is, so atomics, exclusives and acquire/release mean the same at both addresses of a page. An exclusive pair with a fault in it goes round its loop again.
+- **TLB**: the CPU keeps a read-only translation through the permission fault it causes, so making a page writable sets `flush` too. Every entry is tagged with an ASID (TTBR1_EL1's), zero where each vCPU has a VM of its own; Hypervisor.framework gives each vCPU another. Entries are changed in place without break-before-make: nothing accesses the address before the monitor's `tlbi`.
+- **Faults**: a misaligned exclusive or atomic faults on a mapped page. Such a fault reports no address and recovers.
+- **Doorbell**: KVM hands `hvc` to user space only with SMCCC filters (Linux 6.4), so there it is a store to an unmapped physical page, at the first address of the biased half. Elsewhere `hvc #0`.
+- **Host page size**: only regions are aligned to it (`Platform::map_granule`). The VM's own tables have 4 KiB pages on a 16 or 64 KiB host too, so guest pages need no grouping, unlike in `47-host-mmu.md`.
+- **New code**: the cache maintenance by the library's address covers the biased one (`monitor_a64.rs` says why).
+- **Not visible in the rig**: QEMU's emulation keeps no stale read-only TLB entries, has coherent instruction caches and ignores memory types. Those points rest on the architecture until real hardware runs them. FEAT_AFP needs QEMU 10 or hardware.
+
 ## Who implements what
 
 | File | What |

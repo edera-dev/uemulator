@@ -7,6 +7,7 @@ use super::*;
 use crate::cpu::flags::AC;
 use crate::cpu::sys::{CR4_PKE, CR4_SMAP};
 use crate::cpu::test_support::*;
+use crate::jit::host_mmu::HostMmu;
 use crate::testkit::{HLT, Harness, SCRATCH};
 
 const VA: u64 = 0x0000_7f12_3456_0000;
@@ -32,7 +33,7 @@ fn guest(leaf: u64) -> (Harness, PageTables) {
     let mut h = Harness::new(&[HLT]);
     let mut tables = PageTables::new(&mut h.cpu);
     tables.map(&mut h.cpu, VA, PA, &[FULL, FULL, FULL, leaf]);
-    h.cpu.host_mmu = Some(Box::new(HostMmu::without_vm(RAM_PHYSICAL)));
+    h.cpu.host_mmu = Some(HostMmu::without_vm(RAM_PHYSICAL).into());
     set_cpl(&mut h.cpu, USER_CPL);
     (h, tables)
 }
@@ -156,7 +157,7 @@ fn a_large_leaf_brings_its_pages_and_loses_them_together() {
 #[test]
 fn whatever_flushes_the_tlb_empties_the_tables() {
     type Flush = fn(&mut Cpu);
-    let flushes: [(&str, Flush); 6] = [
+    let flushes: [(&str, Flush); 8] = [
         ("invlpg", |cpu| cpu.invlpg(VA + 1)),
         ("flush", |cpu| cpu.flush_tlb()),
         ("non-global", |cpu| cpu.flush_tlb_non_global()),
@@ -167,6 +168,11 @@ fn whatever_flushes_the_tlb_empties_the_tables() {
             cpu.set_pkru(cpu.pkru ^ 0b1100);
         }),
         ("privilege", |cpu| set_cpl(cpu, 0)),
+        ("invlpgb elsewhere", |cpu| cpu.take_shootdown_of(VA)),
+        // VMRUN and #VMEXIT.
+        ("svm", |cpu| {
+            cpu.swap_parked_tlb(&mut crate::cpu::svm::ParkedTlb::empty())
+        }),
     ];
     for (name, flush) in flushes {
         let (mut h, tables) = stored();

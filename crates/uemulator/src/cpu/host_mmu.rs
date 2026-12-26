@@ -16,7 +16,7 @@ use super::{
     sys::CR4_SMAP,
 };
 #[cfg(host_mmu)]
-use crate::jit::host_mmu::{GUEST_LINEAR_LIMIT, HostMemory, HostMmu};
+use crate::jit::host_mmu::{GUEST_LINEAR_LIMIT, HostMemory};
 
 #[cfg(host_mmu)]
 const PAGE_BYTES: u64 = super::PAGE_SIZE;
@@ -275,10 +275,10 @@ impl Cpu {
             self.give_up_host_mmu("");
             return false;
         }
-        match HostMmu::new() {
+        match crate::jit::host_mmu::for_vcpu() {
             Ok(vm) => {
                 self.host_mmu_view = HostMmuView::EMPTY;
-                self.host_mmu = Some(Box::new(vm));
+                self.host_mmu = Some(vm);
                 true
             }
             Err(why) => {
