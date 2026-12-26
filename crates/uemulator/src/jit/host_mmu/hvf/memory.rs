@@ -306,6 +306,69 @@ mod kernel {
             Ok(())
         }
     }
+
+    /// What a Mac says of real memory. None of these goes near a VM.
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::sys::ExecMem;
+
+        const GRANULE: u64 = 16 << 10;
+
+        fn admits(host: u64, length: u64) -> Result<(), Unavailable> {
+            Admission::new(host, length, false, &[]).map(drop)
+        }
+
+        #[test]
+        fn heap_and_stack_memory_passes_touched_or_not() {
+            for bytes in [3 * GRANULE as usize, 1 << 20, 64 << 20] {
+                let mut memory = vec![0u8; bytes];
+                let host = (memory.as_ptr() as u64).next_multiple_of(GRANULE);
+                let length = GRANULE;
+                admits(host, length).unwrap();
+                memory.fill(1);
+                admits(host, length).unwrap();
+                assert!(!objects(host, length).unwrap().contains(&0));
+            }
+            let mut on_the_stack = [0u8; 3 * GRANULE as usize];
+            std::hint::black_box(&mut on_the_stack);
+            let host = (on_the_stack.as_ptr() as u64).next_multiple_of(GRANULE);
+            admits(host, GRANULE).unwrap();
+        }
+
+        #[test]
+        fn code_and_a_jit_are_refused() {
+            let jit = ExecMem::new(4 * GRANULE as usize).unwrap();
+            jit.write_bytes(0, &[0; 64]);
+            let program = code_and_a_jit_are_refused as fn() as usize as u64 & !(GRANULE - 1);
+            let library = libc::malloc as unsafe extern "C" fn(usize) -> *mut _;
+            let library = library as usize as u64 & !(GRANULE - 1);
+            for host in [jit.base(), program, library] {
+                for executable in [false, true] {
+                    assert!(Admission::new(host, GRANULE, executable, &[]).is_err());
+                }
+            }
+            assert!(!executable_objects().unwrap().is_empty());
+        }
+
+        #[test]
+        fn a_buffers_copy_passes() {
+            let jit = ExecMem::new(4 * GRANULE as usize).unwrap();
+            let length = 4 * GRANULE;
+            let copy = crate::sys::code_copy::find(jit.base(), length).unwrap();
+            let host = copy.address_of(jit.base()).unwrap();
+            let admission = Admission::new(host, length, true, &[]).unwrap();
+            admission.seal().unwrap();
+            admits(host, length).unwrap();
+            jit.write_bytes(0, &[7; 64]);
+        }
+
+        #[test]
+        fn a_hole_is_refused() {
+            assert!(admits(0, GRANULE).is_err());
+            assert!(admits(0u64.wrapping_sub(GRANULE), 2 * GRANULE).is_err());
+        }
+    }
 }
 
 #[cfg(test)]
