@@ -20,13 +20,13 @@ Leaving the VM costs microseconds where a helper call costs nanoseconds, so dire
 
 ## Address space inside the VM
 
-Guest linear addresses below 2^47 (user addresses) are themselves. The library's own memory (the code buffer, `Cpu`, the TLB, the jump cache, the block validity table, the return rings, the mailbox) appears at `host address | HOST_BIAS`, in the upper half. So generated code must not let a guest address reach the upper half:
+Guest linear addresses below 2^47 (user addresses) are themselves. The library's own memory (the code buffer, `Cpu`, the TLB, the jump cache, the block validity table, the return rings, the mailbox) appears at `biased(host address)`, in the upper half: an exclusive or with `HOST_BIAS`, not an or (arm64 host addresses reach 2^48, whose end must not become the end of the half). So generated code must not let a guest address reach the upper half:
 
 > Every guest access is preceded by a check that bit 63 of its address is clear, and otherwise takes its slow path.
 
 - The check is what isolates the guest from the emulator. Leaving it out of one lowering is a guest-to-host escape.
 - With bit 63 clear, an address is a user address or not canonical, which faults (#GP on x86, a translation fault on arm64) and takes the slow path too.
-- No mapping lies in the first or last 2 GiB of the upper half (`BIAS_GUARD`), so a check of a base register covers `base + disp32` as well.
+- No mapping lies in the last 2 GiB of the upper half (`BIAS_GUARD`), where a small base and a negative displacement lead, so a check of a base register covers `base + disp32` as well. A large base and a positive displacement lead just past 2^63, which is not canonical and far below the biased half.
 - User accesses in the guest's upper half do not exist. In mode `On`, kernel accesses there take the slow path.
 
 Code addresses that generated code loads and jumps to (jump cache entries, return ring landings) are biased when stored for the direct tier. Addresses it only compares or passes to Rust are not.
@@ -56,6 +56,17 @@ Whenever the library removed or narrowed a mapping it sets `Mailbox::flush`, and
 
 Each emulated vCPU has a VM of its own (Hypervisor.framework allows one per process: there the vCPUs share it, in separate ranges of its physical space), made on its own thread at the first use. So no tables are shared, and a shootdown reaches another vCPU as it did before: that vCPU leaves generated code and flushes its own.
 
+## arm64
+
+- **Registers**: EL1 on SP_EL1 with interrupts masked and the MMU on from the first instruction, a 4 KiB granule and 48-bit addresses in both halves, no top-byte-ignore. TPIDR_EL1 is the mailbox; the fault handler puts two registers aside in TPIDR_EL0 and TPIDRRO_EL0, so it needs no stack. PSTATE.SSBS is what the host process has: a hypervisor starts vCPUs with it clear, which holds loads back behind stores.
+- **Memory**: normal write-back inner-shareable, as a process's own memory is, so atomics, exclusives and acquire/release mean the same at both addresses of a page. An exclusive pair with a fault in it goes round its loop again.
+- **TLB**: the CPU keeps a read-only translation through the permission fault it causes, so making a page writable sets `flush` too. Every entry is tagged with an ASID (TTBR1_EL1's), zero where each vCPU has a VM of its own; Hypervisor.framework gives each vCPU another. Entries are changed in place without break-before-make: nothing accesses the address before the monitor's `tlbi`.
+- **Faults**: a misaligned exclusive or atomic faults on a mapped page. Such a fault reports no address and recovers.
+- **Doorbell**: KVM hands `hvc` to user space only with SMCCC filters (Linux 6.4), so there it is a store to an unmapped physical page, at the first address of the biased half. Elsewhere `hvc #0`.
+- **Host page size**: only regions are aligned to it (`Platform::map_granule`). The VM's own tables have 4 KiB pages on a 16 or 64 KiB host too, so guest pages need no grouping, unlike in `47-host-mmu.md`.
+- **New code**: the cache maintenance by the library's address covers the biased one (`monitor_a64.rs` says why).
+- **Not tested by the rig**: QEMU's emulation drops its TLB at every exit from the VM (the self-test passes there with the monitor's `tlbi` taken out), has coherent instruction caches and ignores memory types, and has no FEAT_AFP before version 10. Those points rest on the architecture until real hardware runs them.
+
 ## Who implements what
 
 | File | What |
@@ -67,3 +78,9 @@ Each emulated vCPU has a VM of its own (Hypervisor.framework allows one per proc
 | `jit/host_mmu/{kvm,whp,hvf}*.rs` | the platforms |
 | `cpu/host_mmu.rs` | the hooks in `Cpu` |
 | `jit/emit_x64.rs`, `jit/emit.rs`, `jit/arch_*.rs` | the direct tier's lowering and prologue |
+
+## Testing it
+
+- `UEMULATOR_TEST_HOST_MMU=on` runs the library's JIT tests in the VM wherever they can (`testkit::test_host_mmu_mode`). The tests of the VM itself (filter `host_mmu`) always try to make one.
+- Without a hypervisor they are skipped with a line that says why; `UEMULATOR_TEST_REQUIRE_HOST_MMU=1` makes that a failure, for CI.
+- `hack/host-mmu/kvm-rig.sh x86_64|aarch64 PROGRAM ARGS...` runs a static test binary under nested KVM in an emulated guest, on Linux hosts without `/dev/kvm`: for example `RIG_ENV="UEMULATOR_TEST_REQUIRE_HOST_MMU=1" hack/host-mmu/kvm-rig.sh x86_64 TEST_BINARY --test-threads=2 host_mmu`. It says whether the code is right, never how fast it is.

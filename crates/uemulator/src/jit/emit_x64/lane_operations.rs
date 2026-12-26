@@ -278,7 +278,13 @@ impl Gen<'_> {
             self.a.code.extend(imm);
             return;
         }
-        let overlaps = out != first && matches!(second, Source::Register(second) if second == out);
+        // In a direct block a memory operand may fault, before which `out`, a guest register in the
+        // vector cache maybe, must not have changed.
+        let overlaps = out != first
+            && match second {
+                Source::Register(second) => second == out,
+                Source::Memory(_) => self.addrs.direct,
+            };
         let work = if overlaps { TEMPORARY } else { out };
         if work != first {
             self.a.xmm_op(OPCODE_MOVDQA, work, first);
@@ -364,7 +370,7 @@ impl Gen<'_> {
             ShuffleOperand::First => form.first(insn),
             ShuffleOperand::Second if insn.md == MODRM_MOD_REGISTER => insn.rm,
             ShuffleOperand::Second => {
-                let memory = mem(ADDR, 0);
+                let memory = self.vector_operand;
                 match form.memory_bytes {
                     1 | 2 => {
                         self.a.ld_ext(VALUE, memory, form.memory_bytes as u8, false);

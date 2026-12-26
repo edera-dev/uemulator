@@ -26,6 +26,7 @@ pub(crate) mod exec;
 pub(crate) mod flags;
 mod fpu;
 pub(crate) mod gdb;
+mod host_mmu;
 #[cfg(test)]
 pub(crate) mod hwcorpus;
 pub(crate) mod invlpgb;
@@ -1126,6 +1127,19 @@ pub(crate) struct Cpu {
     /// gets it again from `attach_debugger`.
     #[snapshot(skip)]
     pub gdb: gdb::GdbVcpu,
+    /// The VM that direct blocks run in (`jit/host_mmu/`), once this vCPU has run one, for the
+    /// rest of its thread's run. Whatever empties or narrows the soft TLB does so to its tables
+    /// (`cpu/host_mmu.rs`).
+    #[cfg(host_mmu)]
+    #[snapshot(skip)]
+    pub host_mmu: Option<crate::jit::host_mmu::VcpuVm>,
+    #[cfg(host_mmu)]
+    #[snapshot(skip)]
+    pub host_mmu_view: host_mmu::HostMmuView,
+    /// Which code runs in it.
+    #[cfg(host_mmu)]
+    #[snapshot(skip)]
+    pub host_mmu_policy: crate::jit::host_mmu::Policy,
     /// Block transitions by kind (`jit::transitions`), which generated code counts with the
     /// `jit-stats` feature. Last, so the fields before it keep their offsets.
     #[cfg(jit_stats)]
@@ -1252,6 +1266,10 @@ impl Cpu {
         cpu.halted = true;
         cpu.wait_for_sipi = true;
         cpu.attach_debugger(bsp.debugger.clone());
+        #[cfg(host_mmu)]
+        {
+            cpu.host_mmu_policy = bsp.host_mmu_policy.sibling();
+        }
         cpu
     }
 
@@ -1498,6 +1516,12 @@ impl Cpu {
             trace: None,
             helper_histogram: None,
             svm_exit_histogram: None,
+            #[cfg(host_mmu)]
+            host_mmu: None,
+            #[cfg(host_mmu)]
+            host_mmu_view: host_mmu::HostMmuView::EMPTY,
+            #[cfg(host_mmu)]
+            host_mmu_policy: Default::default(),
             #[cfg(jit_stats)]
             jit_transitions: [0; crate::jit::transitions::TRANSITION_KINDS],
             cpu_index: 0,
@@ -1534,6 +1558,9 @@ impl Cpu {
 
     /// Switches the privilege level and the TLB half that goes with it.
     pub fn set_cpl(&mut self, cpl: u8) {
+        #[cfg(host_mmu)]
+        self.host_mmu_policy
+            .cpl_changes(self.cpl, cpl, self.cr3, self.icount);
         self.cpl = cpl;
         self.tlb_active_base = self.tlb_half_base(cpl == USER_CPL);
         #[cfg(all(feature = "jit", target_arch = "wasm32"))]
@@ -1589,8 +1616,15 @@ impl Cpu {
             return false;
         }
         self.eflags &= !flags::RF;
+        // Blocks of the other tier run on the other side of the VM's edge, which only
+        // `step_block` crosses.
+        #[cfg(host_mmu)]
+        let stays_in_tier = (self.code_tag() ^ self.jit_code_tag) & modes::HOST_MMU_CODE_TAG == 0;
+        #[cfg(not(host_mmu))]
+        let stays_in_tier = true;
         let goes_on = self.uses_jit()
             && self.jit_mode() == Some(modes::JitMode::from_code_tag(self.jit_code_tag))
+            && stays_in_tier
             && self.nothing_waits();
         if goes_on {
             self.shadow_stack_on = self.shadow_stack_active();
@@ -1683,6 +1717,11 @@ impl Cpu {
             // The device thread ticks the devices, all but this vCPU's local APIC timer, and
             // `thread_attention` notices the machine ending at every block boundary.
             self.fire_own_timer();
+            #[cfg(host_mmu)]
+            if self.takes_long_deadline() {
+                self.next_event = self.icount + host_mmu::DIRECT_EVENT_INTERVAL;
+                return None;
+            }
             self.next_event = self.icount + EVENT_INTERVAL;
             return None;
         }
@@ -1694,6 +1733,10 @@ impl Cpu {
                 self.next_device_tick_ns = now + MIN_DEVICE_TICK_NS;
             }
             interval = self.instructions_until_tick(now);
+            #[cfg(host_mmu)]
+            if self.takes_long_deadline() {
+                interval = host_mmu::DIRECT_EVENT_INTERVAL;
+            }
             if !tick_is_due {
                 self.next_event = self.icount + interval;
                 return None;

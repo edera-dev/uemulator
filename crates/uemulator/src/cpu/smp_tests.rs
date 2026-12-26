@@ -2032,7 +2032,7 @@ fn each_threads_stores_after_arming_reach_the_shared_dirty_log() {
     const WORKER_STACK: u64 = 0x70_0000;
     use crate::testkit::{RAX, RDI, RSI};
     both_engines(|jit| {
-        let mut ram = vec![0u8; crate::testkit::HARNESS_RAM_BYTES];
+        let mut ram = crate::testkit::harness_ram();
         let state = crate::boot::load(
             &mut ram,
             &crate::testkit::fake_bzimage(&STORE_TWICE_THEN_STOP),
@@ -2054,7 +2054,7 @@ fn each_threads_stores_after_arming_reach_the_shared_dirty_log() {
         cpu.wall_clock = Some(WallClock::new(std_host_clock()));
         let _turn = jit.then(crate::jit::serialize_jit_tests);
         if jit {
-            cpu.jit = crate::jit::Jit::new(true).map(Box::new);
+            crate::testkit::give_jit(&mut cpu);
         }
         place(&mut cpu, WORKER_CODE, &STORE_TWICE_THEN_STOP);
         let jit_source = cpu.jit.as_ref().map(|jit| jit.sibling());
@@ -2157,7 +2157,7 @@ fn threaded_vcpus_record_and_reuse_a_persistent_cache_while_code_is_rewritten() 
 /// has its own, whichever of them the devices were looked at for last.
 #[test]
 fn each_vcpu_shares_the_task_priority_of_its_own_apic() {
-    let mut ram = vec![0u8; crate::testkit::HARNESS_RAM_BYTES];
+    let mut ram = crate::testkit::harness_ram();
     let state =
         crate::boot::load(&mut ram, &crate::testkit::fake_bzimage(&[0xf4]), None, "").unwrap();
     let cpu = Cpu::new(

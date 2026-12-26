@@ -304,6 +304,7 @@ impl Cpu {
             return;
         }
         self.code_mark_seen = self.code_mark_epoch;
+        self.host_mmu_revoke_writes();
         let ram_base = self.ram_base;
         // The TLB SVM parked comes back without a refill, so it is revoked too.
         let page_has_code = self.page_has_code.clone();

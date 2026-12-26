@@ -1,13 +1,18 @@
 //! The `Platform` of Hypervisor.framework.
 
+use super::physical::PhysicalSpace;
 use super::{Region, Unavailable, VcpuState};
 
 pub(crate) struct Platform {}
 
 impl super::Platform for Platform {
     const MAP_GRANULE: u64 = 4096;
+    #[cfg(target_arch = "aarch64")]
+    const DOORBELL: super::monitor::Doorbell = super::monitor::Doorbell::Hvc;
 
-    fn physical_bits() -> Result<u32, Unavailable> {
+    type Space = PhysicalSpace;
+
+    fn space() -> Result<PhysicalSpace, Unavailable> {
         Err(Unavailable("not implemented".into()))
     }
 

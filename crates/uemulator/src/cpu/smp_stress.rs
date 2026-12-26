@@ -1063,7 +1063,7 @@ fn stores_between_checkpoints_all_reach_the_dirty_log() {
     const STORED: u64 = 0x90_0000;
     const STORED_PAGES: u64 = 48;
     stress(|jit| {
-        let mut ram = vec![0u8; HARNESS_RAM_BYTES];
+        let mut ram = crate::testkit::harness_ram();
         let kernel = crate::testkit::fake_bzimage(DIRTYING);
         let state = crate::boot::load(&mut ram, &kernel, None, "").unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1081,7 +1081,7 @@ fn stores_between_checkpoints_all_reach_the_dirty_log() {
         cpu.wall_clock = Some(WallClock::new(std_host_clock()));
         let _turn = jit.then(crate::jit::serialize_jit_tests);
         if jit {
-            cpu.jit = crate::jit::Jit::new(true).map(Box::new);
+            crate::testkit::give_jit(&mut cpu);
         }
         set_up(&mut cpu);
         let jit_source = cpu.jit.as_ref().map(|jit| jit.sibling());
