@@ -76,6 +76,17 @@ impl Drop for WordPatches<'_> {
     }
 }
 
+/// Makes code written to `start..start + length` outside an `ExecMem` ready to run
+/// (`jit/host_mmu/`).
+///
+/// # Safety
+/// The bytes are mapped.
+#[cfg(host_mmu)]
+#[allow(dead_code)]
+pub(crate) unsafe fn flush_code(start: *mut u8, length: usize) {
+    unsafe { imp::flush(start, length) };
+}
+
 /// `imp::flush` for single words anywhere, with one set of barriers. An aligned word is in one
 /// cache line, so the line's size does not matter. Apple cores need no `dc cvau`, nor does any
 /// with CTR_EL0.IDC, but macOS does not let a program read that register.
