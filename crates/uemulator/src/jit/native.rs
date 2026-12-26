@@ -16,6 +16,8 @@ use super::blocks::{
     PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG, decode_block, jump_cache_hash,
 };
 use super::helpers;
+#[cfg(host_mmu)]
+use super::host_mmu::{self, FaultSite, HostMemory, HostMmu, biased, unbiased};
 use super::persist::{self, PersistentCache};
 use super::reloc::Reloc;
 use crate::cpu::Cpu;
@@ -23,7 +25,7 @@ use crate::cpu::USER_CPL;
 use crate::cpu::decode::Insn;
 use crate::cpu::exception::Exception;
 use crate::cpu::mem::AccessKind;
-use crate::cpu::modes::{JitMode, SHADOW_STACK_CODE_TAG};
+use crate::cpu::modes::{HOST_MMU_CODE_TAG, JitMode, SHADOW_STACK_CODE_TAG};
 use crate::ram::CodePages;
 use crate::sys::{ExecMem, WordPatches};
 
@@ -36,7 +38,7 @@ use crate::sys::{ExecMem, WordPatches};
 /// first boot runs ~2.6M distinct blocks of ~1 KiB in five minutes, and when a full buffer
 /// threw everything away instead, three quarters of its translations were of blocks a flush had
 /// just dropped (`docs/plans/44-windows-11.md`).
-const SEGMENT_SIZE: usize = 96 << 20;
+pub(crate) const SEGMENT_SIZE: usize = 96 << 20;
 const SEGMENT_COUNT: usize = 5;
 const CODE_SIZE: usize = SEGMENT_SIZE * SEGMENT_COUNT;
 /// Free space required before translating a block; below it the whole cache is flushed. Assumed to
@@ -120,7 +122,8 @@ const _: () = assert!(size_of::<ReturnEntry>() == 16);
 /// entered through. That holds only while the guest may still use that translation, so there is a
 /// ring per TLB half, and whatever makes the guest's translations go away takes the entries with
 /// them (`Cpu::forget_returns`). A landing also goes on to blocks of its own block's code tag
-/// without a lookup. `SHADOW_STACK_CODE_TAG` has rings of its own; every other bit of the tag, and
+/// without a lookup. `SHADOW_STACK_CODE_TAG` and `HOST_MMU_CODE_TAG` have rings of their own (the
+/// latter's landings are addresses in the VM, `host_mmu::biased`); every other bit of the tag, and
 /// the vCPU, is in `made_for`, and a change of it empties them all (`Cpu::set_code_tag`): the mode
 /// and the exception masks seldom change, and time-shared vCPUs hand one `Jit` around
 /// (`Cpu::swap_shared`) but not their page tables.
@@ -145,19 +148,42 @@ struct ReturnsMadeFor {
 }
 
 /// The bits of a code tag that pick a ring (`Cpu::set_code_tag`).
-const RING_CODE_TAGS: u64 = SHADOW_STACK_CODE_TAG;
-const RETURN_RINGS: usize = 4;
+const RING_CODE_TAGS: u64 = SHADOW_STACK_CODE_TAG | HOST_MMU_CODE_TAG;
+const RETURN_RINGS: usize = 1 << RETURN_RING_BITS;
+const RETURN_RING_BITS: usize = if cfg!(host_mmu) { 3 } else { 2 };
 const RETURN_RING_USER: usize = 1 << 0;
 const RETURN_RING_SHADOW_STACK: usize = 1 << 1;
+#[cfg(host_mmu)]
+const RETURN_RING_DIRECT: usize = 1 << 2;
+
+/// The chain stub as each tier's rings hold it.
+#[derive(Clone, Copy)]
+struct ChainStubs {
+    soft: u64,
+    #[cfg(host_mmu)]
+    direct: u64,
+}
+
+impl ChainStubs {
+    fn for_ring(self, ring: usize) -> u64 {
+        #[cfg(host_mmu)]
+        if ring & RETURN_RING_DIRECT != 0 {
+            return self.direct;
+        }
+        let _ = ring;
+        self.soft
+    }
+}
 
 impl ReturnRings {
-    fn new(chain_stub: u64) -> ReturnRings {
-        let empty = ReturnEntry {
-            rip: 0,
-            landing: chain_stub,
-        };
+    fn new(chain_stubs: ChainStubs) -> ReturnRings {
         ReturnRings {
-            rings: Box::new([[empty; RETURN_RING_ENTRIES]; RETURN_RINGS]),
+            rings: Box::new(core::array::from_fn(|ring| {
+                [ReturnEntry {
+                    rip: 0,
+                    landing: chain_stubs.for_ring(ring),
+                }; RETURN_RING_ENTRIES]
+            })),
             selected: 0,
             used: 0,
             made_for: ReturnsMadeFor::default(),
@@ -173,7 +199,7 @@ impl ReturnRings {
 
     /// Points the entries `gone` picks by rip at the chain stub, which is right for whatever rip
     /// a ret brings.
-    fn forget(&mut self, chain_stub: u64, gone: impl Fn(u64) -> bool) {
+    fn forget(&mut self, chain_stubs: ChainStubs, gone: impl Fn(u64) -> bool) {
         for (index, ring) in self.rings.iter_mut().enumerate() {
             if self.used & 1 << index == 0 {
                 continue;
@@ -182,15 +208,15 @@ impl ReturnRings {
                 if gone(entry.rip) {
                     *entry = ReturnEntry {
                         rip: 0,
-                        landing: chain_stub,
+                        landing: chain_stubs.for_ring(index),
                     };
                 }
             }
         }
     }
 
-    fn forget_all(&mut self, chain_stub: u64) {
-        self.forget(chain_stub, |_| true);
+    fn forget_all(&mut self, chain_stubs: ChainStubs) {
+        self.forget(chain_stubs, |_| true);
         self.used = 1 << self.selected;
     }
 }
@@ -340,6 +366,10 @@ pub(crate) struct Block {
     /// Generated code calls `helper_exec` with raw pointers into this slice, so it must outlive the
     /// code. Heap storage keeps the addresses stable when `blocks` reallocates.
     _insns: Box<[Insn]>,
+    /// `CompiledBlock::fault_sites`, offsets from `link_addr`. They stay when the block is
+    /// invalidated, since it may still be running, and go with its code.
+    #[cfg(host_mmu)]
+    fault_sites: Box<[FaultSite]>,
 }
 
 /// A vCPU's handle on the code cache. The cache itself (`SharedJit`: code buffer, block table,
@@ -373,6 +403,23 @@ pub(crate) struct Jit {
     scratch: arch::Scratch,
 }
 
+/// `SharedJit::direct`.
+#[cfg(host_mmu)]
+struct DirectSegment {
+    addrs: arch::Addrs,
+    /// Host address of the prologue, which starts with the trampoline, and what in it may fault.
+    prologue: u64,
+    fault_sites: Vec<FaultSite>,
+}
+
+/// The slow path for the instruction `offset` bytes into code whose sites are `sites`.
+#[cfg(host_mmu)]
+fn recovery_at(sites: &[FaultSite], offset: u64) -> Option<u32> {
+    let after = sites.partition_point(|site| site.start as u64 <= offset);
+    let site = &sites[after.checked_sub(1)?];
+    (offset < site.end as u64).then_some(site.recovery)
+}
+
 /// What every handle shares. Blocks and links are added and patched under `state`; the chain
 /// stubs and direct links read them without it.
 struct SharedJit {
@@ -381,6 +428,9 @@ struct SharedJit {
     enter_trampoline: u64,
     /// The addresses each segment's blocks are compiled against (its own prologue copy).
     segment_addrs: Vec<arch::Addrs>,
+    /// The direct tier's prologue copy in each segment, for the blocks tagged `HOST_MMU_CODE_TAG`.
+    #[cfg(host_mmu)]
+    direct: Vec<DirectSegment>,
     /// Per segment, the addresses a block's relocations may name (`arch::relocation_symbols`).
     segment_symbols: Vec<Vec<u64>>,
     /// Offset of the first block, just past the prologue. A flush rewinds to here.
@@ -589,6 +639,24 @@ impl SharedJit {
         }
     }
 
+    fn chain_stubs(&self) -> ChainStubs {
+        ChainStubs {
+            soft: self.segment_addrs[0].chain,
+            #[cfg(host_mmu)]
+            direct: biased(self.direct[0].addrs.chain),
+        }
+    }
+
+    /// The prologue addresses to compile a block with code tag `tag` against in `segment`.
+    fn addrs(&self, segment: usize, tag: u64) -> &arch::Addrs {
+        #[cfg(host_mmu)]
+        if tag & HOST_MMU_CODE_TAG != 0 {
+            return &self.direct[segment].addrs;
+        }
+        let _ = tag;
+        &self.segment_addrs[segment]
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         // A panic while the lock was held left a consistent table (every step either completes or
         // is not visible), and the vCPU that panicked is gone: carry on.
@@ -658,6 +726,10 @@ impl State {
             gone[index as usize] = true;
             shared.valid[index as usize].store(0, Ordering::Release);
             let block = &mut self.blocks[index as usize];
+            #[cfg(host_mmu)]
+            {
+                block.fault_sites = Box::new([]);
+            }
             let key = block.key;
             // Its code is gone, so nothing can call `helper_exec` with these any more.
             block._insns = Box::new([]);
@@ -806,12 +878,27 @@ impl Jit {
         };
         let mut segment_addrs = Vec::with_capacity(SEGMENT_COUNT);
         let mut segment_symbols = Vec::with_capacity(SEGMENT_COUNT);
+        #[cfg(host_mmu)]
+        let mut direct = Vec::with_capacity(SEGMENT_COUNT);
         let mut blocks_start = 0;
         for segment in 0..SEGMENT_COUNT {
             let segment_offset = segment * SEGMENT_SIZE;
             let prologue = arch::prologue(base + segment_offset as u64);
             exec_mem.write_bytes(segment_offset, &prologue.code);
-            blocks_start = (prologue.code.len() + HEADER_ALIGN - 1) & !(HEADER_ALIGN - 1);
+            let align = |length: usize| (length + HEADER_ALIGN - 1) & !(HEADER_ALIGN - 1);
+            blocks_start = align(prologue.code.len());
+            #[cfg(host_mmu)]
+            {
+                let offset = segment_offset + blocks_start;
+                let prologue = arch::direct_prologue(base + offset as u64);
+                exec_mem.write_bytes(offset, &prologue.code);
+                blocks_start = align(blocks_start + prologue.code.len());
+                direct.push(DirectSegment {
+                    addrs: arch::direct_addrs(&prologue, chaining),
+                    prologue: base + offset as u64,
+                    fault_sites: prologue.fault_sites,
+                });
+            }
             let addrs = arch::addrs(&prologue, chaining);
             segment_symbols.push(arch::relocation_symbols(&addrs));
             segment_addrs.push(addrs);
@@ -820,6 +907,8 @@ impl Jit {
             exec_mem,
             enter_trampoline: base,
             segment_addrs,
+            #[cfg(host_mmu)]
+            direct,
             segment_symbols,
             blocks_start,
             valid,
@@ -865,7 +954,7 @@ impl Jit {
             guest_bytes: Vec::new(),
             decoded: Decoded::default(),
             scratch: Default::default(),
-            returns: ReturnRings::new(shared.segment_addrs[0].chain),
+            returns: ReturnRings::new(shared.chain_stubs()),
             shared,
             jump_cache: vec![JumpEntry::default(); 1 << JUMP_CACHE_BITS].into_boxed_slice(),
         }
@@ -873,15 +962,14 @@ impl Jit {
 
     /// Empties the return rings (`ReturnRings`).
     pub fn forget_returns(&mut self) {
-        self.returns.forget_all(self.shared.segment_addrs[0].chain);
+        self.returns.forget_all(self.shared.chain_stubs());
     }
 
     /// Empties the return rings of the rips that agree with `linear` above the low `shift` bits.
     pub fn forget_returns_near(&mut self, linear: u64, shift: u32) {
-        self.returns
-            .forget(self.shared.segment_addrs[0].chain, |rip| {
-                rip >> shift == linear >> shift
-            });
+        self.returns.forget(self.shared.chain_stubs(), |rip| {
+            rip >> shift == linear >> shift
+        });
     }
 
     /// Another vCPU's handle on the same cache: its blocks, its links, its invalidations; a jump
@@ -953,6 +1041,51 @@ impl Jit {
 
     pub fn enter_trampoline(&self) -> u64 {
         self.shared.enter_trampoline
+    }
+
+    /// The direct tier's trampoline, for `HostMmu::run`.
+    #[cfg(host_mmu)]
+    fn direct_trampoline(&self) -> u64 {
+        self.shared.direct[0].prologue
+    }
+
+    /// Where the direct code at host address `pc`, whose guest access faulted in the VM, has its
+    /// slow path. `None` for any other code: such a fault is a bug in the emulator.
+    #[cfg(host_mmu)]
+    pub fn recovery_for(&self, pc: u64) -> Option<u64> {
+        let shared = &*self.shared;
+        let offset = pc.checked_sub(shared.exec_mem.base())? as usize;
+        if offset >= CODE_SIZE {
+            return None;
+        }
+        let segment = offset / SEGMENT_SIZE;
+        if offset % SEGMENT_SIZE < shared.blocks_start {
+            let direct = &shared.direct[segment];
+            let recovery = recovery_at(&direct.fault_sites, pc.checked_sub(direct.prologue)?)?;
+            return Some(direct.prologue + recovery as u64);
+        }
+        let state = shared.lock();
+        // A segment fills upwards, so its blocks are in the order of their addresses.
+        let blocks = &state.segment_blocks[segment];
+        let after = blocks.partition_point(|&index| state.blocks[index as usize].link_addr <= pc);
+        let block = &state.blocks[blocks[after.checked_sub(1)?] as usize];
+        let recovery = recovery_at(&block.fault_sites, pc - block.link_addr)?;
+        Some(block.link_addr + recovery as u64)
+    }
+
+    /// The host memory direct code uses, for `HostMmu::set_regions`, but for the `Cpu`'s own.
+    #[cfg(host_mmu)]
+    pub(crate) fn vm_regions(&self) -> [(HostMemory, u64, u64); 4] {
+        fn whole<T>(memory: HostMemory, items: &[T]) -> (HostMemory, u64, u64) {
+            (memory, items.as_ptr() as u64, size_of_val(items) as u64)
+        }
+        let shared = &*self.shared;
+        [
+            (HostMemory::Code, shared.exec_mem.base(), CODE_SIZE as u64),
+            whole(HostMemory::JumpCache, &self.jump_cache),
+            whole(HostMemory::Valid, &shared.valid),
+            whole(HostMemory::Returns, &self.returns.rings[..]),
+        ]
     }
 
     /// What the trampoline is given so the chain stub can find this handle's jump cache.
@@ -1119,7 +1252,7 @@ impl Jit {
             && slot.phys_addr == phys_addr
             && self.shared.valid[slot.block as usize].load(Ordering::Relaxed) != 0
         {
-            return Some(slot.code_addr);
+            return Some(from_jump_cache(slot.code_addr));
         }
         let mut state = self.shared.lock();
         let index = *state.block_map.get(&(phys_addr, NO_SECOND_PAGE))?;
@@ -1128,12 +1261,7 @@ impl Jit {
         // Another vCPU may have written this block (or this handle just linked into it).
         Self::barrier_if_foreign(&mut self.synced_writes, &mut state);
         drop(state);
-        self.jump_cache[jump_cache_hash(rip)] = JumpEntry {
-            rip,
-            phys_addr,
-            code_addr,
-            block: index as u64,
-        };
+        self.fill_jump_cache(rip, phys_addr, NO_SECOND_PAGE, code_addr, index);
         Some(code_addr)
     }
 
@@ -1183,7 +1311,7 @@ impl Jit {
         if slot.phys_addr != phys_addr | STRADDLER_TAG || slot.rip != rip {
             return None;
         }
-        let (code_addr, block) = (slot.code_addr, slot.block);
+        let (code_addr, block) = (from_jump_cache(slot.code_addr), slot.block);
         let index = block & SLOT_BLOCK_MASK;
         if self.shared.valid[index as usize].load(Ordering::Relaxed) == 0 {
             return None;
@@ -1425,7 +1553,7 @@ impl Jit {
             None => {
                 let compiled = arch::compile_block(
                     code_addr,
-                    &shared.segment_addrs[segment],
+                    shared.addrs(segment, tag),
                     &insns,
                     insn_rips,
                     end_rip,
@@ -1463,7 +1591,7 @@ impl Jit {
                         .collect::<Vec<_>>(),
                 );
                 #[cfg(test)]
-                if !crosses_page {
+                if !crosses_page && tag & HOST_MMU_CODE_TAG == 0 {
                     check_relocations(
                         &shared,
                         segment,
@@ -1477,6 +1605,17 @@ impl Jit {
                         record(),
                     );
                 }
+                #[cfg(all(test, host_mmu, target_arch = "x86_64"))]
+                check_direct(
+                    &shared,
+                    segment,
+                    code_addr,
+                    &insns,
+                    insn_rips,
+                    end_rip,
+                    (ordered, exclusive_loops, shadow_stack, host_float),
+                    resolve,
+                );
                 if let Some(cache) = &persistent {
                     cache.record(record());
                 }
@@ -1500,6 +1639,8 @@ impl Jit {
             link_addr,
             overwrites_flags: super::helpers::flags_dead_before(&insns),
             _insns: insns,
+            #[cfg(host_mmu)]
+            fault_sites: core::mem::take(&mut compiled.fault_sites).into(),
         };
         let index = match state.free_blocks.pop() {
             Some(index) => {
@@ -1623,6 +1764,13 @@ impl Jit {
         code_addr: u64,
         index: u32,
     ) {
+        // The chain stub jumps to it as it is, a direct block's inside the VM.
+        #[cfg(host_mmu)]
+        let code_addr = if phys_addr & HOST_MMU_CODE_TAG != 0 {
+            biased(code_addr)
+        } else {
+            code_addr
+        };
         self.jump_cache[jump_cache_hash(rip)] = if second_page == NO_SECOND_PAGE {
             JumpEntry {
                 rip,
@@ -1670,6 +1818,13 @@ impl Jit {
         });
         self.sync();
     }
+}
+
+/// The host address of a block's entry in the jump cache (`Jit::fill_jump_cache`).
+fn from_jump_cache(code_addr: u64) -> u64 {
+    #[cfg(host_mmu)]
+    let code_addr = unbiased(code_addr);
+    code_addr
 }
 
 /// Test builds check every translation's relocations (`jit/reloc.rs`): the block is compiled
@@ -1740,6 +1895,43 @@ fn check_relocations(
     assert_eq!(relocated.links.len(), expected.links.len());
 }
 
+/// Test builds compile every block for the direct tier too, whatever it runs on, and prove that the
+/// guest cannot get at the library's memory with it (`emit_x64::direct_check`).
+#[cfg(all(test, host_mmu, target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+fn check_direct(
+    shared: &SharedJit,
+    segment: usize,
+    code_addr: u64,
+    insns: &[Insn],
+    insn_rips: &[u64],
+    end_rip: u64,
+    (ordered, exclusive_loops, shadow_stack, host_float): (bool, bool, bool, bool),
+    resolve: ResolveTarget,
+) {
+    let addrs = &shared.direct[segment].addrs;
+    let compiled = arch::compile_block(
+        code_addr,
+        addrs,
+        insns,
+        insn_rips,
+        end_rip,
+        ordered,
+        exclusive_loops,
+        shadow_stack,
+        host_float,
+        resolve,
+        &mut Default::default(),
+    );
+    let block = super::emit_x64::direct_check::Block {
+        addr: code_addr,
+        compiled: &compiled,
+        insns,
+        addrs,
+    };
+    super::emit_x64::direct_check::check(&block);
+}
+
 impl Cpu {
     /// Makes `tag` (`Cpu::code_tag`) the one whose blocks the chain stub looks for, and selects
     /// the return ring for them and the privilege level: call it whenever either changed, and
@@ -1762,7 +1954,16 @@ impl Cpu {
             if tag & SHADOW_STACK_CODE_TAG != 0 {
                 ring |= RETURN_RING_SHADOW_STACK;
             }
+            #[cfg(host_mmu)]
+            if tag & HOST_MMU_CODE_TAG != 0 {
+                ring |= RETURN_RING_DIRECT;
+            }
             self.return_ring = jit.returns.select(ring);
+        }
+        #[cfg(host_mmu)]
+        if tag & HOST_MMU_CODE_TAG != 0 {
+            self.return_ring = biased(self.return_ring);
+            self.host_mmu_follow_cpl();
         }
         self.jit_code_tag = tag;
     }
@@ -1789,6 +1990,8 @@ impl Cpu {
         // Linear and physical addresses are the same thing as `rip` only in flat code, which is
         // all the JIT compiles (`Cpu::jit_mode`; the run loop asked `uses_jit`).
         let tag = self.code_tag();
+        #[cfg(host_mmu)]
+        let tag = self.prepare_tier(tag);
         let phys_addr = self.translate(rip, AccessKind::Exec, false)? | tag;
         self.set_code_tag(tag);
         // `translate` needs `&mut Cpu`, hence the take. The Jit is put back before the block runs
@@ -1805,6 +2008,8 @@ impl Cpu {
             Some(code) => Ok(code),
             None => jit.translate(self, rip, phys_addr),
         };
+        #[cfg(host_mmu)]
+        let direct = (tag & HOST_MMU_CODE_TAG != 0).then(|| jit.direct_trampoline());
         let enter = jit.enter_trampoline();
         let (jump_cache, valid) = (jit.jump_cache_base(), jit.valid_base());
         self.jit = Some(jit);
@@ -1816,7 +2021,25 @@ impl Cpu {
         let run_block: extern "C" fn(*mut Cpu, u64, u64, u64) -> u64 =
             unsafe { core::mem::transmute(enter as usize) };
         super::transitions::count(self, super::transitions::Transition::RunLoopEntry);
+        #[cfg(host_mmu)]
+        let (cr3, icount) = (self.cr3, self.icount);
         self.in_generated_code = true;
+        #[cfg(host_mmu)]
+        let exit_code = match direct {
+            Some(trampoline) => {
+                let entry = host_mmu::Entry {
+                    trampoline,
+                    code,
+                    jump_cache,
+                    valid,
+                };
+                // `prepare_tier` made the VM and set its regions, and `self` is not used until it
+                // returns.
+                unsafe { HostMmu::run(self as *mut Cpu, &entry) }
+            }
+            None => run_block(self as *mut Cpu, code, jump_cache, valid),
+        };
+        #[cfg(not(host_mmu))]
         let exit_code = run_block(self as *mut Cpu, code, jump_cache, valid);
         self.in_generated_code = false;
         helpers::check_host_float_mode(self);
@@ -1831,7 +2054,7 @@ impl Cpu {
         // jump inside a block took what it skipped off it, and this adds the whole block. The sum
         // is right. `prepaid_icount` is the index of an instruction that ran, so never more than
         // what is counted here.
-        match exit_code & helpers::EXIT_STATUS_MASK {
+        let result = match exit_code & helpers::EXIT_STATUS_MASK {
             helpers::STATUS_EXCEPTION => {
                 self.icount = self.icount.wrapping_add(done - prepaid_icount);
                 let exception = self.pending.take().expect("pending exception");
@@ -1843,7 +2066,12 @@ impl Cpu {
                     .wrapping_add(done.saturating_sub(1) - prepaid_icount);
                 Ok(())
             }
+        };
+        #[cfg(host_mmu)]
+        if direct.is_some() {
+            self.count_direct_run(cr3, icount);
         }
+        result
     }
 }
 

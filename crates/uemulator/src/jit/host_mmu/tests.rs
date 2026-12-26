@@ -9,8 +9,7 @@ pub(crate) fn vm_or_skip() -> Option<HostMmu> {
     match HostMmu::new() {
         Ok(vm) => Some(vm),
         Err(Unavailable(why)) => {
-            let required = std::env::var("UEMULATOR_TEST_REQUIRE_HOST_MMU").as_deref() == Ok("1");
-            assert!(!required, "no host MMU: {why}");
+            crate::testkit::missing_host_mmu(&why);
             eprintln!("skipped, no host MMU: {why}");
             None
         }
@@ -58,6 +57,8 @@ fn the_same_fault_again_and_again_takes_the_slow_path() {
 #[cfg(target_arch = "x86_64")]
 mod x64 {
     use super::*;
+    // `x64` has one too.
+    use crate::jit::host_mmu::Fault;
     use crate::jit::x64::*;
 
     const PAGE: usize = PAGE_BYTES as usize;
@@ -235,7 +236,7 @@ mod x64 {
             let Ok(Ring::Fault(fault)) = vm.next_ring() else {
                 panic!("no fault");
             };
-            let expected = Fault {
+            let expected = super::Fault {
                 pc: access,
                 address: None,
                 write: false,
@@ -247,6 +248,10 @@ mod x64 {
         }
     }
 }
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[path = "run_tests.rs"]
+mod run;
 
 #[test]
 fn pieces_are_rounded_out_and_merged_with_the_rights_of_both() {

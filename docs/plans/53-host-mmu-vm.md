@@ -26,7 +26,7 @@ Guest linear addresses below 2^47 (user addresses) are themselves. The library's
 
 - The check is what isolates the guest from the emulator. Leaving it out of one lowering is a guest-to-host escape.
 - With bit 63 clear, an address is a user address or not canonical, which faults (#GP on x86, a translation fault on arm64) and takes the slow path too.
-- No mapping lies in the first or last 2 GiB of the upper half (`BIAS_GUARD`), so a check of a base register covers `base + disp32` as well.
+- No mapping lies in the last 2 GiB of the upper half (`BIAS_GUARD`), where a small base and a negative displacement lead, so a check of a base register covers `base + disp32` as well. A large base and a positive displacement lead just past 2^63, which is not canonical and far below the biased half.
 - User accesses in the guest's upper half do not exist. In mode `On`, kernel accesses there take the slow path.
 
 Code addresses that generated code loads and jumps to (jump cache entries, return ring landings) are biased when stored for the direct tier. Addresses it only compares or passes to Rust are not.
@@ -78,3 +78,9 @@ A thread can have one vCPU, so with `--smp timeshare` only the first emulated vC
 | `jit/host_mmu/{kvm,whp,hvf}*.rs` | the platforms |
 | `cpu/host_mmu.rs` | the hooks in `Cpu` |
 | `jit/emit_x64.rs`, `jit/emit.rs`, `jit/arch_*.rs` | the direct tier's lowering and prologue |
+
+## Testing it
+
+- `UEMULATOR_TEST_HOST_MMU=on` runs the library's JIT tests in the VM wherever they can (`testkit::test_host_mmu_mode`). The tests of the VM itself (filter `host_mmu`) always try to make one.
+- Without a hypervisor they are skipped with a line that says why; `UEMULATOR_TEST_REQUIRE_HOST_MMU=1` makes that a failure, for CI.
+- `hack/host-mmu/kvm-rig.sh x86_64|aarch64 PROGRAM ARGS...` runs a static test binary under nested KVM in an emulated guest, on Linux hosts without `/dev/kvm`: for example `RIG_ENV="UEMULATOR_TEST_REQUIRE_HOST_MMU=1" hack/host-mmu/kvm-rig.sh x86_64 TEST_BINARY --test-threads=2 host_mmu`. It says whether the code is right, never how fast it is.

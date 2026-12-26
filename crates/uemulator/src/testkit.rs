@@ -16,7 +16,8 @@ use crate::console::ConsoleHandle;
 use crate::cpu::Cpu;
 use crate::cpu::exception::Exception;
 use crate::dev::DevConfig;
-use crate::machine::{ClockMode, EmulatedMachine, ExitReason, JitMode, MachineConfig};
+use crate::machine::{ClockMode, EmulatedMachine, ExitReason, HostMmuMode, JitMode, MachineConfig};
+use crate::ram::GuestRam;
 
 pub(crate) const RAX: usize = 0;
 pub(crate) const RCX: usize = 1;
@@ -163,7 +164,7 @@ impl Harness {
     }
 
     pub fn with_devices(code: &[u8], devices: DevConfig) -> Self {
-        let mut ram = vec![0u8; HARNESS_RAM_BYTES];
+        let mut ram = harness_ram();
         let state: BootState =
             boot::load(&mut ram, &fake_bzimage(code), None, "").expect("fake kernel must load");
         let console = ConsoleHandle::default();
@@ -212,7 +213,7 @@ impl Harness {
     /// interpreted.
     pub fn enable_jit(&mut self) -> bool {
         self._jit_turn = Some(crate::jit::serialize_jit_tests());
-        self.cpu.jit = crate::jit::Jit::new(true).map(Box::new);
+        give_jit(&mut self.cpu);
         self.cpu.jit.is_some()
     }
 
@@ -424,6 +425,9 @@ pub(crate) struct MachineRun {
     pub exit: ExitReason,
     /// The persistent translation cache's counters, with `MachineConfig::jit_cache`.
     pub jit_cache: Option<crate::JitCacheStats>,
+    /// How often its vCPUs entered the host MMU's VM.
+    #[cfg(host_mmu)]
+    pub host_mmu_runs: u64,
 }
 
 impl MachineRun {
@@ -482,6 +486,8 @@ pub(crate) fn run_machine(
         console_output,
         exit,
         jit_cache: machine.jit_cache().map(|cache| cache.stats()),
+        #[cfg(host_mmu)]
+        host_mmu_runs: machine.host_mmu_runs(),
     }
 }
 
@@ -520,6 +526,40 @@ pub(crate) fn run_smp(code: &[u8], cpus: usize, jit: bool, setup: impl FnOnce(&m
     run_smp_with(code, cpus, jit, setup, |_| {})
 }
 
+/// Zeroed RAM for a small guest. It starts a host page, as a machine's does, so that the host MMU
+/// can map it.
+pub(crate) fn harness_ram() -> GuestRam {
+    GuestRam::zeroed(HARNESS_RAM_BYTES).expect("memory for a test guest")
+}
+
+/// The JIT for a vCPU that a test makes by itself, in the mode of `test_host_mmu_mode`.
+pub(crate) fn give_jit(cpu: &mut Cpu) {
+    cpu.jit = crate::jit::Jit::new(true).map(Box::new);
+    #[cfg(host_mmu)]
+    {
+        cpu.host_mmu_policy =
+            crate::jit::host_mmu::Policy::new(test_host_mmu_mode(), Default::default());
+    }
+}
+
+/// `UEMULATOR_TEST_HOST_MMU=on` runs what the tests run on the JIT in the VM wherever it can
+/// (`docs/plans/53-host-mmu-vm.md`), the whole differential corpus with it. Without it the tests
+/// never touch the hypervisor.
+pub(crate) fn test_host_mmu_mode() -> HostMmuMode {
+    if std::env::var_os("UEMULATOR_TEST_HOST_MMU").is_some_and(|value| value == "on") {
+        HostMmuMode::On
+    } else {
+        HostMmuMode::Off
+    }
+}
+
+/// With `UEMULATOR_TEST_REQUIRE_HOST_MMU=1` a VM that cannot be had fails the test: else the tests
+/// that are there for the direct tier would pass on the soft one.
+pub(crate) fn missing_host_mmu(why: &str) {
+    let required = std::env::var("UEMULATOR_TEST_REQUIRE_HOST_MMU").as_deref() == Ok("1");
+    assert!(!required, "no host MMU: {why}");
+}
+
 /// `run_smp` with `run_threads_with`'s `prepare`.
 pub(crate) fn run_smp_with(
     code: &[u8],
@@ -528,7 +568,7 @@ pub(crate) fn run_smp_with(
     setup: impl FnOnce(&mut Cpu),
     prepare: impl FnOnce(&mut [Cpu]),
 ) -> SmpRun {
-    let mut ram = vec![0u8; HARNESS_RAM_BYTES];
+    let mut ram = harness_ram();
     let state: BootState =
         boot::load(&mut ram, &fake_bzimage(code), None, "").expect("fake kernel must load");
     let stop = Arc::new(AtomicBool::new(false));
@@ -546,7 +586,7 @@ pub(crate) fn run_smp_with(
     cpu.gpr[RSP] = STACK_TOP;
     let jit_turn = jit.then(crate::jit::serialize_jit_tests);
     if jit {
-        cpu.jit = crate::jit::Jit::new(true).map(Box::new);
+        give_jit(&mut cpu);
     }
     setup(&mut cpu);
     let mut cpus = crate::cpu::smp::secondary_cpus(cpu);
@@ -623,7 +663,7 @@ pub(crate) fn run_threads_with(
     setup: impl FnOnce(&mut Cpu),
     prepare: impl FnOnce(&mut [Cpu]),
 ) -> ThreadRun {
-    let mut ram = vec![0u8; HARNESS_RAM_BYTES];
+    let mut ram = harness_ram();
     let state: BootState =
         boot::load(&mut ram, &fake_bzimage(code), None, "").expect("fake kernel must load");
     let stop = Arc::new(AtomicBool::new(false));
@@ -642,7 +682,7 @@ pub(crate) fn run_threads_with(
     cpu.wall_clock = Some(crate::cpu::WallClock::new(crate::cpu::std_host_clock()));
     let jit_turn = jit.then(crate::jit::serialize_jit_tests);
     if jit {
-        cpu.jit = crate::jit::Jit::new(true).map(Box::new);
+        give_jit(&mut cpu);
     }
     setup(&mut cpu);
     let finished = Arc::new(AtomicBool::new(false));
@@ -697,7 +737,7 @@ mod tests {
         let image = fake_bzimage(&ADD_SNIPPET);
         let header = SetupHeader::parse(&image).unwrap();
         assert!(header.relocatable);
-        let mut ram = vec![0u8; HARNESS_RAM_BYTES];
+        let mut ram = harness_ram();
         let state = boot::load(&mut ram, &image, None, "console=ttyS0").unwrap();
         assert_eq!(state.rip, CODE_BASE);
         assert_eq!(
