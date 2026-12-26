@@ -69,7 +69,7 @@ struct MachineDefinition {
     // jit-cache.bin for the next run, up to this many MiB. 0 is off (the toml's disable key; the
     // size stays nil, the CLI's default, unless the user picks one).
     var jitCacheMib = MachineDefinition.defaultJitCacheMib
-    var hostMmu = HostMmuChoice.auto
+    var hostMmu = HostMmuChoice.standard
     // A guest reset boots the machine again; off, it stops.
     var reboot = true
     var cmdline = ""
@@ -321,7 +321,7 @@ final class MachineStore: ObservableObject {
         } else if let size = table["jit_cache_size"] as? Int {
             definition.jitCacheMib = size
         }
-        definition.hostMmu = (table["host_mmu"] as? String).flatMap(HostMmuChoice.init(rawValue:)) ?? .auto
+        definition.hostMmu = (table["host_mmu"] as? String).flatMap(HostMmuChoice.init(rawValue:)) ?? .standard
         definition.reboot = !(table["no_reboot"] as? Bool ?? false)
         if let cmdline = table["cmdline"] as? String {
             definition.cmdline = cmdline
@@ -393,7 +393,7 @@ final class MachineStore: ObservableObject {
             // writes it, so a later change of the default reaches the machine.
             "disable_jit_persist": definition.jitCacheMib == 0 ? true : NSNull(),
             "jit_cache_size": jitCacheSizeValue(definition.jitCacheMib, name),
-            "host_mmu": definition.hostMmu == .auto ? NSNull() : definition.hostMmu.rawValue,
+            "host_mmu": definition.hostMmu == .standard ? NSNull() : definition.hostMmu.rawValue,
             "no_reboot": !definition.reboot,
             "cmdline": definition.replaceCmdline ? definition.cmdline : NSNull(),
             "append": definition.replaceCmdline ? NSNull() : optional(definition.cmdline),

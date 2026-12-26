@@ -43,9 +43,11 @@
 #define UA_DEFAULT_JIT_CACHE_MIB 128u
 
 // `ua_config.host_mmu`: machine.toml's `host_mmu`, the library's HostMmuMode.
-#define UA_HOST_MMU_AUTO 0u
+// DEFAULT, and any value not here, is OFF on Apple silicon and AUTO on Intel.
+#define UA_HOST_MMU_DEFAULT 0u
 #define UA_HOST_MMU_ON 1u
 #define UA_HOST_MMU_OFF 2u
+#define UA_HOST_MMU_AUTO 3u
 
 // `ua_config.firmware_kind`: the web build's FIRMWARE_* values.
 // The kernel is entered directly.

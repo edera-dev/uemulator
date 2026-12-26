@@ -180,8 +180,8 @@ jobs:
 
     - name: cargo nextest
       env:
-        # `on` for the JITs the tests make. REQUIRE fails the `jit::host_mmu` tests, which both
-        # jobs run, where the VM cannot be had, so a runner without KVM does not pass by testing
+        # `on` for the JITs the tests make. REQUIRE fails every test that asks for the VM
+        # where it cannot be had, so a runner without KVM does not pass by testing
         # the soft TLB again.
         UEMULATOR_TEST_HOST_MMU: "on"
         UEMULATOR_TEST_REQUIRE_HOST_MMU: "1"

@@ -152,7 +152,7 @@ A machine keeps its native JIT's compiled code in `jit-cache.bin` in its folder,
 
 ## Host MMU
 
-`53-host-mmu-vm.md`: the native engine's JIT runs its code in a Hypervisor.framework VM on macOS. `ua_config.host_mmu` (`UA_HOST_MMU_AUTO`, `_ON`, `_OFF`; any other value is auto) is appended to the struct, `machine.toml` has the CLI's `host_mmu`, written only when it is not `auto`, and Settings, Advanced has a "Host MMU" picker below "JIT Cache" on the Mac, for the native engine with the JIT on. iOS and the WebKit engine ignore it and keep what the file says.
+`53-host-mmu-vm.md`: the native engine's JIT runs its code in a Hypervisor.framework VM on macOS. `ua_config.host_mmu` (`UA_HOST_MMU_DEFAULT`, `_AUTO`, `_ON`, `_OFF`; the default is off on Apple silicon and auto on Intel) is appended to the struct, `machine.toml` has the CLI's `host_mmu`, written only when it is not the default, and Settings, Advanced has a "Host MMU" picker below "JIT Cache" on the Mac, for the native engine with the JIT on. iOS and the WebKit engine ignore it and keep what the file says.
 
 ## NVRAM on both engines (2026-11-16)
 

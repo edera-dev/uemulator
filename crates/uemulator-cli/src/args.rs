@@ -252,16 +252,26 @@ pub enum SmpArg {
 
 /// `--host-mmu MODE`: whether the JIT's code may run in a small VM whose page tables translate the
 /// guest's addresses (`docs/plans/53-host-mmu-vm.md`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HostMmuArg {
     /// For the guest code that gains from it, where this process may use the host's hypervisor
-    #[default]
     Auto,
     /// For all code that can run this way, which slows much of it down: tests and measurements
     On,
     /// Never: the JIT's code looks guest addresses up itself
     Off,
+}
+
+impl Default for HostMmuArg {
+    /// The library's own default, which is `off` on Apple silicon.
+    fn default() -> Self {
+        match uemulator::HostMmuMode::default() {
+            uemulator::HostMmuMode::Auto => Self::Auto,
+            uemulator::HostMmuMode::On => Self::On,
+            uemulator::HostMmuMode::Off => Self::Off,
+        }
+    }
 }
 
 impl HostMmuArg {
@@ -399,7 +409,7 @@ pub struct HardwareArgs {
     pub jit_cache_size: Option<usize>,
     /// Let the host's MMU translate guest addresses for the JIT's code, by running that code in a
     /// small VM (KVM, Hypervisor.framework, Windows Hypervisor Platform). A host without a
-    /// hypervisor this process may use runs as with off [default: auto]
+    /// hypervisor this process may use runs as with off [default: auto, off on Apple silicon]
     #[arg(long, value_enum, value_name = "MODE")]
     pub host_mmu: Option<HostMmuArg>,
     /// Leave out the virtio-rng device that feeds the guest's entropy pool from the host;
@@ -853,7 +863,7 @@ pub struct Settings {
     /// MiB; `None` is `uemulator::DEFAULT_JIT_CACHE_MIB`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jit_cache_size: Option<usize>,
-    /// `None` is `auto`.
+    /// `None` is the library's default: `auto`, or `off` on Apple silicon.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_mmu: Option<HostMmuArg>,
     pub disable_rng: bool,
@@ -1485,12 +1495,12 @@ mod tests {
     }
 
     #[test]
-    fn the_host_mmu_mode_survives_machine_toml_and_defaults_to_auto() {
+    fn the_host_mmu_mode_survives_machine_toml_and_defaults_to_the_librarys() {
         let old: Settings = toml::from_str("memory = 1024\n").unwrap();
         assert_eq!(old.host_mmu, None);
         assert_eq!(
             old.host_mmu.unwrap_or_default().library(),
-            uemulator::HostMmuMode::Auto,
+            uemulator::HostMmuMode::default(),
             "a machine.toml without the key"
         );
         assert!(

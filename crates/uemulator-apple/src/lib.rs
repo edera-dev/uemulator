@@ -65,10 +65,13 @@ const FIRMWARE_UEFI: u32 = 1;
 /// The library's BIOS boots the first disk (`MachineConfig::boot_disk`); no image.
 const FIRMWARE_BIOS: u32 = 2;
 
-// `ua_config.host_mmu`; mirrored in include/uemulator.h. Any other value is `HOST_MMU_AUTO`.
-const HOST_MMU_AUTO: u32 = 0;
+// `ua_config.host_mmu`; mirrored in include/uemulator.h. Any other value is
+// `HOST_MMU_DEFAULT`, which is zero so that a cleared struct does not turn the VM on where the
+// library leaves it off (Apple silicon).
+const HOST_MMU_DEFAULT: u32 = 0;
 const HOST_MMU_ON: u32 = 1;
 const HOST_MMU_OFF: u32 = 2;
+const HOST_MMU_AUTO: u32 = 3;
 
 /// Bytes in a MAC address.
 const MAC_BYTES: usize = 6;
@@ -217,7 +220,7 @@ fn host_mmu_mode(value: u32) -> HostMmuMode {
         HOST_MMU_AUTO => HostMmuMode::Auto,
         HOST_MMU_ON => HostMmuMode::On,
         HOST_MMU_OFF => HostMmuMode::Off,
-        _ => HostMmuMode::Auto,
+        _ => HostMmuMode::default(),
     }
 }
 
@@ -953,7 +956,7 @@ mod tests {
             resume_path: std::ptr::null(),
             jit_cache_path: std::ptr::null(),
             jit_cache_mib: 0,
-            host_mmu: HOST_MMU_AUTO,
+            host_mmu: HOST_MMU_DEFAULT,
         }
     }
 
@@ -1134,13 +1137,14 @@ mod tests {
     }
 
     #[test]
-    fn host_mmu_values_are_the_headers_and_anything_else_is_auto() {
+    fn host_mmu_values_are_the_headers_and_anything_else_is_the_default() {
         let kernel = waiting_kernel();
         for (value, mode) in [
+            (HOST_MMU_DEFAULT, HostMmuMode::default()),
             (HOST_MMU_AUTO, HostMmuMode::Auto),
             (HOST_MMU_ON, HostMmuMode::On),
             (HOST_MMU_OFF, HostMmuMode::Off),
-            (HOST_MMU_OFF + 1, HostMmuMode::Auto),
+            (HOST_MMU_AUTO + 1, HostMmuMode::default()),
         ] {
             let mut config = config(&kernel);
             config.host_mmu = value;

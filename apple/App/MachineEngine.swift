@@ -128,6 +128,13 @@ struct DiskImage {
 // (docs/plans/53-host-mmu-vm.md).
 enum HostMmuChoice: String {
     case auto, on, off
+
+    // The library's (`HostMmuMode::default`), for a machine.toml without the key.
+    #if arch(arm64)
+    static let standard = off
+    #else
+    static let standard = auto
+    #endif
 }
 
 struct MachineSettings {
@@ -144,7 +151,7 @@ struct MachineSettings {
     // The WebKit engine's (`jit-cache-wasm.bin`), under the same size.
     var webJitCache: URL?
     // Native engine only, and only on macOS does it change anything.
-    var hostMmu = HostMmuChoice.auto
+    var hostMmu = HostMmuChoice.standard
     // Where `suspend` writes the machine's snapshot, and one to resume from instead of booting
     // (deleted by the engine once the machine runs again: its disks then move on).
     var suspendTo: URL?
