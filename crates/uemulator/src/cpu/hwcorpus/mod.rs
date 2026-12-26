@@ -22,6 +22,8 @@ use crate::testkit::{CODE_BASE, HLT, Harness, SCRATCH, SCRATCH_BYTES, STACK_TOP,
 
 mod addressing;
 mod alu;
+mod approx;
+mod approx_forms;
 mod avx;
 mod avx512;
 mod bits;
@@ -32,6 +34,7 @@ mod faults;
 mod flow;
 mod hunt;
 mod lanes;
+mod litmus;
 mod mmx;
 mod moves;
 mod muldiv;
@@ -39,6 +42,7 @@ mod opcode_map;
 mod programs;
 mod programs32;
 mod shifts;
+mod smc;
 mod sse_fp;
 mod sse_int;
 mod state;
@@ -51,7 +55,10 @@ mod sweep_evex32;
 mod sweep_vex;
 mod sweep_vex32;
 mod system;
+mod tables;
 mod trace;
+mod undefined;
+mod undefined_state;
 mod x87;
 
 /// The bytes of scratch memory the seed fills; the rest of `SCRATCH_BYTES` starts zero.
@@ -66,8 +73,16 @@ const OVERRIDE_FCW: u8 = 18;
 /// How the case runs: absent, at CPL 0 on the harness's identity map; otherwise as the
 /// recorder's user process did (`environment`), in one of these modes.
 const OVERRIDE_MODE: u8 = 19;
+/// Not part of the starting state: the general register an instruction leaves undefined, and which
+/// of its bits, so that they are not compared.
+const OVERRIDE_UNDEFINED_REGISTER: u8 = 40;
+const OVERRIDE_UNDEFINED_BITS: u8 = 41;
+/// The general registers, a bit each, that hold what another processor may answer differently.
+const OVERRIDE_PROCESSOR_REGISTERS: u8 = 42;
 const MODE_USER64: u64 = 1;
 const MODE_COMPAT32: u64 = 2;
+/// Where the code is mapped a second time, in ring 3 (`environment::map_code_alias`).
+const OVERRIDE_CODE_ALIAS: u8 = 60;
 const MXCSR_RESET: u32 = 0x1f80;
 const FCW_RESET: u16 = 0x37f;
 const FSW_TOP_SHIFT: u16 = 11;
@@ -93,6 +108,7 @@ const MAX_INSN_BYTES: usize = 15;
 pub(crate) static CORPORA: &[&Corpus] = &[
     &addressing::CORPUS,
     &alu::CORPUS,
+    &approx_forms::CORPUS,
     &avx::CORPUS,
     &avx512::CORPUS,
     &bits::CORPUS,
@@ -107,6 +123,7 @@ pub(crate) static CORPORA: &[&Corpus] = &[
     &programs::CORPUS,
     &programs32::CORPUS,
     &shifts::CORPUS,
+    &smc::CORPUS,
     &sse_fp::CORPUS,
     &sse_int::CORPUS,
     &state::CORPUS,
@@ -119,6 +136,8 @@ pub(crate) static CORPORA: &[&Corpus] = &[
     &sweep_vex::CORPUS,
     &sweep_vex32::CORPUS,
     &system::CORPUS,
+    &undefined::CORPUS,
+    &undefined_state::CORPUS,
     &x87::CORPUS,
 ];
 
@@ -157,6 +176,22 @@ struct Case {
     overrides: Vec<(u8, u64)>,
     flags_mask: u64,
     expected: Expected,
+}
+
+impl Case {
+    /// The bits of general register `register` that the case leaves undefined, or to the processor.
+    fn undefined_bits(&self, register: usize) -> u64 {
+        let label = |key| self.overrides.iter().find(|label| label.0 == key);
+        if label(OVERRIDE_PROCESSOR_REGISTERS).is_some_and(|label| label.1 >> register & 1 != 0) {
+            return u64::MAX;
+        }
+        match label(OVERRIDE_UNDEFINED_REGISTER) {
+            Some(&(_, undefined)) if undefined == register as u64 => {
+                label(OVERRIDE_UNDEFINED_BITS).unwrap().1
+            }
+            _ => 0,
+        }
+    }
 }
 
 struct Expected {
@@ -455,6 +490,7 @@ struct State {
     mxcsr: u32,
     fcw: u16,
     mode: Option<u64>,
+    code_alias: Option<u64>,
     scratch: Vec<u8>,
 }
 
@@ -479,6 +515,7 @@ impl State {
         let mut mxcsr = MXCSR_RESET;
         let mut fcw = FCW_RESET;
         let mut mode = None;
+        let mut code_alias = None;
         for &(register, value) in overrides {
             match register {
                 0..16 => gpr[register as usize] = value,
@@ -486,6 +523,10 @@ impl State {
                 OVERRIDE_MXCSR => mxcsr = value as u32,
                 OVERRIDE_FCW => fcw = value as u16,
                 OVERRIDE_MODE => mode = Some(value),
+                OVERRIDE_UNDEFINED_REGISTER
+                | OVERRIDE_UNDEFINED_BITS
+                | OVERRIDE_PROCESSOR_REGISTERS => {}
+                OVERRIDE_CODE_ALIAS => code_alias = Some(value),
                 _ => panic!("unknown override {register}"),
             }
         }
@@ -497,6 +538,7 @@ impl State {
             mxcsr,
             fcw,
             mode,
+            code_alias,
             scratch,
         }
     }
@@ -754,6 +796,9 @@ impl Corpus {
             }
             Some(mode) => panic!("unknown mode {mode}"),
         }
+        if let Some(alias) = state.code_alias {
+            environment::map_code_alias(&mut h, alias);
+        }
         Some(h)
     }
 
@@ -853,7 +898,7 @@ impl Corpus {
         }
         for (i, name) in GPR_NAMES.iter().enumerate() {
             let want = expected.gpr[i].unwrap_or(state.gpr[i]);
-            if h.cpu.gpr[i] != want {
+            if (h.cpu.gpr[i] ^ want) & !case.undefined_bits(i) != 0 {
                 differences.push(format!(
                     "{name}: hardware {want:#018x}, emulator {:#018x}",
                     h.cpu.gpr[i]

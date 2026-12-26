@@ -87,6 +87,7 @@ macro_rules! census {
 census!(
     addressing,
     alu,
+    approx_forms,
     avx,
     avx512,
     bits,
@@ -101,6 +102,7 @@ census!(
     programs,
     programs32,
     shifts,
+    smc,
     sse_fp,
     sse_int,
     state,
@@ -113,5 +115,7 @@ census!(
     sweep_vex,
     sweep_vex32,
     system,
+    undefined,
+    undefined_state,
     x87,
 );

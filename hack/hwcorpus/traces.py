@@ -23,6 +23,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 import hwcorpus
+import provenance
 from hwcorpus import (BUILD, CODE_BASE, HERE, MODE_COMPAT32, MODE_USER64, OUT, OVERRIDE_MODE, REPO,
                       Rng, corpus_bytes, run_on_host, stop_of)
 from categories_misc import FSW_IGNORE_SHIFT
@@ -539,6 +540,8 @@ def main():
         first, last = (int(n) if n else None for n in options.cases.split(":"))
         sys.exit(full(options.full, first or 0, last, options.cap, options.seed,
                       options.test, recorder))
+    if not options.check:
+        provenance.claim([os.path.basename(DATA)])
     data = committed(recorder)
     if options.check:
         with open(DATA, "rb") as f:

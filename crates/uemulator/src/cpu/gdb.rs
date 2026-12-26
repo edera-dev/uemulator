@@ -61,9 +61,11 @@ const REG_ST0: usize = 24;
 const REG_FCTRL: usize = 32;
 const REG_FSTAT: usize = 33;
 const REG_FTAG: usize = 34;
-/// fiseg, fioff, foseg, fooff, fop: the last x87 instruction and operand, which this CPU does not
-/// track (they read as zero, as after `fninit`).
-const REG_FPU_POINTERS: usize = 35;
+/// The last x87 instruction and operand.
+const REG_FISEG: usize = 35;
+const REG_FIOFF: usize = 36;
+const REG_FOSEG: usize = 37;
+const REG_FOOFF: usize = 38;
 const REG_FOP: usize = 39;
 pub(crate) const REG_XMM0: usize = 40;
 const REG_MXCSR: usize = 56;
@@ -516,7 +518,11 @@ impl Cpu {
             REG_FCTRL => self.fcw as u128,
             REG_FSTAT => self.fsw as u128,
             REG_FTAG => self.full_tag_word() as u128,
-            REG_FPU_POINTERS..=REG_FOP => 0,
+            REG_FISEG => self.x87_pointers.instruction_selector as u128,
+            REG_FIOFF => self.x87_pointers.instruction as u32 as u128,
+            REG_FOSEG => self.x87_pointers.data_selector as u128,
+            REG_FOOFF => self.x87_pointers.data as u32 as u128,
+            REG_FOP => self.x87_pointers.opcode as u128,
             REG_XMM0..REG_MXCSR => self.xmm[register - REG_XMM0],
             REG_MXCSR => self.mxcsr as u128,
             REG_FS_BASE => self.seg[SEG_FS].base as u128,
