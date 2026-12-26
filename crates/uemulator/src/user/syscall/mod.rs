@@ -13,8 +13,6 @@ use super::errno::Errno;
 use super::file::{O_CREAT, O_TRUNC, O_WRONLY};
 use super::kernel::Kernel;
 use super::task::{Task, Wait};
-#[cfg(freestanding)]
-use crate::prelude::*;
 
 /// How a system call ends other than by returning a value.
 pub(crate) enum SyscallEnd {
