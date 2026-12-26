@@ -1,5 +1,8 @@
 //! The `Platform` of KVM.
 
+#[cfg(target_arch = "aarch64")]
+mod a64;
+
 use super::{Region, Unavailable, VcpuState};
 
 pub(crate) struct Platform {}

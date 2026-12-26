@@ -205,7 +205,7 @@ impl Tables {
         // region apart.
         let end = start.checked_add(length);
         let Some(end) = end.filter(|&end| {
-            is_biased(start) && end <= BIASED_END && biased(host + (length - 1)) == end - 1
+            start >= BIASED_START && end <= BIASED_END && biased(host + (length - 1)) == end - 1
         }) else {
             return Err(Unavailable(format!(
                 "host memory at {host:#x} has no place in the VM's half of the address space"
@@ -229,6 +229,18 @@ impl Tables {
             self.set(table, index, format::leaf(physical, rights, large));
             at += bytes;
         }
+        Ok(())
+    }
+
+    /// Maps one page of the biased half that is no memory of the host's
+    /// (`monitor::Doorbell::Store`).
+    #[cfg(target_arch = "aarch64")]
+    pub fn map_device(&mut self, address: u64, physical: u64) -> Result<(), Unavailable> {
+        assert!(is_biased(address) && (address | physical).is_multiple_of(PAGE_BYTES));
+        let table = self
+            .table_for(address, 0)
+            .ok_or_else(|| Unavailable("out of page tables".into()))?;
+        self.set(table, index_at(address, 0), format::device_page(physical));
         Ok(())
     }
 
@@ -444,6 +456,12 @@ impl Tables {
     }
 }
 
+/// Host memory is mapped from here on: from the start of the canonical upper half, and on arm64
+/// from `BIAS_GUARD` past it, which leaves `monitor::DOORBELL_ADDRESS` out.
+#[cfg(target_arch = "x86_64")]
+const BIASED_START: u64 = 0xffff_8000_0000_0000;
+#[cfg(target_arch = "aarch64")]
+const BIASED_START: u64 = 0xffff_0000_0000_0000 + BIAS_GUARD;
 /// Mappings of the biased half end here.
 const BIASED_END: u64 = BIAS_GUARD.wrapping_neg();
 

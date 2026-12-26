@@ -111,13 +111,7 @@ pub(super) fn set_state(vm: c_int, vcpu: c_int, state: &VcpuState) -> std::io::R
             address: &raw const value as u64,
         };
         // SAFETY: `register` names a live 64-bit value.
-        check(unsafe {
-            libc::ioctl(
-                vcpu,
-                KVM_SET_ONE_REG as _,
-                &register as *const OneRegister,
-            )
-        })?;
+        check(unsafe { libc::ioctl(vcpu, KVM_SET_ONE_REG as _, &register as *const OneRegister) })?;
     }
     Ok(())
 }

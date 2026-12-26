@@ -31,7 +31,7 @@ use kvm as platform;
 use whp as platform;
 
 pub(crate) use monitor::{VcpuState, emit_call};
-pub(crate) use policy::Policy;
+pub(crate) use policy::{MachineStatus, Policy};
 pub(crate) use tables::Tables;
 use tables::{PAGE_BYTES, Rights};
 
@@ -541,7 +541,7 @@ impl HostMmu {
         // included, may live across a call.
         let mmu = || -> &mut HostMmu {
             // SAFETY: the caller's, and every use below ends before the next call or use.
-            let mmu = unsafe { shim::host_mmu(cpu) };
+            let mmu = unsafe { (*cpu).host_mmu.as_deref_mut() };
             mmu.expect("the vCPU's VM went away while it ran")
         };
         let arguments = [cpu as u64, entry.code, entry.jump_cache, entry.valid];
@@ -562,7 +562,7 @@ impl HostMmu {
                     let recovery = unsafe { &(*cpu).jit }
                         .as_ref()
                         .filter(|_| fault.is_access)
-                        .and_then(|jit| shim::recovery_for(jit, unbiased(fault.pc)));
+                        .and_then(|jit| jit.recovery_for(unbiased(fault.pc)));
                     let Some(recovery) = recovery else {
                         panic!("generated code in the host MMU's VM: {}", mmu().describe());
                     };
@@ -572,7 +572,7 @@ impl HostMmu {
                         .filter(|_| mmu().may_retry(&fault));
                     let mapped = guest.is_some_and(|address| {
                         // SAFETY: as for `mmu`.
-                        shim::host_mmu_map(unsafe { &mut *cpu }, address, fault.write)
+                        unsafe { &mut *cpu }.host_mmu_map(address, fault.write)
                     });
                     mmu().finish_fault(&fault, (!mapped).then_some(biased(recovery)));
                 }
@@ -668,18 +668,4 @@ pub(crate) enum HostMemory {
     JumpCache,
     Valid,
     Returns,
-}
-
-/// Stand-ins for what `Cpu` and `Jit` will provide.
-mod shim {
-    use super::*;
-    pub unsafe fn host_mmu<'a>(_cpu: *mut Cpu) -> Option<&'a mut HostMmu> {
-        unimplemented!()
-    }
-    pub fn recovery_for(_jit: &crate::jit::Jit, _pc: u64) -> Option<u64> {
-        unimplemented!()
-    }
-    pub fn host_mmu_map(_cpu: &mut Cpu, _address: u64, _write: bool) -> bool {
-        unimplemented!()
-    }
 }

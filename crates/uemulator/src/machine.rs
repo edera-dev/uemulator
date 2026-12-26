@@ -1014,6 +1014,8 @@ impl StopHandle {
 
 /// Everything the vCPU thread owns once `start` moves it off the caller's thread.
 struct Vcpu {
+    #[cfg(host_mmu)]
+    host_mmu: (HostMmuMode, Arc<crate::jit::host_mmu::MachineStatus>),
     ram: GuestRam,
     boot: BootState,
     /// What the host poll hook receives: the first configured console.
@@ -1744,6 +1746,12 @@ impl Vcpu {
             if let Some(jit) = &cpu.jit {
                 jit.set_persistent_cache(self.jit_cache.clone());
             }
+            // Before the secondaries are made from it: their policies share its status.
+            #[cfg(host_mmu)]
+            {
+                let (mode, status) = &self.host_mmu;
+                cpu.host_mmu_policy = crate::jit::host_mmu::Policy::new(*mode, status.clone());
+            }
         }
         if self.debug {
             cpu.trace = Some(Default::default());
@@ -1901,6 +1909,8 @@ impl Vcpu {
             self.debug || matches!(reason, ExitReason::TripleFault | ExitReason::Internal(_)),
         ) {
             l(&format!("{vcpu_summary}{}", cpu.dump()));
+            #[cfg(host_mmu)]
+            l(&self.host_mmu.1.report(self.host_mmu.0));
         }
         #[cfg(not(freestanding))]
         {
@@ -1956,6 +1966,8 @@ pub struct EmulatedMachine {
     requests: Arc<HostRequests>,
     debugger: Option<Arc<crate::gdb::DebugLink>>,
     jit_cache: Option<Arc<crate::jit_cache::PersistentCache>>,
+    #[cfg(host_mmu)]
+    host_mmu: (HostMmuMode, Arc<crate::jit::host_mmu::MachineStatus>),
 }
 
 impl EmulatedMachine {
@@ -2417,8 +2429,17 @@ impl EmulatedMachine {
                 halt_at_start,
             )
         });
+        #[cfg(host_mmu)]
+        let host_mmu = (
+            cfg.host_mmu,
+            Arc::new(crate::jit::host_mmu::MachineStatus::default()),
+        );
         Ok(Self {
+            #[cfg(host_mmu)]
+            host_mmu: host_mmu.clone(),
             vcpu: Some(Vcpu {
+                #[cfg(host_mmu)]
+                host_mmu,
                 ram,
                 boot,
                 primary_console: consoles[0].clone(),
@@ -2467,6 +2488,15 @@ impl EmulatedMachine {
         self.jit_cache
             .clone()
             .map(|cache| crate::jit_cache::JitCacheHandle { cache })
+    }
+
+    /// A line for a log on the VM that translates guest addresses (`MachineConfig::host_mmu`):
+    /// the hypervisor, why it is not used or what ran in it so far. Its wording may change.
+    pub fn host_mmu_status(&self) -> String {
+        #[cfg(host_mmu)]
+        return self.host_mmu.1.report(self.host_mmu.0);
+        #[cfg(not(host_mmu))]
+        return "host MMU: not in this build".into();
     }
 
     /// The GDB stub, with `MachineConfig::gdb_stub`.
