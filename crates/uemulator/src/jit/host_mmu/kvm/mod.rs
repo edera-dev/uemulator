@@ -197,6 +197,11 @@ impl super::Platform for Platform {
     #[cfg(target_arch = "aarch64")]
     const DOORBELL: super::monitor::Doorbell = super::monitor::Doorbell::Store(DOORBELL_PHYSICAL);
 
+    fn map_granule() -> u64 {
+        // SAFETY: takes a number and touches no memory.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
+    }
+
     type Space = PhysicalSpace;
 
     fn space() -> Result<PhysicalSpace, Unavailable> {
