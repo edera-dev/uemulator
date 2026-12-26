@@ -202,13 +202,15 @@ impl Cpu {
     /// `BlockKey`), 0 if the JIT does not compile it: the mode's tag and, on the native backends,
     /// whether a shadow stack is in use, so near calls and returns there test nothing at run
     /// time (WebAssembly tests `Cpu::shadow_stack_on`), and whether MXCSR unmasks an exception
-    /// (`GUARDED_FLOAT_CODE_TAG`).
+    /// (`GUARDED_FLOAT_CODE_TAG`), and the tier (`HOST_MMU_CODE_TAG`).
     #[cfg_attr(
         not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))),
         allow(dead_code)
     )]
     pub(crate) fn code_tag(&self) -> u64 {
         let mode = self.jit_mode().map_or(0, JitMode::code_tag) | self.float_code_tag();
+        #[cfg(host_mmu)]
+        let mode = mode | self.host_mmu_code_tag();
         if cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) && self.shadow_stack_active()
         {
             mode | SHADOW_STACK_CODE_TAG

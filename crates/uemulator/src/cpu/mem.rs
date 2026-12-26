@@ -219,6 +219,32 @@ pub(crate) fn tlb_displaced_index(slot: usize) -> usize {
     tlb_data_index(slot) + TLB_DISPLACED_OFFSET / core::mem::size_of::<TlbEntry>()
 }
 
+/// The leaf entries of the guest's page tables around an address (`Cpu::accessed_leaves`).
+#[cfg(host_mmu)]
+pub(super) struct AccessedLeaves {
+    /// log2 of what one entry of `source` maps.
+    leaf_shift: u32,
+    /// The page table, or for a large leaf its one entry.
+    source: LeafSource,
+    /// Rights over the levels above the leaf.
+    writable: bool,
+    user_allowed: bool,
+    no_execute: bool,
+}
+
+#[cfg(host_mmu)]
+enum LeafSource {
+    Table(u64),
+    Large(u64),
+}
+
+#[cfg(host_mmu)]
+impl AccessedLeaves {
+    pub(super) fn is_large(&self) -> bool {
+        matches!(self.source, LeafSource::Large(_))
+    }
+}
+
 /// See `Cpu::is_wide_access`.
 const WIDE_ACCESS_BYTES: usize = 16;
 
@@ -1032,6 +1058,89 @@ impl Cpu {
         }
     }
 
+    /// The table with the leaf entry of `linear`, or its large leaf, found without any side
+    /// effect: `None` where a level is not Accessed yet, or a walk would fault. Only for IA-32e
+    /// paging and not in an SVM guest, whose tables are guest-physical.
+    #[cfg(host_mmu)]
+    pub(super) fn accessed_leaves(&self, linear: u64) -> Option<AccessedLeaves> {
+        if self.paging_mode() != PagingMode::Long || self.svm.guest.is_some() {
+            return None;
+        }
+        let nxe = self.efer & EFER_NXE != 0;
+        let mut leaves = AccessedLeaves {
+            leaf_shift: PAGE_SHIFT,
+            source: LeafSource::Table(self.cr3 & PTE_ADDRESS_MASK),
+            writable: true,
+            user_allowed: true,
+            no_execute: false,
+        };
+        let mut table = self.cr3 & PTE_ADDRESS_MASK;
+        let mut level = if self.cr4 & CR4_LA57 != 0 {
+            LA57_TOP_LEVEL
+        } else {
+            TOP_LEVEL
+        };
+        while level > 0 {
+            let index = (linear >> (PAGE_SHIFT + LEVEL_INDEX_BITS * level)) & LEVEL_INDEX_MASK;
+            let entry = self.read_ram_u64(table + index * PTE_BYTES)?;
+            const USED: u64 = PTE_PRESENT | PTE_ACCESSED;
+            if entry & USED != USED || (!nxe && entry & PTE_NO_EXECUTE != 0) {
+                return None;
+            }
+            if entry & PTE_PAGE_SIZE != 0 {
+                leaves.leaf_shift = PAGE_SHIFT + LEVEL_INDEX_BITS * level;
+                let reserved =
+                    ((1u64 << leaves.leaf_shift) - 1) & PTE_ADDRESS_MASK & !PTE_LARGE_PAGE_PAT;
+                if level > PDPT_LEVEL || entry & reserved != 0 {
+                    return None;
+                }
+                leaves.source = LeafSource::Large(entry);
+                return Some(leaves);
+            }
+            leaves.writable &= entry & PTE_WRITABLE != 0;
+            leaves.user_allowed &= entry & PTE_USER != 0;
+            leaves.no_execute |= entry & PTE_NO_EXECUTE != 0;
+            table = entry & PTE_ADDRESS_MASK;
+            level -= 1;
+        }
+        leaves.source = LeafSource::Table(table);
+        Some(leaves)
+    }
+
+    /// What `walk` would return for `linear`, which `leaves` covers, if it would change nothing:
+    /// the leaf is present and Accessed. `linear` must be in the same 2 MiB as the address
+    /// `leaves` was made for. The rights are the caller's to check.
+    #[cfg(host_mmu)]
+    pub(super) fn accessed_leaf(
+        &self,
+        leaves: &AccessedLeaves,
+        linear: u64,
+    ) -> Option<(u64, TlbFlags)> {
+        let entry = match leaves.source {
+            LeafSource::Large(entry) => entry,
+            LeafSource::Table(table) => {
+                let index = (linear >> PAGE_SHIFT) & LEVEL_INDEX_MASK;
+                self.read_ram_u64(table + index * PTE_BYTES)?
+            }
+        };
+        const USED: u64 = PTE_PRESENT | PTE_ACCESSED;
+        let nxe = self.efer & EFER_NXE != 0;
+        if entry & USED != USED || (!nxe && entry & PTE_NO_EXECUTE != 0) {
+            return None;
+        }
+        let flags = self.leaf_tlb_flags(
+            leaves.writable && entry & PTE_WRITABLE != 0,
+            leaves.user_allowed && entry & PTE_USER != 0,
+            leaves.no_execute || entry & PTE_NO_EXECUTE != 0,
+            entry,
+            ((entry >> PTE_PROTECTION_KEY_SHIFT) & PTE_PROTECTION_KEY_MASK) as u8,
+            leaves.writable,
+        );
+        let offset_in_leaf = (1u64 << leaves.leaf_shift) - 1;
+        let base = entry & PTE_ADDRESS_MASK & !offset_in_leaf;
+        Some((base | (linear & offset_in_leaf & !PAGE_OFFSET_MASK), flags))
+    }
+
     /// Linear to physical address for one access, refilling the TLB on a miss.
     ///
     /// `supervisor` marks implicit accesses by the CPU itself (descriptor tables, TSS,
@@ -1094,59 +1203,19 @@ impl Cpu {
         let uncacheable = needs_ac && self.eflags & AC == 0;
         // Only RAM-backed pages are cached; MMIO has no host pointer to put in `addend`.
         if self.ram.contains(page_pa, 1) && !uncacheable {
-            let write_protect = self.cr0 & CR0_WP != 0;
             // Both entries of the slot get this walk's rights, whatever access missed, so a read
             // refill does not drop the page's exec tag and vice versa.
             let addend = (self.ram_base + page_pa).wrapping_sub(page);
             let mut data = TlbEntry::empty(slot);
             let mut exec = TlbEntry::empty(slot);
-            // The tags a protection key restricts stay out of the TLB, so those accesses walk and
-            // meet the check; `set_pkru` flushes when PKRU changes. Write disable withholds the
-            // write tag even from supervisor stores that a clear CR0.WP allows: a slow store,
-            // never a wrong one.
-            let key_rights = if self.cr4 & CR4_PKE != 0 && walk_flags & TLB_FLAG_USER != 0 {
-                self.protection_key_rights(
-                    ((walk_flags >> TLB_FLAG_PROTECTION_KEY_SHIFT) & TLB_FLAG_PROTECTION_KEY_MASK)
-                        as u8,
-                )
-            } else {
-                0
-            };
-            if !user || walk_flags & TLB_FLAG_USER != 0 {
-                if key_rights & PKRU_ACCESS_DISABLE == 0 {
-                    data = TlbEntry {
-                        tag: page | TLB_TAG_READ_ONLY,
-                        addend,
-                    };
-                }
-                if walk_flags & TLB_FLAG_NO_EXECUTE == 0
-                    && !(supervisor_on_user_page && self.cr4 & CR4_SMEP != 0)
-                {
-                    exec = TlbEntry { tag: page, addend };
-                }
+            if let Some(tag) = self.data_tag(page, page_pa, walk_flags, user) {
+                data = TlbEntry { tag, addend };
             }
-            // The write tag is withheld unless the store can skip both the walk (that sets
-            // Dirty) and the code-page check, so the first store to such a page goes slow.
-            let write_permitted = walk_flags & TLB_FLAG_DIRTY != 0
-                && if user {
-                    walk_flags & (TLB_FLAG_USER | TLB_FLAG_WRITABLE)
-                        == (TLB_FLAG_USER | TLB_FLAG_WRITABLE)
-                } else {
-                    walk_flags & TLB_FLAG_WRITABLE != 0 || !write_protect
-                };
-            if write_permitted
-                && key_rights == 0
-                && self.page_has_code[(page_pa >> PAGE_SHIFT) as usize] == 0
-                && !self
-                    .page_has_code
-                    .dirty_log()
-                    .needs_mark((page_pa >> PAGE_SHIFT) as usize)
+            if (!user || walk_flags & TLB_FLAG_USER != 0)
+                && walk_flags & TLB_FLAG_NO_EXECUTE == 0
+                && !(supervisor_on_user_page && self.cr4 & CR4_SMEP != 0)
             {
-                // Every store `write_permitted` allows a read allows too (the same privilege
-                // test, and any protection key restriction withholds both), so the tag already
-                // names the page.
-                debug_assert_eq!(data.page(), Some(page));
-                data.tag = page;
+                exec = TlbEntry { tag: page, addend };
             }
             if needs_ac {
                 // Never global, so a CR3 write drops it with the rest.
@@ -1159,6 +1228,41 @@ impl Cpu {
             }
         }
         Ok(page_pa | (linear & PAGE_OFFSET_MASK))
+    }
+
+    /// The tag of the data entry for a translation of `page` that a walk just gave, whose rights
+    /// are `walk_flags`, for accesses of `user` or supervisor privilege: `None` if even loads must
+    /// walk, and with `TLB_TAG_READ_ONLY` if stores must. SMAP is the caller's to check.
+    pub(super) fn data_tag(&self, page: u64, page_pa: u64, walk_flags: TlbFlags, user: bool) -> Option<u64> {
+        // The tags a protection key restricts stay out of the TLB, so those accesses walk and
+        // meet the check; `set_pkru` flushes when PKRU changes. Write disable withholds the
+        // write tag even from supervisor stores that a clear CR0.WP allows: a slow store,
+        // never a wrong one.
+        let key_rights = if self.cr4 & CR4_PKE != 0 && walk_flags & TLB_FLAG_USER != 0 {
+            self.protection_key_rights(
+                ((walk_flags >> TLB_FLAG_PROTECTION_KEY_SHIFT) & TLB_FLAG_PROTECTION_KEY_MASK)
+                    as u8,
+            )
+        } else {
+            0
+        };
+        if user && walk_flags & TLB_FLAG_USER == 0 || key_rights & PKRU_ACCESS_DISABLE != 0 {
+            return None;
+        }
+        // The write tag is withheld unless the store can skip both the walk (that sets
+        // Dirty) and the code-page check, so the first store to such a page goes slow.
+        let write_permitted = walk_flags & TLB_FLAG_DIRTY != 0
+            && (walk_flags & TLB_FLAG_WRITABLE != 0 || !user && self.cr0 & CR0_WP == 0);
+        let physical_page = (page_pa >> PAGE_SHIFT) as usize;
+        let writes = write_permitted
+            && key_rights == 0
+            && self.page_has_code[physical_page] == 0
+            && !self.page_has_code.dirty_log().needs_mark(physical_page);
+        Some(if writes {
+            page
+        } else {
+            page | TLB_TAG_READ_ONLY
+        })
     }
 
     /// Physical address of a shadow-stack access (`cet.rs`) to `linear`, which must not cross a
@@ -1321,6 +1425,7 @@ impl Cpu {
 
     fn empty_tlb_slots(&mut self, including_global: bool) {
         self.forget_returns();
+        self.host_mmu_forget_all();
         empty_stack_entries(&mut self.tlb);
         let mut large_left = 0;
         for (word_index, ((filled_word, global_word), large_word)) in self
@@ -1381,6 +1486,7 @@ impl Cpu {
             return;
         }
         self.tlb_holds_ac_translations = false;
+        self.host_mmu_forget_ac();
         empty_stack_entries(&mut self.tlb);
         let mut words = core::mem::take(&mut self.tlb_needs_ac_words);
         while words != 0 {
@@ -1606,6 +1712,7 @@ impl Cpu {
         }
         #[cfg(all(feature = "jit", target_arch = "wasm32"))]
         self.forget_jump_targets();
+        self.host_mmu_forget_page(linear);
         empty_stack_entries(&mut self.tlb);
         let slot = tlb_slot(linear, false);
         self.empty_tlb_slot(slot);
@@ -1859,6 +1966,7 @@ impl Cpu {
     /// Drops this vCPU's write tags that point into physical page `page`, in the running TLB and
     /// in the one SVM parked (`svm::ParkedTlb`), which comes back without a refill.
     pub(super) fn revoke_write_tags_for(&mut self, page: usize) {
+        self.host_mmu_revoke_writes_to(page);
         let ram_base = self.ram_base;
         self.for_each_filled_tlb_entry(|entry| {
             if entry.takes_stores() && write_tag_page(entry, ram_base) == page {
@@ -1871,6 +1979,7 @@ impl Cpu {
     /// tags: the dirty log was just armed, and a store through a surviving tag would never mark
     /// its page.
     pub(crate) fn revoke_all_write_tags(&mut self) {
+        self.host_mmu_revoke_writes();
         self.for_each_filled_tlb_entry(TlbEntry::revoke_stores);
     }
 
