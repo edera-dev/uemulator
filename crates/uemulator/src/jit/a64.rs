@@ -739,6 +739,18 @@ impl Asm {
         }
     }
 
+    /// Goes to `label` when bit `bit` of `rt` is 1. Touches no flags.
+    pub fn branch_if_bit_set(&mut self, rt: u32, bit: u32, label: Label) {
+        if self.far_test_branches {
+            let over = self.label();
+            self.tbz(rt, bit, over);
+            self.b(label);
+            self.bind(over);
+        } else {
+            self.tbnz(rt, bit, label);
+        }
+    }
+
     pub fn cbz(&mut self, rt: u32, label: Label, is64: bool) {
         self.fixes.push((self.code.len(), label, Fixup::Imm19));
         self.put(

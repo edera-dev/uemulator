@@ -19,6 +19,8 @@ use super::native::{
     JUMP_ENTRY_SHIFT, ResolveTarget, jump_cache_mask,
 };
 use super::transitions::{self, Transition};
+#[cfg(all(test, host_mmu))]
+use crate::cpu::decode::CodeMode;
 use crate::cpu::decode::Insn;
 use crate::cpu::flags::{
     AF, ARITH, CF, HOST_COMPARE_EQUAL_BIT, HOST_COMPARE_LESS_BIT, HOST_COMPARE_UNORDERED_BIT,
@@ -1727,7 +1729,39 @@ pub(crate) fn compile_block(
         )),
     };
     *scratch = generator.into_scratch();
+    #[cfg(all(test, host_mmu))]
+    if addrs.direct {
+        super::emit::direct_check::check(&compiled, addr, addrs);
+    } else if insns[0].mode == CodeMode::Long64 && addrs.chain != 0 && !shadow_stack {
+        // The direct form of every block a test compiles, for that check.
+        compile_block(
+            DIRECT_TEST_BASE + DIRECT_TEST_BLOCK,
+            &direct_test_addrs(),
+            insns,
+            rips,
+            end_rip,
+            ordered,
+            exclusive_loops,
+            shadow_stack,
+            host_float,
+            resolve,
+            &mut Scratch::default(),
+        );
+    }
     compiled
+}
+
+/// Where the direct forms that are only looked at pretend to be.
+#[cfg(all(test, host_mmu))]
+const DIRECT_TEST_BASE: u64 = 1 << 32;
+#[cfg(all(test, host_mmu))]
+const DIRECT_TEST_BLOCK: u64 = 1 << 20;
+
+#[cfg(all(test, host_mmu))]
+pub(super) fn direct_test_addrs() -> Addrs {
+    static ADDRS: std::sync::OnceLock<Addrs> = std::sync::OnceLock::new();
+    let made = ADDRS.get_or_init(|| direct_addrs(&direct_prologue(DIRECT_TEST_BASE), true));
+    made.clone()
 }
 
 /// Every host address a block compiled against `addrs` may name in a relocation
