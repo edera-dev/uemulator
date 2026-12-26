@@ -99,7 +99,7 @@ esac
 timeout "${RIG_TIMEOUT:-600}" "$@" -accel tcg,thread=multi -smp "${RIG_CPUS:-2}" \
     -m "${RIG_MEMORY:-2048}" -kernel "$cache/vmlinuz-virt" -initrd "$work/initramfs" \
     -nographic -no-reboot -nic none -monitor none -serial stdio </dev/null |
-    tr -d '\r' | tee "$work/log" | grep -v '^RIG-STATUS ' || true
+    stdbuf -o0 tr -d '\r' | tee "$work/log" | grep --line-buffered -v '^RIG-STATUS ' || true
 status=$(sed -n 's/^RIG-STATUS \([0-9]*\)$/\1/p' "$work/log" | tail -1)
 [ -n "$status" ] || { echo "the guest died or ran out of time" >&2; exit 124; }
 exit "$status"

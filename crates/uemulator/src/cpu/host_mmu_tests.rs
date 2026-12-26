@@ -120,12 +120,7 @@ fn neighbours_come_along_with_the_rights_they_already_have() {
     }
     // Code, which stores have to be told about.
     let code = PA + 8 * PAGE;
-    tables.map(
-        &mut h.cpu,
-        VA + 8 * PAGE,
-        code,
-        &[FULL, FULL, FULL, USED],
-    );
+    tables.map(&mut h.cpu, VA + 8 * PAGE, code, &[FULL, FULL, FULL, USED]);
     h.cpu.mark_code(code);
     assert!(h.cpu.host_mmu_map(VA, READ));
     for (page, flags, writable) in neighbours {
@@ -226,9 +221,18 @@ fn the_first_store_after_a_checkpoint_is_seen() {
     h.cpu.page_has_code.dirty_log().arm([7; 16]);
     h.cpu.revoke_all_write_tags();
     assert_eq!(mapping(&h.cpu, VA), Some((PA, false)));
-    assert!(!h.cpu.page_has_code.dirty_log().is_dirty((PA / PAGE) as usize));
+    assert!(
+        !h.cpu
+            .page_has_code
+            .dirty_log()
+            .is_dirty((PA / PAGE) as usize)
+    );
     let may_retry = h.cpu.host_mmu_map(VA, WRITE);
-    let marked = h.cpu.page_has_code.dirty_log().is_dirty((PA / PAGE) as usize);
+    let marked = h
+        .cpu
+        .page_has_code
+        .dirty_log()
+        .is_dirty((PA / PAGE) as usize);
     assert!(marked || !may_retry, "a store the log did not see");
 }
 
