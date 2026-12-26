@@ -12,20 +12,28 @@
 
 pub(crate) mod address_space;
 pub(crate) mod context;
+pub(crate) mod credentials;
 pub(crate) mod elf;
 pub(crate) mod epoll;
 pub(crate) mod errno;
 pub(crate) mod event_files;
 pub(crate) mod exec;
 pub(crate) mod file;
+pub(crate) mod futex;
 pub mod host;
 pub(crate) mod kernel;
 pub(crate) mod memory;
 #[cfg(test)]
 pub(crate) mod memory_network;
 pub mod network;
+pub(crate) mod pidfd;
 pub(crate) mod pipe;
+pub(crate) mod process;
 pub(crate) mod signal;
+pub(crate) mod signal_frame;
+#[cfg(test)]
+mod signal_tests;
+pub(crate) mod signalfd;
 pub(crate) mod socket;
 #[cfg(test)]
 mod socket_tests;
@@ -37,6 +45,7 @@ pub mod termios;
 pub(crate) mod testkit;
 #[cfg(test)]
 mod tests;
+pub(crate) mod timer;
 pub(crate) mod wait_queue;
 
 #[cfg(freestanding)]
@@ -45,8 +54,8 @@ use crate::{Error, JitMode};
 
 pub use errno::Errno;
 pub use host::{
-    ClockKind, FileKind, HostFile, HostToken, Metadata, OpenOptions, PollEvents, PollRequest,
-    Terminal, TerminalChange, Termios, UserHost, WindowSize,
+    ClockKind, FileKind, HostFile, HostToken, Identity, Metadata, OpenOptions, PollEvents,
+    PollRequest, Terminal, TerminalChange, Termios, UserHost, WindowSize,
 };
 pub use network::{
     HostSocket, InterfaceAddress, NetworkInterface, ReceiveFlags, Received, SendFlags,
@@ -76,8 +85,8 @@ pub struct UserConfig {
 const DEFAULT_MEMORY_MIB: u32 = 2048;
 
 impl UserConfig {
-    /// `path` is the program's path as the host's filesystem (`UserHost::open`) knows it;
-    /// `arguments` starts with `argv[0]`.
+    /// `path` is the program's path as the host's filesystem (`UserHost::open`) knows it, or
+    /// relative to `working_directory`; `arguments` starts with `argv[0]`.
     pub fn new(host: Box<dyn UserHost>, path: &[u8], arguments: Vec<Vec<u8>>) -> Self {
         UserConfig {
             host,

@@ -5,8 +5,8 @@ use super::{SyscallEnd, SyscallResult, number};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::sync::Arc;
+use crate::user::credentials::CAP_SYS_ADMIN;
 use crate::user::errno::Errno;
-use crate::user::exec::{GROUP_ID, USER_ID};
 use crate::user::file::{O_CLOEXEC, O_NONBLOCK, O_RDWR, OpenFile};
 use crate::user::host::{FileKind, PollEvents};
 use crate::user::kernel::Kernel;
@@ -286,8 +286,8 @@ impl Kernel {
     fn credentials(&self, task: &Task) -> Credentials {
         Credentials {
             process: task.process,
-            user: USER_ID,
-            group: GROUP_ID,
+            user: task.credentials.user.effective,
+            group: task.credentials.group.effective,
         }
     }
 
@@ -301,7 +301,17 @@ impl Kernel {
         flags: u64,
     ) -> Result<u32, Errno> {
         let inode = self.sockets.inode();
-        let socket = Socket::new(family, kind, protocol, inode, backend);
+        let socket = Socket::new(
+            family,
+            kind,
+            protocol,
+            inode,
+            backend,
+            (
+                task.credentials.user.filesystem,
+                task.credentials.group.filesystem,
+            ),
+        );
         let path = format!("socket:[{inode}]");
         let file = OpenFile::new(
             Box::new(socket),
@@ -899,9 +909,11 @@ impl Kernel {
                     }
                     _ => None,
                 };
-                let credentials = outgoing
-                    .credentials
-                    .unwrap_or_else(|| self.credentials(task));
+                let credentials = outgoing.credentials.unwrap_or_else(|| Credentials {
+                    process: task.process,
+                    user: task.credentials.user.real,
+                    group: task.credentials.group.real,
+                });
                 endpoint
                     .send(
                         bytes,
@@ -980,7 +992,6 @@ impl Kernel {
                 }
                 Err(_) if sent > 0 => return Ok(sent),
                 Err(Unsent { errno, .. }) => {
-                    // TODO(signals): SIGPIPE for EPIPE on a stream, unless MSG_NOSIGNAL.
                     return Err(errno.into());
                 }
             }
@@ -1064,7 +1075,13 @@ impl Kernel {
                         user: number(4),
                         group: number(8),
                     };
-                    // The user is root here, who may claim to be anyone that exists.
+                    let (user, group) = (credentials.user, credentials.group);
+                    if !task.credentials.may_claim(user, group)
+                        || credentials.process != task.process
+                            && !task.credentials.is_capable(CAP_SYS_ADMIN)
+                    {
+                        return Err(Errno::EPERM);
+                    }
                     if !self.processes.contains_key(&credentials.process) {
                         return Err(Errno::ESRCH);
                     }

@@ -864,7 +864,7 @@ impl Cpu {
     }
 
     /// One leaf as the hardware describes it, before the override MSRs.
-    fn cpuid_leaf(&self, leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+    pub(crate) fn cpuid_leaf(&self, leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
         let topology = self.topology;
         let threads = topology.logical_processors > 1;
         match leaf {

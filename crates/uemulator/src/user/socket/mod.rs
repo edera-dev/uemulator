@@ -159,6 +159,8 @@ pub(crate) struct Socket {
     /// As `SO_PROTOCOL` reports it.
     pub protocol: u32,
     inode: u64,
+    /// User and group.
+    owner: (u32, u32),
     pub options: Mutex<Options>,
     /// A Unix socket becomes the host's when it connects to one of the host's programs.
     backend: Mutex<Backend>,
@@ -171,12 +173,14 @@ impl Socket {
         protocol: u32,
         inode: u64,
         backend: Backend,
+        owner: (u32, u32),
     ) -> Socket {
         Socket {
             family,
             kind,
             protocol,
             inode,
+            owner,
             options: Mutex::default(),
             backend: Mutex::new(backend),
         }
@@ -232,8 +236,8 @@ impl FileObject for Socket {
             permissions: 0o777,
             inode: self.inode,
             links: 1,
-            user: super::exec::USER_ID,
-            group: super::exec::GROUP_ID,
+            user: self.owner.0,
+            group: self.owner.1,
             ..Default::default()
         })
     }

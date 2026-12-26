@@ -10,6 +10,7 @@ use crate::user::file::{
 };
 use crate::user::host::{Metadata, OpenOptions, PollEvents};
 use crate::user::kernel::Kernel;
+use crate::user::signal::SignalInfo;
 use crate::user::task::{Task, TaskId, Wait};
 use crate::user::terminal::{Pty, PtyMaster, PtySlave, TerminalControl, ptmx_metadata};
 use crate::user::termios::{
@@ -484,10 +485,8 @@ impl Kernel {
     pub fn send_terminal_signals(&mut self) {
         let signals = core::mem::take(&mut *self.terminals.signals.lock().unwrap());
         for (group, signal) in signals {
-            // TODO(signals): `send_to_group`.
-            self.host.log(&format!(
-                "signal {signal} for process group {group} is lost"
-            ));
+            // The group may be gone by now.
+            let _ = self.send_to_group(group, SignalInfo::kernel(signal));
         }
     }
 }

@@ -70,7 +70,7 @@ impl Guest {
         .memory_mib(32)
         .jit(JitMode::Off);
         let mut kernel = Kernel::new(config).unwrap();
-        let task = Box::new(kernel.tasks.pop_first().unwrap().1);
+        let task = kernel.tasks.pop_first().unwrap().1;
         Guest { kernel, task, host }
     }
 
@@ -755,16 +755,13 @@ fn interfaces_are_listed_by_netlink_and_ioctl() {
 fn a_change_of_no_interest_does_not_lose_the_next_one() {
     let mut guest = Guest::new();
     let (one, other) = guest.pair(SOCK_STREAM);
-    let id = guest.task.id;
     let socket = guest.task.files.lock().unwrap().get(one as u32).unwrap();
     let wait = Wait {
         files: vec![(socket, PollEvents::IN)],
         deadline_ns: None,
     };
     let files = guest.task.files.clone();
-    guest.kernel.watch(id, &wait);
-    guest.task.wait = Some(wait);
-    guest.kernel.tasks.insert(id, *guest.task);
+    guest.kernel.put_to_sleep(guest.task, wait);
     let far = files.lock().unwrap().get(other as u32).unwrap();
     let queue = |events| {
         let near = files.lock().unwrap().get(one as u32).unwrap();
@@ -773,11 +770,11 @@ fn a_change_of_no_interest_does_not_lose_the_next_one() {
             endpoint.notify_for_test(events);
         }
     };
-    assert!(!guest.kernel.resume_sleepers());
+    assert!(!guest.kernel.resume_sleepers(false));
     queue(PollEvents::OUT);
-    assert!(!guest.kernel.resume_sleepers());
+    assert!(!guest.kernel.resume_sleepers(false));
     far.write(b"x").unwrap();
-    assert!(guest.kernel.resume_sleepers());
+    assert!(guest.kernel.resume_sleepers(false));
 }
 
 /// The calls as a program makes them, on the interpreter and the JIT.

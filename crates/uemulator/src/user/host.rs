@@ -183,11 +183,24 @@ pub trait HostFile: Send + Sync {
     }
 }
 
+/// Whom the program runs as.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub user: u32,
+    pub group: u32,
+    /// Supplementary groups.
+    pub groups: Vec<u32>,
+}
+
 /// The operating system under the program.
 pub trait UserHost: Send {
     fn now_ns(&self, clock: ClockKind) -> u64;
     /// Good random bytes: programs make keys from them.
     fn random(&mut self, buffer: &mut [u8]);
+    /// The first process's user and groups. Root by default, for hosts without numeric users.
+    fn identity(&self) -> Identity {
+        Identity::default()
+    }
     /// The program's descriptors 0 to 2.
     fn standard_stream(&mut self, number: u32) -> Option<Box<dyn HostFile>>;
     fn open(&mut self, path: &[u8], options: &OpenOptions) -> Result<Box<dyn HostFile>, Errno>;
@@ -220,6 +233,20 @@ pub trait UserHost: Send {
     /// Sleeps until one of `requests` is ready or `timeout_ns` has passed (`None`: no limit). May
     /// return early.
     fn wait(&mut self, requests: &[PollRequest], timeout_ns: Option<u64>);
+    /// The next signal the host got for the program since the last call (Ctrl-C, a request to
+    /// end, a new window size), by its Linux number. Its arrival ends a `wait`.
+    fn take_signal(&mut self) -> Option<u8> {
+        None
+    }
+    /// Signals the program starts with ignored, as `nohup` arranges: bit `n - 1` is signal `n`.
+    fn ignored_signals(&self) -> u64 {
+        0
+    }
+    /// Every process of the program is stopped, by `signal`: stops the emulator too, for the
+    /// shell that started it, and returns true once it runs again. False: it cannot.
+    fn stop(&mut self, _signal: u8) -> bool {
+        false
+    }
     /// A line for whoever debugs the emulator, not the program's output.
     fn log(&mut self, _message: &str) {}
 }

@@ -454,7 +454,7 @@ impl Kernel {
         self.open_object(task, Box::new(timer), b"anon_inode:[timerfd]", flags)
     }
 
-    fn timer(&self, task: &Task, fd: u64) -> Result<Arc<Timer>, Errno> {
+    fn timer_file(&self, task: &Task, fd: u64) -> Result<Arc<Timer>, Errno> {
         let file = self.file(task, fd)?;
         let timer = file.object_as::<Arc<Timer>>().ok_or(Errno::EINVAL)?;
         Ok(timer.clone())
@@ -473,7 +473,7 @@ impl Kernel {
         }
         let interval = self.read_timespec(task, new)?;
         let value = self.read_timespec(task, new.wrapping_add(ITIMERSPEC_VALUE))?;
-        let timer = self.timer(task, fd)?;
+        let timer = self.timer_file(task, fd)?;
         let expiry = if value == 0 {
             None
         } else if flags & TFD_TIMER_ABSTIME != 0 {
@@ -491,7 +491,7 @@ impl Kernel {
     }
 
     pub(super) fn sys_timerfd_gettime(&mut self, task: &Task, fd: u64, at: u64) -> SyscallResult {
-        let timer = self.timer(task, fd)?;
+        let timer = self.timer_file(task, fd)?;
         let now = timer.remaining(|clock| self.host.now_ns(clock));
         self.write_itimerspec(task, at, now)?;
         Ok(0)

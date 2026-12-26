@@ -449,8 +449,8 @@ impl Pty {
             device: DEVPTS_DEVICE,
             inode: FIRST_SLAVE_INODE + minor,
             links: 1,
-            user: super::exec::USER_ID,
-            group: super::exec::GROUP_ID,
+            user: super::credentials::ROOT,
+            group: super::credentials::ROOT,
             // Linux's encoding: the minor's low byte, the major, the rest of the minor.
             special_device: minor & 0xff | UNIX98_SLAVE_MAJOR << 8 | (minor & !0xff) << 12,
             ..Default::default()
