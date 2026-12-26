@@ -66,7 +66,7 @@ impl Kernel {
     ) -> SyscallResult {
         let mut buffer = vec![0; size.min(MAX_TRANSFER) as usize];
         let result = match file.read(&mut buffer) {
-            Err(Errno::EAGAIN) => self.read_raw_terminal(task, file)?,
+            Err(Errno::EAGAIN) => self.read_raw_terminal(task, file, &mut buffer)?,
             other => other,
         };
         let count = or_wait(result, file, PollEvents::IN)?;

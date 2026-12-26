@@ -25,6 +25,8 @@ pub(crate) mod kernel;
 pub(crate) mod memory;
 pub(crate) mod pidfd;
 pub(crate) mod pipe;
+#[cfg(test)]
+mod polling_tests;
 pub(crate) mod process;
 #[cfg(test)]
 mod process_tests;

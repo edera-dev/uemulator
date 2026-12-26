@@ -5,6 +5,10 @@
 #[cfg(unix)]
 mod signals;
 #[cfg(unix)]
+mod stream;
+#[cfg(unix)]
+mod terminal;
+#[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
