@@ -496,7 +496,8 @@ pub(crate) fn fault(mailbox: &Mailbox) -> Fault {
         // access: the page may well be mapped.
         address: (data_abort && mapping && syndrome & ISS_NO_ADDRESS == 0)
             .then_some(mailbox.fault_address),
-        write: data_abort && syndrome & ISS_WRITE != 0,
+        // What it says of an alignment fault differs between CPUs, and nobody asks.
+        write: data_abort && mapping && syndrome & ISS_WRITE != 0,
         is_access: data_abort && (mapping || status == STATUS_ALIGNMENT),
     }
 }
