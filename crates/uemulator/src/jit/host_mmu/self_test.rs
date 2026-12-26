@@ -61,11 +61,11 @@ pub(super) fn run(mmu: &mut HostMmu, probes: &Probes) -> Result<(), Unavailable>
         executable: false,
     };
     let place = Reservation::for_region(rounded_out(&[piece], platform::Platform::MAP_GRANULE)[0])?;
-    mmu.platform.map(&place.region)?;
+    mmu.platform().map(&place.region)?;
     let result = checks(mmu, probes, &memory, place.region.physical)
         .map_err(|why| Unavailable(format!("the VM fails its self-test: {why}")));
     mmu.tables.clear_guest();
-    mmu.platform.unmap(&place.region)?;
+    mmu.platform().unmap(&place.region)?;
     result
 }
 

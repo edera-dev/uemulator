@@ -139,6 +139,11 @@ impl Policy {
         self.enabled
     }
 
+    /// `HostMmuMode::On`.
+    pub fn is_always(&self) -> bool {
+        self.always
+    }
+
     /// Whether the code of this privilege level and address space is to. The answer changes only
     /// at a CPL change and after a run of the VM, never within a chain of blocks.
     #[inline]

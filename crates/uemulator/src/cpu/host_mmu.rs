@@ -255,6 +255,9 @@ impl Cpu {
             && self.ram_base & (PAGE_BYTES - 1) == 0
             && self.jit.as_ref().is_none_or(|jit| jit.chains())
             && !self.shadow_stack_active()
+            // On the virtual clock the event deadlines have to stay where they are, which are too
+            // close together for the VM to pay.
+            && (self.wall_clock.is_some() || self.host_mmu_policy.is_always())
             && self
                 .host_mmu_policy
                 .wants_direct(self.cpl == USER_CPL, self.cr3)
