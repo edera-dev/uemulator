@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions as StdOpenOptions};
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 
-use uemulator::{Errno, FileKind, HostFile, Metadata, OpenOptions};
+use uemulator::{Errno, FileKind, FilesystemStatistics, HostFile, Metadata, OpenOptions};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -14,14 +14,15 @@ use windows_sys::Win32::System::SystemServices::{
     IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
 };
 
+use super::directory;
 use super::errors::{check, errno, last_errno};
 use crate::user_host::windows_names::{link_to_guest, to_guest};
 
 /// Open files can be renamed and removed, as on Linux.
-const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+pub const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 /// The link WSL makes: the target is Linux's text, and making one needs no privilege.
-const IO_REPARSE_TAG_LX_SYMLINK: u32 = 0xa000_001d;
-const REPARSE_HEADER_BYTES: usize = 8;
+pub const IO_REPARSE_TAG_LX_SYMLINK: u32 = 0xa000_001d;
+pub const REPARSE_HEADER_BYTES: usize = 8;
 /// A version number is before the target of a WSL link.
 const LX_TARGET_OFFSET: usize = 4;
 const SYMLINK_NAMES_OFFSET: usize = 12;
@@ -33,8 +34,8 @@ const NS_PER_TICK: i64 = 100;
 const EPOCH_DIFFERENCE_TICKS: i64 = 11_644_473_600 * TICKS_PER_SECOND;
 const SECTOR_BYTES: u64 = 512;
 
-const WRITE_PERMISSIONS: u16 = 0o222;
-const EXECUTE_PERMISSIONS: u16 = 0o111;
+pub const WRITE_PERMISSIONS: u16 = 0o222;
+pub const EXECUTE_PERMISSIONS: u16 = 0o111;
 const FILE_PERMISSIONS: u16 = 0o644;
 const DIRECTORY_PERMISSIONS: u16 = 0o755;
 const LINK_PERMISSIONS: u16 = 0o777;
@@ -198,12 +199,18 @@ pub fn metadata(file: &File, entry: &Entry) -> Result<Metadata, Errno> {
             0 => basic.LastWriteTime,
             time => time,
         }),
+        created_ns: (basic.CreationTime != 0).then(|| unix_ns(basic.CreationTime)),
         ..Default::default()
     })
 }
 
 fn unix_ns(ticks: i64) -> i64 {
     (ticks - EPOCH_DIFFERENCE_TICKS).saturating_mul(NS_PER_TICK)
+}
+
+/// Never zero, which would mean to leave a time as it is.
+pub fn windows_ticks(unix_ns: i64) -> i64 {
+    (unix_ns.div_euclid(NS_PER_TICK) + EPOCH_DIFFERENCE_TICKS).max(1)
 }
 
 /// Windows keeps no execute permission. A file is a program if it starts like one.
@@ -225,9 +232,13 @@ fn is_program(start: &[u8]) -> bool {
 }
 
 fn reopen_for_reading(file: &File) -> std::io::Result<File> {
+    reopen(file, FILE_GENERIC_READ)
+}
+
+fn reopen(file: &File, access: u32) -> std::io::Result<File> {
     // SAFETY: an open handle; the one that is returned is new and nobody else's.
     unsafe {
-        let handle = ReOpenFile(file.as_raw_handle(), FILE_GENERIC_READ, SHARE_ALL, 0);
+        let handle = ReOpenFile(file.as_raw_handle(), access, SHARE_ALL, 0);
         if handle == INVALID_HANDLE_VALUE {
             return Err(std::io::Error::last_os_error());
         }
@@ -250,13 +261,10 @@ pub struct DiskFile {
 
 impl DiskFile {
     pub fn open(path: &str, options: &OpenOptions, root: Option<&str>) -> Result<Self, Errno> {
-        let mut access = FILE_READ_ATTRIBUTES;
-        if options.read || !options.write {
-            access |= FILE_GENERIC_READ;
+        if options.unnamed {
+            return Err(Errno::EOPNOTSUPP);
         }
-        if options.write {
-            access |= FILE_GENERIC_WRITE;
-        }
+        let access = access_rights(options);
         let (file, entry) = if options.create {
             let created = Self::create(path, access, options)?;
             let attributes = attributes(&created)?;
@@ -347,6 +355,17 @@ impl DiskFile {
     }
 }
 
+fn access_rights(options: &OpenOptions) -> u32 {
+    let mut access = FILE_READ_ATTRIBUTES;
+    if options.read || !options.write {
+        access |= FILE_GENERIC_READ;
+    }
+    if options.write {
+        access |= FILE_GENERIC_WRITE;
+    }
+    access
+}
+
 fn is_directory(path: &str) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
@@ -412,6 +431,28 @@ impl HostFile for DiskFile {
             _ => Ok(()),
         }
     }
+    fn set_permissions(&self, permissions: u16) -> Result<(), Errno> {
+        if matches!(self.entry, Entry::Directory) {
+            return Ok(());
+        }
+        let file = reopen(&self.file, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES);
+        directory::set_file_permissions(&file.map_err(errno)?, permissions)
+    }
+    fn set_owner(&self, user: Option<u32>, group: Option<u32>) -> Result<(), Errno> {
+        directory::check_owner(user, group)
+    }
+    fn set_times(&self, accessed: Option<i64>, modified: Option<i64>) -> Result<(), Errno> {
+        let file = reopen(&self.file, FILE_WRITE_ATTRIBUTES).map_err(errno)?;
+        directory::set_file_times(&file, accessed, modified)
+    }
+    fn statistics(&self) -> Result<FilesystemStatistics, Errno> {
+        directory::statistics(&directory::path_of(&self.file)?, None)
+    }
+    fn reopen(&self, options: &OpenOptions) -> Result<Box<dyn HostFile>, Errno> {
+        let file = reopen(&self.file, access_rights(options)).map_err(errno)?;
+        let entry = kind_of(attributes(&file)?);
+        Ok(Box::new(Self::opened(file, entry, options)?))
+    }
 }
 
 /// `/` when the guest sees the drives: a directory that Windows does not have.
@@ -442,19 +483,19 @@ impl HostFile for DriveList {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    struct Directory(String);
+    pub struct Directory(pub String);
 
     impl Directory {
-        fn new(name: &str) -> Self {
+        pub fn new(name: &str) -> Self {
             let path =
                 std::env::temp_dir().join(format!("uemulator-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&path).unwrap();
             Directory(path.to_str().unwrap().into())
         }
-        fn path(&self, name: &str) -> String {
+        pub fn path(&self, name: &str) -> String {
             format!("{}\\{name}", self.0)
         }
     }
@@ -473,6 +514,7 @@ mod tests {
         truncate: false,
         directory: false,
         no_follow: false,
+        unnamed: false,
         permissions: 0o644,
     };
 

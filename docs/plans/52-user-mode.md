@@ -169,7 +169,50 @@ A module of the library, over traits the embedder implements, with files, socket
 | Events | `poll` | `poll` | sockets, pipes and consoles all wait differently |
 | Order of work | first | second | third |
 
-The Windows entries are from general knowledge and were not checked for this plan.
+The Windows entries are from general knowledge and were not checked for this plan. The memory rows are about the later direct addressing. What is built needs none of it: pages are the emulator's own, always 4 KiB, whatever the host's are.
+
+### As built
+
+The CLI's `user_host/` has one `StdHost` per system: `unix.rs` for Linux and macOS, `windows/` for Windows. What does not need the system it is for (`windows_names.rs`, `console_text.rs`, `environment.rs`) is tested on every host.
+
+**Where files come from.** Three ways, the same everywhere:
+
+| | `/` of the program | Host files |
+|---|---|---|
+| nothing | the host's `/`; on Windows a list of its drives | all |
+| `--root DIR` | `DIR` | none |
+| `--sysroot DIR` | `DIR` | beside it: `/c`, `/d`... on Windows; `/Users`, `/Volumes`, `/private` on macOS; `/home`, `/root`, `/mnt`, `/media`, `/tmp` on Linux |
+
+- A dynamically linked program needs a loader and libraries that macOS, Windows and an arm64 Linux do not have. `--sysroot` is for them: the root directory of some x86-64 Linux system, an unpacked container image for example. If `~/.uemulator/sysroot` exists (`UEMULATOR_HOME` moves it; on Windows it must be set) it is the default there. On x86-64 Linux nothing is the default.
+- The top-level names are divided, not merged: a path is either the host's or the sysroot's, so there is no question where a new file goes.
+- Without a sysroot, static programs run. `run` says which loader a dynamic one lacks, and says so too when it is given a program for another system or processor (`user_program_check.rs`).
+- Later: a command that fetches and unpacks a sysroot. Unpacking has to go through this host code, because a Windows `tar` cannot make the links.
+
+**aarch64 Linux** is the same code as x86-64 Linux.
+
+**macOS**: the same file as Linux. What differs there:
+- Error numbers above ERANGE, translated by name (`unix_errors.rs`); device numbers, split into major and minor and put together as Linux does.
+- `poll` reports POLLNVAL for terminals on many versions, so `select` waits as soon as one is involved (`unix_poll.rs`).
+- The environment loses `PATH`, `MANPATH`, `INFOPATH`, `DYLD_*` and `__CF*`, and with `--root` also `HOME`, `TMPDIR` and `PWD`. `PATH` is what a Linux login has.
+- The file system ignores case by default, and a program that has `Makefile` and `makefile` gets one file. Nothing is done about it.
+
+**Windows**:
+- *Paths.* `C:\Users` is `/c/Users`. The program may be named either way on the command line. `\\server\share` has no name in the guest; a program started from there starts in `/`.
+- *Names.* A character that Windows does not allow (`< > : " | ? * \`, control characters, a dot or a space at the end, the first letter of `con`, `aux` and so on, a byte that is no UTF-8) becomes U+F000 plus its code. WSL, Cygwin and MSYS2 do the same for the characters. The way back is exact. Windows' case is kept and ignored, unless the directory has been made case sensitive (`fsutil file setCaseSensitiveInfo`).
+- *Metadata.* Inode, link count and device are the file index, link count and volume serial number. The owner is always root. Of the permissions only "nobody may write" exists, as the read-only attribute. **Whether a file can be executed is in its contents**: it starts with `#!` or is an ELF program or library. So `chmod +x` changes nothing, a script without `#!` cannot be started, and `stat` reads 18 bytes of each file, except of those that are only in the cloud. It needs no store of its own that copying a file would lose.
+- *Open files* can be removed and renamed (`FILE_SHARE_DELETE`), unless another Windows program holds them without allowing it, which is EBUSY.
+- *Links.* WSL's own kind (`IO_REPARSE_TAG_LX_SYMLINK`), Windows' symbolic links and junctions are read. A junction to a volume without a drive letter is a directory.
+- *Terminal.* The console delivers keys and we edit the line (`console_text.rs`), as reading in Windows' line mode blocks. So the editing keys are Linux's: Ctrl-D ends the input, not Ctrl-Z. Raw mode, no echo, `ISIG` and the window's size work; the other settings are kept and do nothing. Output understands escape sequences. Nothing reports a changed window size (no SIGWINCH).
+- *Changing directories.* Renaming follows Linux's rules, exchanging two names is EINVAL. `chmod` sets the read-only attribute, `chown` to anybody but root is EPERM, and `O_TMPFILE`, FIFOs and device files are not supported.
+- *Making links.* `symlink` makes WSL's kind, which needs no privilege and which other Windows programs cannot follow; where the file system has none, Windows' own kind, for which Windows wants developer mode; else it is EPERM.
+- *Waiting.* The console can be waited for. A pipe cannot, and is looked at every 1 to 16 ms, less often the longer it is quiet. Writing to a full pipe blocks the whole emulator until its reader takes something.
+- *Environment.* Windows' own variables and every variable that holds a Windows path stay behind. `PATH` is a Linux login's, `HOME` the user's directory (`/root` with `--root`), `TERM` is `xterm-256color` unless set.
+
+**WebAssembly and UEFI** build the library's side, and its tests run on `wasm32-wasip1`; there is no host for `run` there.
+
+What was checked where is in the table below: "runs" means tests and programs ran, "Wine" that they ran in Wine 9 on Linux, "types" that it only compiles.
+
+@@TABLE@@
 
 ## Milestones
 

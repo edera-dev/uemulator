@@ -1,6 +1,7 @@
 //! Windows: the drives are `/c`, `/d` and so on, and names that Windows does not allow are escaped
 //! (`windows_names`). Paths of a server (`\\server\share`) have no name in the guest.
 
+mod directory;
 mod disk;
 mod errors;
 mod stream;
@@ -11,12 +12,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use uemulator::{ClockKind, Errno, HostFile, Metadata, OpenOptions, PollRequest, UserHost};
+use uemulator::{
+    ClockKind, DirectoryEntry, Errno, FileAccess, FilesystemStatistics, HostFile, Metadata,
+    OpenOptions, PollRequest, RenameMode, UserHost,
+};
 
 use super::windows_names::{NameError, components, drive_directory, drive_letter, join, to_guest};
 use super::{clock_ns, environment, fill_random};
 use disk::{DiskFile, DriveList, path_metadata};
 use stream::{Console, StandardStream};
+
+/// Windows has no name for it.
+const CONTROLLING_TERMINAL: &[u8] = b"/dev/tty";
 
 pub struct StdHost {
     /// A verbatim path: all the program sees, or with `has_drives` what is not on a drive.
@@ -98,6 +105,16 @@ impl StdHost {
     }
 }
 
+impl StdHost {
+    /// The path for a call that changes something, which the list of drives cannot be.
+    fn changeable(&self, path: &[u8]) -> Result<String, Errno> {
+        match self.place(path)? {
+            Place::DriveList => Err(Errno::EROFS),
+            Place::Disk(path) => Ok(path),
+        }
+    }
+}
+
 fn directory_text(directory: &Path) -> io::Result<String> {
     let directory = directory.canonicalize()?;
     let text = directory.to_str().map(str::to_string);
@@ -115,10 +132,14 @@ impl UserHost for StdHost {
 
     fn standard_stream(&mut self, number: u32) -> Option<Box<dyn HostFile>> {
         let stream = StandardStream::new(number, &mut self.console)?;
-        Some(Box::new(stream))
+        Some(Box::new(stream.with_paths(self.has_drives)))
     }
 
     fn open(&mut self, path: &[u8], options: &OpenOptions) -> Result<Box<dyn HostFile>, Errno> {
+        if path == CONTROLLING_TERMINAL {
+            let terminal = StandardStream::new(stream::CONSOLE_NUMBER, &mut self.console);
+            return Ok(Box::new(terminal.ok_or(Errno::ENXIO)?));
+        }
         match self.place(path)? {
             Place::DriveList if options.write || options.create => Err(Errno::EISDIR),
             Place::DriveList => Ok(Box::new(DriveList)),
@@ -140,6 +161,87 @@ impl UserHost for StdHost {
         match self.place(path)? {
             Place::DriveList => Err(Errno::EINVAL),
             Place::Disk(path) => disk::read_link(&path, self.link_root()),
+        }
+    }
+
+    fn read_directory(&mut self, path: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
+        let mut entries = match self.place(path)? {
+            Place::DriveList => return Ok(directory::drives()),
+            Place::Disk(path) => directory::read_directory(&path, self.link_root())?,
+        };
+        if self.has_drives && components(path).is_empty() {
+            // The sysroot's own directories of such names cannot be reached.
+            entries.retain(|entry| drive_letter(&entry.name).is_none());
+            entries.extend(directory::drives());
+        }
+        Ok(entries)
+    }
+
+    fn create_directory(&mut self, path: &[u8], _permissions: u16) -> Result<(), Errno> {
+        match self.place(path)? {
+            Place::DriveList => Err(Errno::EEXIST),
+            Place::Disk(path) => directory::create_directory(&path),
+        }
+    }
+
+    fn remove_directory(&mut self, path: &[u8]) -> Result<(), Errno> {
+        directory::remove(&self.changeable(path)?, true, self.link_root())
+    }
+
+    fn remove_file(&mut self, path: &[u8]) -> Result<(), Errno> {
+        directory::remove(&self.changeable(path)?, false, self.link_root())
+    }
+
+    fn rename(&mut self, from: &[u8], to: &[u8], mode: RenameMode) -> Result<(), Errno> {
+        let (from, to) = (self.changeable(from)?, self.changeable(to)?);
+        directory::rename(&from, &to, mode, self.link_root())
+    }
+
+    fn link(&mut self, from: &[u8], to: &[u8]) -> Result<(), Errno> {
+        directory::link(&self.changeable(from)?, &self.changeable(to)?)
+    }
+
+    fn create_symlink(&mut self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
+        directory::create_symlink(target, &self.changeable(path)?)
+    }
+
+    fn set_permissions(&mut self, path: &[u8], permissions: u16) -> Result<(), Errno> {
+        directory::set_permissions(&self.changeable(path)?, permissions, self.link_root())
+    }
+
+    fn set_owner(
+        &mut self,
+        path: &[u8],
+        user: Option<u32>,
+        group: Option<u32>,
+    ) -> Result<(), Errno> {
+        path_metadata(&self.changeable(path)?, false, self.link_root())?;
+        directory::check_owner(user, group)
+    }
+
+    fn set_times(
+        &mut self,
+        path: &[u8],
+        accessed: Option<i64>,
+        modified: Option<i64>,
+    ) -> Result<(), Errno> {
+        let path = self.changeable(path)?;
+        directory::set_times(&path, accessed, modified, self.link_root())
+    }
+
+    fn check_access(&mut self, path: &[u8], access: FileAccess) -> Result<(), Errno> {
+        match self.place(path)? {
+            Place::DriveList if access.write => Err(Errno::EROFS),
+            Place::DriveList => Ok(()),
+            Place::Disk(path) => directory::check_access(&path, access, self.link_root()),
+        }
+    }
+
+    fn statistics(&mut self, path: &[u8]) -> Result<FilesystemStatistics, Errno> {
+        match self.place(path)? {
+            // Of no size.
+            Place::DriveList => Ok(FilesystemStatistics::default()),
+            Place::Disk(path) => directory::statistics(&path, self.link_root()),
         }
     }
 

@@ -1,11 +1,18 @@
 //! The program's descriptors 0 to 2: a console, a pipe or a file, none of which blocks here.
 
 use std::fs::{File, OpenOptions as StdOpenOptions};
-use std::os::windows::io::AsRawHandle;
+use std::io::{Seek, SeekFrom};
+use std::mem::ManuallyDrop;
+use std::os::windows::fs::FileExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use uemulator::{Errno, FileKind, HostFile, HostToken, Metadata, PollEvents, PollRequest};
+use uemulator::termios::{ECHO, ICANON, ICRNL, ISIG, ONLCR, OPOST};
+use uemulator::{
+    Errno, FileKind, HostFile, HostToken, Metadata, PollEvents, PollRequest, SeekOrigin, Terminal,
+    TerminalChange, Termios, WindowSize,
+};
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -17,11 +24,15 @@ use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
 
+use super::directory::path_of;
 use super::disk::handle_metadata;
-use super::errors::{check, last_errno};
-use crate::user_host::console_text::{LineEditor, Utf8Decoder};
+use super::errors::{check, errno, last_errno};
+use crate::user_host::console_text::{InputSettings, LineEditor, Utf8Decoder};
+use crate::user_host::windows_names::to_guest;
 
 const STREAMS: [STD_HANDLE; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+/// Of `/dev/tty`, where it would be one of the standard streams.
+pub const CONSOLE_NUMBER: u32 = 3;
 /// Linux's device numbers of `/dev/pts/0` and `/dev/null`.
 const TERMINAL_DEVICE: u64 = 0x8800;
 const NULL_DEVICE: u64 = 0x103;
@@ -69,6 +80,9 @@ pub struct Console {
 struct ConsoleState {
     /// The input mode is ours. Left alone until the program wants input.
     is_reading: bool,
+    /// Nothing is written until the program resumes it.
+    is_paused: bool,
+    settings: Termios,
     editor: LineEditor,
     /// The first half of a character beyond the basic plane.
     surrogate: Option<u16>,
@@ -104,12 +118,8 @@ impl Console {
     fn collect_input(&self, state: &mut ConsoleState) {
         let handle = self.input.as_raw_handle();
         if !state.is_reading {
-            // Lines are edited here: a read in Windows' line mode blocks until there is one.
-            let changed = ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT;
-            let mode = self.input_mode & !changed | ENABLE_PROCESSED_INPUT;
-            // SAFETY: an open console handle.
-            unsafe { SetConsoleMode(handle, mode) };
             state.is_reading = true;
+            self.apply_input_mode(&state.settings);
         }
         loop {
             let mut waiting = 0;
@@ -131,6 +141,24 @@ impl Console {
             }
             for record in &records[..count as usize] {
                 self.take_record(state, record);
+            }
+        }
+    }
+
+    fn apply_input_mode(&self, settings: &Termios) {
+        // Lines are edited here: a read in Windows' line mode blocks until there is one.
+        let changed = ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT;
+        let mut mode = self.input_mode & !changed;
+        if settings.local & ISIG != 0 {
+            mode |= ENABLE_PROCESSED_INPUT;
+        }
+        // The arrows and the other keys without a character as escape sequences. Consoles before
+        // Windows 10 refuse all of the mode for it.
+        let handle = self.input.as_raw_handle();
+        // SAFETY: an open console handle.
+        unsafe {
+            if SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_INPUT) == 0 {
+                SetConsoleMode(handle, mode);
             }
         }
     }
@@ -189,7 +217,12 @@ impl Console {
     }
 
     fn write(&self, bytes: &[u8]) -> Result<usize, Errno> {
-        let text = self.state.lock().unwrap().written.decode(bytes);
+        let mut state = self.state.lock().unwrap();
+        if state.is_paused {
+            return Err(Errno::EAGAIN);
+        }
+        let text = state.written.decode(bytes);
+        drop(state);
         self.show(&text)?;
         Ok(bytes.len())
     }
@@ -198,6 +231,70 @@ impl Console {
         let mut state = self.state.lock().unwrap();
         self.collect_input(&mut state);
         state.editor.read(buffer).ok_or(Errno::EAGAIN)
+    }
+}
+
+impl Terminal for Console {
+    fn attributes(&self) -> Result<Termios, Errno> {
+        Ok(self.state.lock().unwrap().settings.clone())
+    }
+
+    fn set_attributes(&self, new: &Termios, when: TerminalChange) -> Result<(), Errno> {
+        if when == TerminalChange::AfterOutputDroppingInput {
+            self.flush(true, false)?;
+        }
+        let mut state = self.state.lock().unwrap();
+        // What was typed until now was typed under the old settings.
+        self.collect_input(&mut state);
+        state.settings = new.clone();
+        state.editor.set_settings(InputSettings {
+            canonical: new.local & ICANON != 0,
+            echo: new.local & ECHO != 0,
+            return_is_newline: new.input & ICRNL != 0,
+        });
+        self.apply_input_mode(new);
+        let mut mode =
+            self.output_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        if new.output & (OPOST | ONLCR) != OPOST | ONLCR {
+            mode |= DISABLE_NEWLINE_AUTO_RETURN;
+        }
+        // Refused by old consoles, which know none of this.
+        // SAFETY: an open console handle.
+        unsafe { SetConsoleMode(self.output.as_raw_handle(), mode) };
+        Ok(())
+    }
+
+    fn window_size(&self) -> Result<WindowSize, Errno> {
+        let mut buffer = CONSOLE_SCREEN_BUFFER_INFO::default();
+        // SAFETY: an open console handle, and a structure of the right type.
+        check(unsafe { GetConsoleScreenBufferInfo(self.output.as_raw_handle(), &mut buffer) })?;
+        // The buffer itself is as long as what can be scrolled back to.
+        let window = buffer.srWindow;
+        let length = |first: i16, last: i16| (last - first + 1).max(0) as u16;
+        Ok(WindowSize {
+            rows: length(window.Top, window.Bottom),
+            columns: length(window.Left, window.Right),
+            ..Default::default()
+        })
+    }
+
+    /// The window is the user's.
+    fn set_window_size(&self, _size: WindowSize) -> Result<(), Errno> {
+        Err(Errno::EPERM)
+    }
+
+    fn flush(&self, input: bool, _output: bool) -> Result<(), Errno> {
+        if input {
+            self.state.lock().unwrap().editor.clear();
+            // SAFETY: an open console handle.
+            check(unsafe { FlushConsoleInputBuffer(self.input.as_raw_handle()) })?;
+        }
+        Ok(())
+    }
+
+    fn pause_output(&self, pause: bool) -> Result<(), Errno> {
+        self.state.lock().unwrap().is_paused = pause;
+        Ok(())
     }
 }
 
@@ -225,11 +322,40 @@ pub struct StandardStream {
     number: u32,
     handle: StandardHandle,
     kind: StreamKind,
+    /// The program sees the drives, so a redirected stream's file has a name for it.
+    has_paths: bool,
 }
 
 impl StandardStream {
+    pub fn with_paths(self, has_paths: bool) -> Self {
+        StandardStream { has_paths, ..self }
+    }
+
+    /// The handle for `std`, which must not close it.
+    fn disk_file(&self) -> Result<ManuallyDrop<File>, Errno> {
+        if !matches!(self.kind, StreamKind::Disk) {
+            return Err(Errno::ESPIPE);
+        }
+        // SAFETY: the handle stays open for the whole run, and is not closed on drop.
+        Ok(ManuallyDrop::new(unsafe {
+            File::from_raw_handle(self.handle.0)
+        }))
+    }
+
     /// `None` if this process was started without it.
     pub fn new(number: u32, console: &mut Option<Arc<Console>>) -> Option<Self> {
+        if number == CONSOLE_NUMBER {
+            if console.is_none() {
+                *console = Console::open().map(Arc::new);
+            }
+            let console = console.clone()?;
+            return Some(StandardStream {
+                number,
+                handle: StandardHandle(console.input.as_raw_handle()),
+                kind: StreamKind::Console(console),
+                has_paths: false,
+            });
+        }
         let handle = standard_handle(number)?;
         // SAFETY: an open handle.
         let kind = match unsafe { GetFileType(handle.0) } {
@@ -247,6 +373,7 @@ impl StandardStream {
             number,
             handle,
             kind,
+            has_paths: false,
         })
     }
 
@@ -372,6 +499,77 @@ impl HostFile for StandardStream {
     fn token(&self) -> Option<HostToken> {
         Some(HostToken(self.number as u64))
     }
+
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> Result<usize, Errno> {
+        keeping_position(&*self.disk_file()?, |file| file.seek_read(buffer, offset))
+    }
+
+    fn write_at(&self, bytes: &[u8], offset: u64) -> Result<usize, Errno> {
+        keeping_position(&*self.disk_file()?, |file| file.seek_write(bytes, offset))
+    }
+
+    fn set_size(&self, size: u64) -> Result<(), Errno> {
+        let file = self.disk_file().map_err(|_| Errno::EINVAL)?;
+        file.set_len(size).map_err(errno)
+    }
+
+    fn sync(&self) -> Result<(), Errno> {
+        let file = self.disk_file().map_err(|_| Errno::EINVAL)?;
+        file.sync_all().map_err(errno)
+    }
+
+    /// The position is shared with whoever started the emulator, as `(a & b) > file` needs.
+    fn seek(&self, offset: i64, from: SeekOrigin) -> Result<u64, Errno> {
+        let position = match from {
+            SeekOrigin::Start => SeekFrom::Start(u64::try_from(offset).map_err(|_| Errno::EINVAL)?),
+            SeekOrigin::Current => SeekFrom::Current(offset),
+            SeekOrigin::End => SeekFrom::End(offset),
+        };
+        (&*self.disk_file()?).seek(position).map_err(errno)
+    }
+
+    fn path(&self) -> Option<Vec<u8>> {
+        let file = self.disk_file().ok().filter(|_| self.has_paths)?;
+        to_guest(&path_of(&file).ok()?, None)
+    }
+
+    fn available(&self) -> Result<usize, Errno> {
+        match &self.kind {
+            StreamKind::Console(console) => {
+                let mut state = console.state.lock().unwrap();
+                console.collect_input(&mut state);
+                Ok(state.editor.available())
+            }
+            StreamKind::Pipe => match peek_pipe(self.handle.0) {
+                PipeState::Open(available) => Ok(available),
+                PipeState::Ended => Ok(0),
+                PipeState::Opaque => Err(Errno::ENOTTY),
+            },
+            StreamKind::Disk => {
+                let position = self.seek(0, SeekOrigin::Current)?;
+                Ok(self.metadata()?.size.saturating_sub(position) as usize)
+            }
+            StreamKind::Other => Err(Errno::ENOTTY),
+        }
+    }
+
+    fn terminal(&self) -> Option<&dyn Terminal> {
+        match &self.kind {
+            StreamKind::Console(console) => Some(&**console),
+            _ => None,
+        }
+    }
+}
+
+/// Reading and writing at an offset moves the position on Windows, which Linux's `pread` does not.
+fn keeping_position(
+    mut file: &File,
+    transfer: impl FnOnce(&File) -> std::io::Result<usize>,
+) -> Result<usize, Errno> {
+    let position = file.stream_position().map_err(errno)?;
+    let result = transfer(file);
+    file.seek(SeekFrom::Start(position)).map_err(errno)?;
+    result.map_err(errno)
 }
 
 /// `UserHost::wait` over standard streams.
@@ -441,6 +639,7 @@ mod tests {
             number: 0,
             handle: StandardHandle(file.as_raw_handle()),
             kind: StreamKind::Pipe,
+            has_paths: false,
         }
     }
 
