@@ -1528,19 +1528,21 @@ impl Cpu {
                 self.sse_gate()?;
             }
             let addr = self.linear_address(i, self.effective_address(i, next))?;
+            // REX.W selects 64-bit x87 pointers in the images.
+            let wide = i.opsize == 8;
             match reg {
                 GROUP_AE_CLRSSBSY if i.rep == REP_REPE => self.clrssbsy(addr)?,
-                0 => self.fxsave(addr)?,
-                1 => self.fxrstor(addr)?,
-                // xsave, xrstor, xsaveopt (REX.W selects the 64-bit pointer layout, identical here)
-                4 => self.xsave(addr)?,
-                5 => self.xrstor(addr)?,
+                0 => self.fxsave(addr, wide)?,
+                1 => self.fxrstor(addr, wide)?,
+                // xsave, xrstor, xsaveopt
+                4 => self.xsave(addr, wide)?,
+                5 => self.xrstor(addr, wide)?,
                 // 66 0F AE /6 is clwb, not xsaveopt: a cache-line write back, which like clflush
                 // only needs the access check here
                 6 if i.p66 => {
                     self.read(addr, 1)?;
                 }
-                6 => self.xsave(addr)?,
+                6 => self.xsave(addr, wide)?,
                 2 => {
                     let v = self.read(addr, 4)? as u32;
                     if v & !MXCSR_VALID_BITS != 0 {

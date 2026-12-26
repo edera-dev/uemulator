@@ -17,15 +17,19 @@ from hwcorpus import (Case, assemble, run_on_host, write_corpus, write_tests, ca
                       unique_names, Reject,
                       CODE_BASE, SCRATCH, STACK_TOP, GPR_INDEX, ARITH, DF, CF, PF, AF, ZF,
                       SF, OF, SZP, OVERRIDE_MXCSR, OVERRIDE_FCW, OVERRIDE_RFLAGS)
+import categories_approx_forms
 import categories_int
 import categories_vec
 import categories_misc
+import categories_undefined
+import categories_undefined_state
 import categories_user
 import code16
 import opcode_map
 import programs
 import segment_state
 import segments
+import smc_categories
 import sweep
 
 CATEGORIES = {}
@@ -38,7 +42,11 @@ for module in (
     CATEGORIES.update(module.CATEGORIES)
 # Categories with a test per instruction form rather than per case.
 GROUPED = {
+    **categories_approx_forms.CATEGORIES,
+    **categories_undefined.CATEGORIES,
+    **categories_undefined_state.CATEGORIES,
     **categories_user.CATEGORIES,
+    **smc_categories.CATEGORIES,
     **sweep.CATEGORIES,
     **segments.CATEGORIES,
     **code16.CATEGORIES,

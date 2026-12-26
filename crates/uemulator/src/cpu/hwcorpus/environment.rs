@@ -9,8 +9,8 @@ use super::{SCRATCH, STACK_MAP, STACK_MAP_END};
 use crate::cpu::flags::IF;
 use crate::cpu::sys::{CR0_NE, CR4_FSGSBASE, EFER_SCE};
 use crate::cpu::test_support::{
-    GDT_BASE, PAGE, PTE_NX, PTE_P, PTE_PRESENT_WRITABLE_USER, PTE_W, PageTables, TABLE_POOL,
-    descriptor,
+    GDT_BASE, PAGE, PTE_NX, PTE_P, PTE_PRESENT_WRITABLE_USER, PTE_PS, PTE_W, PageTables,
+    TABLE_POOL, descriptor,
 };
 use crate::cpu::{
     CR0_MP, CR0_WP, DescriptorTable, EFER_NXE, SEG_CS, SEG_DS, SEG_ES, SEG_FS, SEG_GS, SEG_SS, Seg,
@@ -113,4 +113,19 @@ pub(super) fn enter_user_process(h: &mut Harness, compat32: bool) {
     h.cpu.set_cpl(RING_3);
     h.cpu.flush_tlb();
     h.cpu.flush_decode();
+}
+
+/// Maps the code page's mapping a second time at `alias`, as `runner.c` does for the cases that
+/// store to code through another address. Both ends are 2 MiB aligned, so one large page does it.
+pub(super) fn map_code_alias(h: &mut Harness, alias: u64) {
+    const ENTRY_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+    const PAGE_DIRECTORY_POINTER_SHIFT: u64 = 30;
+    const PAGE_DIRECTORY_SHIFT: u64 = 21;
+    assert!(alias.is_multiple_of(CODE_MAP_BYTES) && alias >> PAGE_DIRECTORY_POINTER_SHIFT == 0);
+    let pointers = h.read_u64(TABLE_POOL) & ENTRY_ADDRESS;
+    let directory = h.read_u64(pointers) & ENTRY_ADDRESS;
+    let entry = directory + (alias >> PAGE_DIRECTORY_SHIFT) * 8;
+    assert_eq!(h.read_u64(entry), 0, "the alias covers something else");
+    h.write_u64(entry, CODE_MAP | PTE_PRESENT_WRITABLE_USER | PTE_PS);
+    h.cpu.flush_tlb();
 }

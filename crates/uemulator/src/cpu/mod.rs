@@ -306,6 +306,22 @@ impl Seg {
     }
 }
 
+/// Where the last x87 instruction that was not a control instruction is, and its memory operand:
+/// FIP, FCS, FOP, FDP and FDS in the state images, for an exception handler. Updated by every such
+/// instruction, as AMD's do; Intel's now leave FOP and FDP alone but for an unmasked exception
+/// (CPUID.7:EBX[6]) and have no selectors (EBX[13]).
+#[derive(Clone, Copy, Default, PartialEq, Debug, Snapshot)]
+pub(crate) struct X87Pointers {
+    /// The instruction's first byte, prefixes included, as an offset into its code segment.
+    pub instruction: u64,
+    pub instruction_selector: u16,
+    /// The low 3 bits of the first opcode byte, then ModRM.
+    pub opcode: u16,
+    /// An offset into its segment. Instructions without a memory operand leave it alone.
+    pub data: u64,
+    pub data_selector: u16,
+}
+
 #[derive(Clone, Copy, Default, Snapshot)]
 pub(crate) struct DescriptorTable {
     pub base: u64,
@@ -885,6 +901,7 @@ pub(crate) struct Cpu {
     /// x87 registers as raw 80-bit values, indexed by physical register; ST(i) is
     /// `st[(TOP + i) & 7]`.
     pub st: [[u8; 10]; 8],
+    pub x87_pointers: X87Pointers,
     /// Set by HLT, cleared when an interrupt is delivered.
     pub halted: bool,
     /// One-instruction interrupt inhibit after `mov ss` and after an `sti` that turned IF on.
@@ -1414,6 +1431,7 @@ impl Cpu {
             fsw: 0,
             ftw: 0,
             st: [[0; 10]; 8],
+            x87_pointers: X87Pointers::default(),
             halted: false,
             interrupt_shadow: false,
             software_interrupt: None,
