@@ -236,7 +236,12 @@ impl Cpu {
     /// for which code it may, `Policy` for which it pays.
     #[inline]
     pub(super) fn host_mmu_code_tag(&self) -> u64 {
-        if self.host_mmu_policy.may_run() && self.runs_direct() {
+        // The policy says no for nearly all code, so it goes first.
+        let user = self.cpl == USER_CPL;
+        if self.host_mmu_policy.may_run()
+            && self.host_mmu_policy.wants_direct(user, self.cr3)
+            && self.runs_direct()
+        {
             HOST_MMU_CODE_TAG
         } else {
             0
@@ -255,9 +260,9 @@ impl Cpu {
             && self.ram_base & (PAGE_BYTES - 1) == 0
             && self.jit.as_ref().is_none_or(|jit| jit.chains())
             && !self.shadow_stack_active()
-            && self
-                .host_mmu_policy
-                .wants_direct(self.cpl == USER_CPL, self.cr3)
+            // On the virtual clock the event deadlines have to stay where they are, which are too
+            // close together for the VM to pay.
+            && (self.wall_clock.is_some() || self.host_mmu_policy.is_always())
     }
 
     /// Whether the vCPU has a VM, made now if this is the first use. On the vCPU's own thread.
@@ -356,6 +361,8 @@ impl Cpu {
 
     /// Goes on without the VM for the rest of the run.
     pub(crate) fn give_up_host_mmu(&mut self, why: &str) {
+        #[cfg(test)]
+        crate::testkit::missing_host_mmu(why);
         self.host_mmu = None;
         if self.host_mmu_policy.give_up(why)
             && let Some(log) = &self.log
