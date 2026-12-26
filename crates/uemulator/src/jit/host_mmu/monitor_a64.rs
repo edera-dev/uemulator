@@ -23,7 +23,9 @@
 use core::mem::offset_of;
 
 use super::tables::{Rights, Tables};
-use super::{Entry, Fault, Mailbox, Platform as _, Probes, Reason, biased, platform::Platform};
+use super::{
+    Fault, Mailbox, Platform as _, Probes, Reason, Unavailable, biased, platform::Platform,
+};
 use crate::jit::a64::{Asm, XZR, system_register};
 
 /// What a platform sets before the vCPU first runs at EL1h with interrupts masked; everything
@@ -159,8 +161,8 @@ const VECTOR_WORDS: usize = 32;
 /// PSTATE masks the others and there is no EL0.
 const VECTOR_SYNCHRONOUS: u64 = 4;
 
-/// The virtual address bits of each half.
-pub(super) const ADDRESS_BITS: u64 = 48;
+/// The virtual address bits of each half: four levels of tables.
+const ADDRESS_BITS: u64 = 48;
 
 /// Memory attributes by the index table entries name them with. Normal write-back, read and
 /// write-allocate, non-transient is what Linux, macOS and Windows give a process's own memory;
@@ -395,7 +397,11 @@ pub(crate) struct Monitor {
 ///
 /// # Safety
 /// `block` is page-aligned zeroed memory of that size, and `physical` its place in the VM.
-pub(crate) unsafe fn build(block: *mut u8, physical: u64, tables: &mut Tables) -> Monitor {
+pub(crate) unsafe fn build(
+    block: *mut u8,
+    physical: u64,
+    tables: &mut Tables,
+) -> Result<Monitor, Unavailable> {
     let host = block as u64;
     let inside = |at: usize| biased(host + at as u64);
     let mut asm = Asm::new(inside(CODE_AT));
@@ -414,10 +420,18 @@ pub(crate) unsafe fn build(block: *mut u8, physical: u64, tables: &mut Tables) -
         crate::sys::flush_code(code, bytes);
     }
     let mut map = |at: usize, length: usize, rights| {
-        tables.map_biased(host + at as u64, length as u64, physical + at as u64, rights)
+        tables.map_biased(
+            host + at as u64,
+            length as u64,
+            physical + at as u64,
+            rights,
+        )
     };
-    map(CODE_AT, PAGE, Rights::EXECUTE);
-    map(MAILBOX_AT, BLOCK_BYTES - MAILBOX_AT, Rights::WRITE);
+    map(CODE_AT, PAGE, Rights::EXECUTE)?;
+    map(MAILBOX_AT, BLOCK_BYTES - MAILBOX_AT, Rights::WRITE)?;
+    if let Doorbell::Store(physical) = Platform::DOORBELL {
+        tables.map_device(DOORBELL_ADDRESS, physical)?;
+    }
     let ssbs = host_ssbs();
     let set_if = |condition: bool, bit: u64| if condition { bit } else { 0 };
     let state = VcpuState {
@@ -440,12 +454,12 @@ pub(crate) unsafe fn build(block: *mut u8, physical: u64, tables: &mut Tables) -
         cpacr_el1: CPACR_FPEN,
         tpidr_el1: inside(MAILBOX_AT),
     };
-    Monitor {
+    Ok(Monitor {
         state,
         // SAFETY: within the block.
         mailbox: unsafe { block.add(MAILBOX_AT) }.cast(),
         probes,
-    }
+    })
 }
 
 /// ESR_EL1's exception classes (Arm ARM D23.2.40) and the fields of a data abort's syndrome.
@@ -498,11 +512,4 @@ pub(crate) fn describe(mailbox: &Mailbox) -> String {
         text += &format!(", address {:#x}", mailbox.fault_address);
     }
     text
-}
-
-impl Entry {
-    /// The trampoline's arguments, of which `cpu` is the first, as addresses in the VM.
-    pub fn arguments(&self, cpu: u64) -> [u64; 4] {
-        [cpu, self.code, self.jump_cache, self.valid].map(biased)
-    }
 }
