@@ -72,9 +72,6 @@ pub(crate) const BIAS_GUARD: u64 = 1 << 31;
 /// Guest linear addresses the tables can hold are below this; the rest always recover.
 pub(crate) const GUEST_LINEAR_LIMIT: u64 = 1 << 47;
 
-/// The physical space of platforms that do not keep their own (`Platform::reserve`).
-static PHYSICAL: physical::PhysicalSpace = physical::PhysicalSpace::new();
-
 /// Why the VM cannot be had, for the machine's log.
 #[derive(Debug)]
 pub(crate) struct Unavailable(pub String);
@@ -102,26 +99,13 @@ pub(crate) trait Platform: Sized {
     #[cfg(target_arch = "aarch64")]
     const DOORBELL: monitor::Doorbell;
 
-    /// Whether the hypervisor is there and usable by this process, and the bits of physical
-    /// address its VMs have. Asked before anything is built.
-    fn physical_bits() -> Result<u32, Unavailable>;
+    /// Hands out the VM's physical addresses. A plain `PhysicalSpace` where each VM has a space of
+    /// its own.
+    type Space: Space;
 
-    /// A place in the VM's physical space for `length` bytes (whole granules) at `host`, equal to
-    /// it modulo 2 MiB, which nothing else has until `release`. Before `new`, because the vCPU's
-    /// state has physical addresses.
-    fn reserve(host: u64, length: u64) -> Result<u64, Unavailable> {
-        let end = 1 << Self::physical_bits()?;
-        PHYSICAL.reserve(host, length, end).ok_or_else(|| {
-            Unavailable(format!(
-                "{length:#x} bytes do not fit the hypervisor's physical address space"
-            ))
-        })
-    }
-
-    /// Gives back what `reserve` returned, once it is unmapped.
-    fn release(physical: u64, length: u64) {
-        PHYSICAL.release(physical, length);
-    }
+    /// The space for a new VM, asked for before anything is built: an error if the hypervisor is
+    /// not there or not usable by this process.
+    fn space() -> Result<Self::Space, Unavailable>;
 
     /// A VM with one vCPU in the architectural state `state`, about to run at its entry point.
     /// Nothing is mapped yet.
@@ -136,6 +120,18 @@ pub(crate) trait Platform: Sized {
     /// `run` goes on after it. Interruptions by the host (signals) are not returned. An error is
     /// any other exit: a bug in the monitor or something the hypervisor cannot do.
     fn run(&mut self) -> Result<(), String>;
+}
+
+/// Hands out physical addresses of one VM. `HostMmu` has it from before the platform is made, as
+/// the vCPU's first state has physical addresses, until after it is dropped. Dropping it gives
+/// back everything it handed out.
+pub(crate) trait Space {
+    /// A place for `length` bytes at `host` (whole granules), equal to it modulo 2 MiB, which
+    /// nothing else has until `release`.
+    fn reserve(&mut self, host: u64, length: u64) -> Result<u64, Unavailable>;
+
+    /// Gives back what `reserve` returned, once it is unmapped.
+    fn release(&mut self, physical: u64, length: u64);
 }
 
 /// Host code of a block, as offsets into it: an access that faults in `start..end` goes on at
@@ -313,26 +309,10 @@ impl Drop for Memory {
     }
 }
 
-/// A region with its place in the VM's physical space, kept until this is dropped: after the
-/// region is unmapped, or the VM is gone.
-struct Reservation {
-    region: Region,
-}
-
-impl Reservation {
-    /// Fills in `region.physical`.
-    fn for_region(region: Region) -> Result<Reservation, Unavailable> {
-        let physical = <platform::Platform as Platform>::reserve(region.host, region.length)?;
-        Ok(Reservation {
-            region: Region { physical, ..region },
-        })
-    }
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        <platform::Platform as Platform>::release(self.region.physical, self.region.length);
-    }
+/// `region` with a place in the VM's physical space.
+fn placed(space: &mut impl Space, region: Region) -> Result<Region, Unavailable> {
+    let physical = space.reserve(region.host, region.length)?;
+    Ok(Region { physical, ..region })
 }
 
 /// The distinct stretches of whole `granule`s that `pieces` are in, in order, each with the
@@ -371,17 +351,17 @@ fn rounded_out(pieces: &[Region], granule: u64) -> Vec<Region> {
 /// A vCPU's VM. In `Cpu::host_mmu` for as long as the vCPU has one, also while it runs: the
 /// helpers it calls reach `tables` through the `Cpu` to forget translations.
 pub(crate) struct HostMmu {
-    // First, so it is dropped before the memory it maps and the places that memory has.
+    // First, so it is dropped before the memory it maps and the space that memory is in.
     platform: platform::Platform,
     pub tables: Tables,
     /// The monitor's code, descriptors, mailbox and stacks.
     _block: Memory,
-    _places: [Reservation; 2],
+    space: <platform::Platform as Platform>::Space,
     mailbox: *mut Mailbox,
     /// What the last `set_regions` was given.
     given: Vec<(HostMemory, u64, u64)>,
     /// What it mapped: in the platform, by its granule, and in the tables, by page.
-    mapped: Vec<Reservation>,
+    mapped: Vec<Region>,
     pages: Vec<Region>,
     ram_physical: u64,
     /// The last fault whose page was mapped, and how often in a row.
@@ -398,8 +378,8 @@ impl HostMmu {
     /// Makes the VM, checks it with a few accesses and faults of its own, and returns why not if
     /// anything is off. On the vCPU's thread.
     pub fn new() -> Result<HostMmu, Unavailable> {
-        <platform::Platform as Platform>::physical_bits()?;
-        let place = |memory: &Memory, bytes: usize, executable| {
+        let mut space = <platform::Platform as Platform>::space()?;
+        let mut place = |memory: &Memory, bytes: usize, executable| {
             let piece = Region {
                 host: memory.base() as u64,
                 length: bytes as u64,
@@ -407,25 +387,26 @@ impl HostMmu {
                 writable: true,
                 executable,
             };
-            Reservation::for_region(rounded_out(&[piece], platform::Platform::MAP_GRANULE)[0])
+            let region = rounded_out(&[piece], platform::Platform::MAP_GRANULE)[0];
+            placed(&mut space, region)
         };
         let table_memory = Memory::new(Tables::BYTES);
         let table_place = place(&table_memory, Tables::BYTES, false)?;
         let block = Memory::new(monitor::BLOCK_BYTES);
         let block_place = place(&block, monitor::BLOCK_BYTES, true)?;
-        let mut tables = Tables::new(table_memory, table_place.region.physical);
+        let mut tables = Tables::new(table_memory, table_place.physical);
         // SAFETY: the block has that size, and is zeroed.
         let monitor =
-            unsafe { monitor::build(block.base(), block_place.region.physical, &mut tables) }?;
+            unsafe { monitor::build(block.base(), block_place.physical, &mut tables) }?;
         tables.take_flush();
         let mut platform = <platform::Platform as Platform>::new(&monitor.state)?;
-        platform.map(&table_place.region)?;
-        platform.map(&block_place.region)?;
+        platform.map(&table_place)?;
+        platform.map(&block_place)?;
         let mut mmu = HostMmu {
             platform,
             tables,
             _block: block,
-            _places: [table_place, block_place],
+            space,
             mailbox: monitor.mailbox,
             given: Vec::new(),
             mapped: Vec::new(),
@@ -465,10 +446,10 @@ impl HostMmu {
             })
             .collect();
         let wanted = rounded_out(&pieces, platform::Platform::MAP_GRANULE);
-        let is = |place: &Reservation, wanted: &Region| {
+        let is = |mapped: &Region, wanted: &Region| {
             let region = Region {
                 physical: 0,
-                ..place.region
+                ..*mapped
             };
             region == *wanted
         };
@@ -476,21 +457,21 @@ impl HostMmu {
             if wanted.iter().any(|region| is(&old, region)) {
                 self.mapped.push(old);
             } else {
-                self.platform.unmap(&old.region)?;
+                self.platform.unmap(&old)?;
+                self.space.release(old.physical, old.length);
             }
         }
         for region in &wanted {
             if !self.mapped.iter().any(|old| is(old, region)) {
-                let place = Reservation::for_region(*region)?;
-                self.platform.map(&place.region)?;
-                self.mapped.push(place);
+                let region = placed(&mut self.space, *region)?;
+                self.platform.map(&region)?;
+                self.mapped.push(region);
             }
         }
         let physical = |host: u64| {
             let region = self
                 .mapped
                 .iter()
-                .map(|place| place.region)
                 .find(|region| (region.host..region.host + region.length).contains(&host))
                 .expect("every piece is in one of the regions it was rounded out to");
             region.physical + (host - region.host)

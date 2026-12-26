@@ -3,6 +3,7 @@
 #[cfg(target_arch = "aarch64")]
 mod a64;
 
+use super::physical::PhysicalSpace;
 use super::{Region, Unavailable, VcpuState};
 
 pub(crate) struct Platform {}
@@ -15,7 +16,9 @@ impl super::Platform for Platform {
     #[cfg(target_arch = "aarch64")]
     const DOORBELL: super::monitor::Doorbell = super::monitor::Doorbell::Store(0);
 
-    fn physical_bits() -> Result<u32, Unavailable> {
+    type Space = PhysicalSpace;
+
+    fn space() -> Result<PhysicalSpace, Unavailable> {
         Err(Unavailable("not implemented".into()))
     }
 
