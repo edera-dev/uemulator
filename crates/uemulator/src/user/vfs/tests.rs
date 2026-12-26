@@ -579,3 +579,25 @@ fn a_process_file_has_no_end_to_seek_to() {
         Err(Errno::EINVAL)
     );
 }
+
+#[test]
+fn a_pseudo_terminal_has_a_path_without_the_hosts_help() {
+    // The host has no /dev/pts.
+    let mut fixture = Fixture::new(|_| ());
+    let master = fixture.open("/dev/ptmx", RDWR).expect("a new one");
+    // It starts locked: TIOCSPTLCK.
+    const TIOCSPTLCK: u64 = 0x4004_5431;
+    let unlocked = fixture.strings;
+    fixture
+        .kernel
+        .write(&fixture.task, unlocked, &[0; 4])
+        .expect("mapped");
+    assert_eq!(fixture.call(IOCTL, &[master, TIOCSPTLCK, unlocked]), Ok(0));
+    let slave = fixture.open("/dev/pts/0", RDWR).expect("the other side");
+    fixture.write_text(slave, "hello");
+    assert_eq!(fixture.read_all(master), "hello");
+    assert_eq!(fixture.open("/dev/pts/7", RDWR), Err(Errno::ENOENT));
+    assert!(fixture.with_path(ACCESS, "/dev/pts", &[0]).is_ok());
+    let entries = fixture.kernel.list(b"/dev/pts").expect("a directory");
+    assert!(entries.iter().any(|entry| entry.name == b"0"));
+}

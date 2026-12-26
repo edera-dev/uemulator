@@ -82,7 +82,7 @@ struct State {
 }
 
 pub(crate) struct Pty {
-    number: u32,
+    pub number: u32,
     state: Mutex<State>,
     queue: WaitQueue,
     signals: TerminalSignals,
