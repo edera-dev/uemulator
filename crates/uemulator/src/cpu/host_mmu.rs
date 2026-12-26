@@ -359,6 +359,8 @@ impl Cpu {
 
     /// Goes on without the VM for the rest of the run.
     pub(crate) fn give_up_host_mmu(&mut self, why: &str) {
+        #[cfg(test)]
+        crate::testkit::missing_host_mmu(why);
         self.host_mmu = None;
         if self.host_mmu_policy.give_up(why)
             && let Some(log) = &self.log

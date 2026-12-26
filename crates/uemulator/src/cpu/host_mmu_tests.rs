@@ -163,7 +163,8 @@ fn whatever_flushes_the_tlb_empties_the_tables() {
         ("cr3", |cpu| cpu.write_cr3(cpu.cr3).unwrap()),
         ("pkru", |cpu| {
             cpu.cr4 |= CR4_PKE;
-            cpu.set_pkru(cpu.pkru ^ 0b11);
+            // Of key 1; the page has key 0.
+            cpu.set_pkru(cpu.pkru ^ 0b1100);
         }),
         ("privilege", |cpu| set_cpl(cpu, 0)),
     ];
@@ -261,4 +262,94 @@ fn a_page_that_cannot_be_mapped_any_more_is_unmapped() {
     h.cpu.flush_tlb();
     assert!(!h.cpu.host_mmu_map(VA, READ));
     assert_eq!(mapping(&h.cpu, VA), None);
+}
+
+/// What needs the VM: skipped without a hypervisor, unless `UEMULATOR_TEST_REQUIRE_HOST_MMU=1`.
+mod in_the_vm {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::HostMmuMode;
+    use crate::jit::host_mmu::{MachineStatus, Policy, tests::vm_or_skip};
+    use crate::testkit::{R8, RAX, RCX, RDI, RSI, fake_bzimage, run_machine};
+
+    const COUNT: u64 = 1000;
+    /// mov ecx, COUNT; mov [rdi+rcx*8], rcx; add rax, [rdi+rcx*8]; dec ecx; jnz back; hlt
+    const SUM: [u8; 18] = [
+        0xb9, 0xe8, 0x03, 0x00, 0x00, 0x48, 0x89, 0x0c, 0xcf, 0x48, 0x03, 0x04, 0xcf, 0xff, 0xc9,
+        0x75, 0xf4, 0xf4,
+    ];
+
+    /// A harness whose JIT runs everything in the VM.
+    fn direct(code: &[u8]) -> Option<(Harness, Arc<MachineStatus>)> {
+        vm_or_skip()?;
+        let mut h = Harness::new(code);
+        assert!(h.enable_jit());
+        let status = Arc::new(MachineStatus::default());
+        h.cpu.host_mmu_policy = Policy::new(HostMmuMode::On, status.clone());
+        Some((h, status))
+    }
+
+    #[test]
+    fn a_snippet_runs_in_the_vm() {
+        let Some((mut h, status)) = direct(&SUM) else {
+            return;
+        };
+        h.cpu.gpr[RDI] = SCRATCH;
+        h.cpu.gpr[RAX] = 0;
+        h.run_to_halt();
+        assert_eq!(h.cpu.gpr[RAX], COUNT * (COUNT + 1) / 2);
+        assert_eq!(h.cpu.gpr[RCX], 0);
+        assert_eq!(h.read_u64(SCRATCH + 8 * COUNT), COUNT);
+        assert!(status.runs() > 0, "{}", status.report(HostMmuMode::On));
+        assert!(h.cpu.host_mmu.is_some());
+    }
+
+    /// lea rdi, [SCRATCH]; then `SUM`, and a reset through the keyboard controller.
+    #[test]
+    fn a_machine_runs_in_the_vm() {
+        if vm_or_skip().is_none() {
+            return;
+        }
+        let mut code = vec![0xbf];
+        code.extend((SCRATCH as u32).to_le_bytes());
+        code.extend(&SUM[..SUM.len() - 1]);
+        // mov al, 0xfe; out 0x64, al; hlt
+        code.extend([0xb0, 0xfe, 0xe6, 0x64, 0xf4]);
+        let run = run_machine(
+            fake_bzimage(&code),
+            crate::JitMode::On,
+            std::time::Duration::from_secs(60),
+            |config| config.host_mmu(HostMmuMode::On),
+        );
+        assert_eq!(run.exit, crate::ExitReason::Reset);
+        assert!(run.host_mmu_runs > 0);
+    }
+
+    /// The hooks once more with a processor's TLB behind the tables: each store is followed by
+    /// something that takes the page away, and another one that has to notice.
+    #[test]
+    fn a_remapped_page_is_not_reached_through_the_vms_tlb() {
+        /// mov [rdi], rax; mov [rsi], r8; invlpg [rdi]; mov [rdi], rax; hlt
+        const CODE: [u8; 13] = [
+            0x48, 0x89, 0x07, 0x4c, 0x89, 0x06, 0x0f, 0x01, 0x3f, 0x48, 0x89, 0x07, 0xf4,
+        ];
+        let Some((mut h, status)) = direct(&CODE) else {
+            return;
+        };
+        let mut tables = PageTables::new(&mut h.cpu);
+        for region in 0..8 {
+            let address = region * TWO_MIB;
+            tables.map(&mut h.cpu, address, address, &[FULL, FULL, FULL]);
+        }
+        let leaf = tables.map(&mut h.cpu, VA, PA, &[FULL; 4]);
+        h.cpu.flush_tlb();
+        h.cpu.gpr[RDI] = VA;
+        h.cpu.gpr[RSI] = leaf;
+        h.cpu.gpr[R8] = NEW_PA | FULL;
+        h.cpu.gpr[RAX] = 7;
+        h.run_to_halt();
+        assert_eq!((h.read_u64(PA), h.read_u64(NEW_PA)), (7, 7));
+        assert!(status.runs() > 0);
+    }
 }
