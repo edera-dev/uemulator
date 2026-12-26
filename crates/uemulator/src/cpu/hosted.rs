@@ -43,7 +43,10 @@ impl Cpu {
         }
     }
 
-    pub(crate) fn begin_quantum(&mut self, instructions: u64) {
+    /// With `others_wait`, `pause` ends the quantum: whoever a spinning task waits for has to run.
+    pub(crate) fn begin_quantum(&mut self, instructions: u64, others_wait: bool) {
+        self.multi = others_wait;
+        self.pause_resume_event = 0;
         self.next_event = self.icount + instructions;
     }
 

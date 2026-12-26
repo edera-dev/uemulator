@@ -1,7 +1,9 @@
 //! Tasks (threads) and the processes they make up.
 
+use super::UserExit;
 use super::address_space::AddressSpace;
 use super::context::Context;
+use super::credentials::Credentials;
 use super::file::{FileTable, OpenFile};
 use super::host::PollEvents;
 use super::signal::{ProcessSignals, SignalHandlers, SignalSet, TaskSignals};
@@ -26,8 +28,8 @@ pub(crate) struct Filesystem {
 
 /// Why a task sleeps in a system call. When any of it comes true the call is executed again from
 /// the start (`rip` still points at it) with `Task::resumed` saying which; it must not have had
-/// effects yet.
-#[derive(Default)]
+/// effects yet. It may also run again for no reason: `Kernel::wake` says only that something changed.
+#[derive(Clone, Default)]
 pub(crate) struct Wait {
     pub files: Vec<(Arc<OpenFile>, PollEvents)>,
     /// `Kernel::now_ns` at which to give up.
@@ -47,6 +49,9 @@ pub(crate) enum Resumed {
     Signal,
 }
 
+/// `clone` copies one of these and changes what is the child's own, so a field added here is
+/// inherited unless `Kernel::create_task` says otherwise.
+#[derive(Clone)]
 pub(crate) struct Task {
     pub id: TaskId,
     /// The process, which is the id of its first task.
@@ -67,19 +72,151 @@ pub(crate) struct Task {
     pub sleep_deadline_ns: Option<u64>,
     /// Where to write 0 and wake a futex when it exits (`CLONE_CHILD_CLEARTID`).
     pub clear_child_tid: u64,
-    /// Time it has run, up to its last turn.
+    /// `comm`, at most `MAX_NAME` bytes.
+    pub name: Vec<u8>,
+    pub credentials: Credentials,
+    pub usage: Usage,
+    /// It sleeps in `wait4` or `waitid`, or did: `Kernel::child_changed` wakes it.
+    pub awaits_child: bool,
+    /// The child its `vfork` made, until that child has let it go. The sleep of such a call cannot
+    /// be ended by a signal: the child is using its stack.
+    pub vfork_child: Option<TaskId>,
+    /// The task that sleeps until this one runs another program or exits.
+    pub vfork_parent: Option<TaskId>,
+}
+
+/// Longest `comm`, without its terminating zero.
+pub(crate) const MAX_NAME: usize = 15;
+
+pub(crate) fn task_name(path: &[u8]) -> Vec<u8> {
+    let name = super::kernel::file_name(path);
+    name[..name.len().min(MAX_NAME)].to_vec()
+}
+
+/// What `getrusage` counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Usage {
+    /// Time on the vCPU, system calls included.
     pub cpu_ns: u64,
+    pub page_faults: u64,
+    /// Turns that ended asleep.
+    pub voluntary_switches: u64,
+    /// Turns that ended because the time was up.
+    pub involuntary_switches: u64,
+}
+
+impl core::ops::AddAssign for Usage {
+    fn add_assign(&mut self, other: Usage) {
+        self.cpu_ns += other.cpu_ns;
+        self.page_faults += other.page_faults;
+        self.voluntary_switches += other.voluntary_switches;
+        self.involuntary_switches += other.involuntary_switches;
+    }
+}
+
+/// What a parent's `wait4` can hear of a child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChildChange {
+    Ended(UserExit),
+    /// By this signal.
+    Stopped(u8),
+    Continued,
 }
 
 pub(crate) struct Process {
+    /// `INIT` or another id that is not in `Kernel::processes`: nobody waits for it.
     pub parent: TaskId,
+    /// The parent's thread that made it, for `__WNOTHREAD`.
+    pub creator: TaskId,
     pub group: TaskId,
     pub session: TaskId,
-    /// Living tasks.
+    /// Living tasks. Empty: a zombie, and `exit` is set.
     pub tasks: Vec<TaskId>,
     pub name: Vec<u8>,
     pub executable: Vec<u8>,
     pub signals: ProcessSignals,
-    /// Time its tasks have run, up to the last turn.
-    pub cpu_ns: u64,
+    /// `argv`, each with its terminating zero, as in `/proc/PID/cmdline`.
+    pub command_line: Vec<u8>,
+    /// The same as every task's.
+    pub signal_handlers: Shared<SignalHandlers>,
+    /// What the parent is sent when it ends; 0 for nothing.
+    pub exit_signal: u8,
+    pub exit: Option<UserExit>,
+    /// How the first task ended, while others live on: it decides the process's status.
+    pub leader_exit: Option<UserExit>,
+    /// Set while it is stopped, with the signal that did it.
+    pub stopped: Option<u8>,
+    /// A stop or a continuation the parent has not waited for yet.
+    pub unreported: Option<ChildChange>,
+    /// Tasks that would have a turn if it were not stopped.
+    pub held: Vec<TaskId>,
+    /// Of the tasks that are gone.
+    pub usage: Usage,
+    /// Of the children that were waited for.
+    pub children_usage: Usage,
+    /// The real user of the last task alive.
+    pub user: u32,
+    /// After `execve` the parent may not change its group any more.
+    pub has_executed: bool,
+    /// Its orphaned descendants become its children (`PR_SET_CHILD_SUBREAPER`).
+    pub child_subreaper: bool,
+    pub limits: Limits,
+}
+
+impl Process {
+    pub fn new(id: TaskId, parent: TaskId, signal_handlers: Shared<SignalHandlers>) -> Process {
+        Process {
+            parent,
+            creator: parent,
+            group: id,
+            session: id,
+            tasks: vec![id],
+            signals: ProcessSignals::default(),
+            name: Vec::new(),
+            executable: Vec::new(),
+            command_line: Vec::new(),
+            signal_handlers,
+            exit_signal: 0,
+            exit: None,
+            leader_exit: None,
+            stopped: None,
+            unreported: None,
+            held: Vec::new(),
+            usage: Usage::default(),
+            children_usage: Usage::default(),
+            user: 0,
+            has_executed: false,
+            child_subreaper: false,
+            limits: Limits::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limit {
+    pub soft: u64,
+    pub hard: u64,
+}
+
+pub(crate) const LIMIT_COUNT: usize = 16;
+pub(crate) const RLIMIT_STACK: usize = 3;
+pub(crate) const RLIMIT_CORE: usize = 4;
+pub(crate) const RLIMIT_NOFILE: usize = 7;
+pub(crate) const UNLIMITED: u64 = u64::MAX;
+
+/// By `RLIMIT_*`. They are kept and inherited. TODO(files): RLIMIT_NOFILE should bound
+/// `FileTable`; until then its hard limit is what the table holds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits(pub [Limit; LIMIT_COUNT]);
+
+impl Default for Limits {
+    fn default() -> Self {
+        let limit = |soft, hard| Limit { soft, hard };
+        let mut limits = [limit(UNLIMITED, UNLIMITED); LIMIT_COUNT];
+        limits[RLIMIT_STACK].soft = super::exec::STACK_BYTES;
+        limits[RLIMIT_CORE].soft = 0;
+        let descriptors = super::file::MAX_DESCRIPTORS as u64;
+        limits[RLIMIT_NOFILE] = limit(descriptors, descriptors);
+        Limits(limits)
+    }
 }

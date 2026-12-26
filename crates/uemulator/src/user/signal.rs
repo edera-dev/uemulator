@@ -7,9 +7,9 @@
 
 use super::UserExit;
 use super::errno::Errno;
-use super::exec::USER_ID;
-use super::kernel::{FIRST_PROCESS, Kernel, R10, RAX, RDX, RSI, Turn};
-use super::task::{Process, Resumed, Shared, Task, TaskId, shared};
+use super::kernel::{Kernel, R10, RAX, RDX, RSI, Turn};
+use super::process::FIRST_PROCESS;
+use super::task::{Process, Resumed, Shared, Task, TaskId};
 use super::timer::Timers;
 #[cfg(freestanding)]
 use crate::prelude::*;
@@ -191,21 +191,6 @@ impl SignalHandlers {
     pub fn action_mut(&mut self, number: u8) -> &mut SignalAction {
         &mut self.actions[number as usize - 1]
     }
-
-    /// What `execve` leaves: what was ignored still is.
-    pub fn after_exec(&self) -> SignalHandlers {
-        let keep = |action: &SignalAction| SignalAction {
-            handler: if action.handler == SIG_IGN {
-                SIG_IGN
-            } else {
-                SIG_DFL
-            },
-            ..Default::default()
-        };
-        SignalHandlers {
-            actions: self.actions.iter().map(keep).collect(),
-        }
-    }
 }
 
 const INFO_BYTES: usize = 128;
@@ -239,11 +224,12 @@ impl SignalInfo {
     }
 
     /// `code` is `SI_USER` or `SI_TKILL`, `sender` a process.
-    pub fn user(number: u8, code: i32, sender: TaskId) -> SignalInfo {
+    pub fn user(number: u8, code: i32, sender: &Task) -> SignalInfo {
+        let user = sender.credentials.user.real;
         SignalInfo::with_fields(
             number,
             code,
-            &[&sender.to_le_bytes(), &USER_ID.to_le_bytes()],
+            &[&sender.process.to_le_bytes(), &user.to_le_bytes()],
         )
     }
 
@@ -251,15 +237,26 @@ impl SignalInfo {
         SignalInfo::with_fields(number, code, &[&address.to_le_bytes()])
     }
 
-    /// SIGCHLD. `status` is the exit status or the signal, by `code` (`CLD_*`).
-    pub fn child(code: i32, child: TaskId, status: i32) -> SignalInfo {
+    /// What a parent hears of its child; `number` is SIGCHLD unless `clone` chose another.
+    /// `status` is the exit status or the signal, by `code` (`CLD_*`).
+    pub fn child(
+        number: u8,
+        code: i32,
+        child: TaskId,
+        process: &Process,
+        status: u8,
+    ) -> SignalInfo {
+        const CLOCK_TICK_NS: u64 = 10_000_000;
+        let ticks = process.usage.cpu_ns / CLOCK_TICK_NS;
         SignalInfo::with_fields(
-            SIGCHLD,
+            number,
             code,
             &[
                 &child.to_le_bytes(),
-                &USER_ID.to_le_bytes(),
-                &status.to_le_bytes(),
+                &process.user.to_le_bytes(),
+                // With the padding behind it.
+                &(status as u64).to_le_bytes(),
+                &ticks.to_le_bytes(),
             ],
         )
     }
@@ -487,40 +484,11 @@ impl TaskSignals {
     }
 }
 
-/// What a parent has not waited for yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StopReport {
-    /// `WUNTRACED`, with the signal.
-    Stopped(u8),
-    /// `WCONTINUED`.
-    Continued,
-}
-
 /// A process's signal state. A forked child starts with the default.
+#[derive(Default)]
 pub(crate) struct ProcessSignals {
     pub pending: Shared<PendingSignals>,
     pub timers: Timers,
-    /// The signal that stopped it, while it is stopped.
-    pub stopped: Option<u8>,
-    /// For `wait4`, which takes it out unless WNOWAIT.
-    pub stop_report: Option<StopReport>,
-    /// The parent has yet to get the SIGCHLD about it running again.
-    announce_continued: bool,
-    /// Tasks that could run if it were not stopped.
-    parked: Vec<TaskId>,
-}
-
-impl Default for ProcessSignals {
-    fn default() -> Self {
-        ProcessSignals {
-            pending: shared(PendingSignals::default()),
-            timers: Timers::default(),
-            stopped: None,
-            stop_report: None,
-            announce_continued: false,
-            parked: Vec::new(),
-        }
-    }
 }
 
 /// A signal the running instruction caused.
@@ -601,9 +569,9 @@ impl Kernel {
             pending.lock().unwrap().discard(SignalSet::single(SIGCONT));
         } else if number == SIGCONT {
             pending.lock().unwrap().discard(SignalSet::STOPPING);
-            self.continue_process(id, true);
+            self.continue_process(id);
         } else if number == SIGKILL {
-            self.continue_process(id, false);
+            self.continue_to_die(id);
         }
         let candidates = match (target, self.processes.get(&id)) {
             (Some(task), _) => vec![task],
@@ -633,7 +601,7 @@ impl Kernel {
             // Only `sigqueue` promises to deliver every one.
             return queued;
         }
-        let takes = |task: &&Task| {
+        let takes = |task: &&Box<Task>| {
             task.signals.awaited.contains(number) || !task.blocked_signals.contains(number)
         };
         let taker = candidates
@@ -655,99 +623,27 @@ impl Kernel {
         Ok(())
     }
 
-    /// Lets a stopped process run. `report`: as SIGCONT does, and not SIGKILL.
-    fn continue_process(&mut self, id: TaskId, report: bool) {
-        let Some(process) = self.processes.get_mut(&id) else {
-            return;
-        };
-        if process.signals.stopped.take().is_none() {
-            return;
-        }
-        for task in core::mem::take(&mut process.signals.parked) {
-            self.ready.push_back(task);
-        }
-        process.signals.stop_report = None;
-        if !report {
-            return;
-        }
-        process.signals.stop_report = Some(StopReport::Continued);
-        process.signals.announce_continued = true;
-        // One of its tasks has to run to tell the parent.
-        for task in process.tasks.clone() {
-            self.resume(task, Resumed::Signal);
-        }
-    }
-
-    fn stop_process(&mut self, id: TaskId, number: u8) {
-        if let Some(process) = self.processes.get_mut(&id) {
-            process.signals.stopped = Some(number);
-            process.signals.stop_report = Some(StopReport::Stopped(number));
-            process.signals.announce_continued = false;
-            self.tell_parent(id, CLD_STOPPED, number);
-        }
-    }
-
-    /// SIGCHLD about a process that stopped or runs again, and whoever waits for that.
-    fn tell_parent(&mut self, child: TaskId, code: i32, status: u8) {
-        let Some(process) = self.processes.get(&child) else {
-            return;
-        };
-        let parent = process.parent;
-        let Some(process) = self.processes.get(&parent) else {
-            return;
-        };
-        let waiting: Vec<TaskId> = process
-            .tasks
-            .iter()
-            .copied()
-            .filter(|task| {
-                self.tasks.get(task).is_some_and(|task| {
-                    matches!(task.context.gpr[RAX], number::WAIT4 | number::WAITID)
-                })
-            })
-            .collect();
-        let wants_no_signal = process
-            .tasks
-            .first()
-            .and_then(|task| self.tasks.get(task))
-            .is_some_and(|task| {
-                let handlers = task.signal_handlers.lock().unwrap();
-                handlers.action(SIGCHLD).flags & SA_NOCLDSTOP != 0
-            });
-        for task in waiting {
-            self.wake(task);
-        }
-        if !wants_no_signal {
-            let info = SignalInfo::child(code, child, status as i32);
-            // The queue has room for a standard signal or has it already.
-            let _ = self.send_to_process(parent, info);
-        }
-    }
-
-    /// Whether the task just taken from the ready queue must not run. It comes back when its
-    /// process is continued.
-    pub fn park_if_stopped(&mut self, id: TaskId) -> bool {
-        let Some(task) = self.tasks.get(&id) else {
-            return false;
-        };
-        match self.processes.get_mut(&task.process) {
-            Some(process) if process.signals.stopped.is_some() => {
-                process.signals.parked.push(id);
-                true
+    /// Lets a stopped process run to be killed, which its parent does not hear as a continuation.
+    fn continue_to_die(&mut self, id: TaskId) {
+        if let Some(process) = self.processes.get_mut(&id)
+            && process.stopped.take().is_some()
+        {
+            process.unreported = None;
+            for task in core::mem::take(&mut process.held) {
+                self.make_ready(task);
             }
-            _ => false,
         }
     }
 
     /// The whole program is stopped: stops the emulator too, so the shell that started it sees
     /// that, and goes on when the shell continues it.
     pub fn stop_with_host(&mut self) {
-        let stopped = |process: &Process| process.signals.stopped;
         let is_stopped = self
             .processes
             .values()
-            .all(|process| process.tasks.is_empty() || stopped(process).is_some());
-        let signal = self.processes.get(&FIRST_PROCESS).and_then(stopped);
+            .all(|process| process.tasks.is_empty() || process.stopped.is_some());
+        let first = self.processes.get(&FIRST_PROCESS);
+        let signal = first.and_then(|process| process.stopped);
         if let Some(signal) = signal
             && is_stopped
             && self.host.stop(signal)
@@ -787,7 +683,13 @@ impl Kernel {
             && pending
                 .set(Some(task.id))
                 .intersects(SignalSet(!task.blocked_signals.0))
-            || process.signals.announce_continued
+    }
+
+    fn is_killed(&self, task: &Task) -> bool {
+        self.processes.get(&task.process).is_some_and(|process| {
+            let pending = process.signals.pending.lock().unwrap();
+            pending.set(Some(task.id)).contains(SIGKILL)
+        })
     }
 
     /// Runs the system call with another signal mask until it returns or a handler has been set
@@ -801,7 +703,9 @@ impl Kernel {
     /// Whether a system call that has to sleep must not, because a signal ends it. The next
     /// `take_signals` decides how.
     pub fn interrupts_sleep(&mut self, task: &mut Task, deadline_ns: Option<u64>) -> bool {
-        let interrupts = self.has_attention(task);
+        // Nothing but death takes a task out of `vfork`.
+        let is_deaf = task.vfork_child.is_some() && !self.is_killed(task);
+        let interrupts = !is_deaf && self.has_attention(task);
         if interrupts {
             task.signals.interrupted_call = Some(deadline_ns);
         }
@@ -813,10 +717,6 @@ impl Kernel {
     pub fn take_signals(&mut self, task: &mut Task) -> Option<Turn> {
         while self.has_attention(task) {
             let process = self.processes.get_mut(&task.process)?;
-            if core::mem::take(&mut process.signals.announce_continued) {
-                self.tell_parent(task.process, CLD_CONTINUED, SIGCONT);
-                continue;
-            }
             let deliverable = SignalSet(!task.blocked_signals.0);
             let mut pending = process.signals.pending.lock().unwrap();
             let taken = pending
@@ -956,7 +856,7 @@ impl Kernel {
             _ => return,
         };
         if flags & MSG_NOSIGNAL == 0 {
-            let info = SignalInfo::user(SIGPIPE, SI_USER, task.process);
+            let info = SignalInfo::user(SIGPIPE, SI_USER, task);
             let _ = self.send_to_task(task.process, task.id, info);
         }
     }

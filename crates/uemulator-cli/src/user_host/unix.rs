@@ -13,6 +13,7 @@ use uemulator::{
     PollRequest, UserHost,
 };
 
+use super::signals::HostSignals;
 use super::{clock_ns, fill_random};
 
 pub struct StdHost {
@@ -21,6 +22,7 @@ pub struct StdHost {
     is_host_root: bool,
     debug: bool,
     started: Instant,
+    signals: HostSignals,
 }
 
 impl StdHost {
@@ -30,6 +32,7 @@ impl StdHost {
             root: root.map_or_else(|| Ok(PathBuf::from("/")), |root| root.canonicalize())?,
             debug,
             started: Instant::now(),
+            signals: HostSignals::install()?,
         })
     }
 
@@ -111,11 +114,29 @@ impl UserHost for StdHost {
                 revents: 0,
             })
             .collect();
+        entries.push(libc::pollfd {
+            fd: self.signals.wake_descriptor(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
         let timeout = timeout.map_or(-1, |timeout| timeout.as_millis() as libc::c_int);
         // SAFETY: `entries` is a live array of that many `pollfd`s for the whole call.
         unsafe {
             libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, timeout);
         }
+    }
+
+    fn take_signal(&mut self) -> Option<u8> {
+        self.signals.take()
+    }
+
+    fn ignored_signals(&self) -> u64 {
+        self.signals.ignored
+    }
+
+    fn stop(&mut self, signal: u8) -> bool {
+        self.signals.stop(signal);
+        true
     }
 
     fn log(&mut self, message: &str) {

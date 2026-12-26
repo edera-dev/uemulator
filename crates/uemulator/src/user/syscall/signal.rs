@@ -7,11 +7,11 @@ use crate::prelude::*;
 use crate::sync::Mutex;
 use crate::user::errno::Errno;
 use crate::user::file::{O_CLOEXEC, O_NONBLOCK, O_RDWR, OpenFile};
-use crate::user::kernel::{FIRST_PROCESS, Kernel};
+use crate::user::kernel::Kernel;
 use crate::user::signal::{
     SA_EXPOSE_TAGBITS, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER, SA_ONSTACK, SA_RESETHAND,
-    SA_RESTART, SA_RESTORER, SA_SIGINFO, SI_TKILL, SI_USER, SS_DISABLE, SS_ONSTACK, SignalAction,
-    SignalInfo, SignalSet, signal_number,
+    SA_RESTART, SA_RESTORER, SA_SIGINFO, SI_TKILL, SI_USER, SIGCONT, SS_DISABLE, SS_ONSTACK,
+    SignalAction, SignalInfo, SignalSet, signal_number,
 };
 use crate::user::signal_frame::{STACK_BYTES, get_stack, put_stack};
 use crate::user::signalfd::SignalFile;
@@ -254,7 +254,7 @@ impl Kernel {
 
     pub(super) fn sys_kill(&mut self, task: &Task, target: u64, signal: u64) -> SyscallResult {
         let signal = signal_or_probe(signal)?;
-        let info = signal.map(|number| SignalInfo::user(number, SI_USER, task.process));
+        let info = signal.map(|number| SignalInfo::user(number, SI_USER, task));
         let target = target as i32;
         let own_group = self
             .processes
@@ -262,7 +262,7 @@ impl Kernel {
             .map_or(0, |process| process.group);
         let is_target = |id: TaskId, group: TaskId| match target {
             0 => group == own_group,
-            -1 => id != FIRST_PROCESS && id != task.process,
+            -1 => id != task.process,
             1.. => id == target as TaskId,
             _ => group == target.unsigned_abs(),
         };
@@ -275,12 +275,55 @@ impl Kernel {
         if targets.is_empty() {
             return Err(Errno::ESRCH.into());
         }
-        if let Some(info) = info {
-            for process in targets {
-                self.send_to_process(process, info)?;
-            }
+        // One that could be signalled is enough.
+        let mut result = Err(Errno::EPERM);
+        for process in targets {
+            let sent = self.check_permission(task, process, signal);
+            let sent = sent.and_then(|()| match info {
+                Some(info) => self.send_to_process(process, info),
+                None => Ok(()),
+            });
+            result = result.or(sent);
         }
+        result?;
         Ok(0)
+    }
+
+    /// EPERM unless the running task may send `signal` (`None`: 0) to a process, as in Linux's
+    /// `check_kill_permission`.
+    fn check_permission(
+        &self,
+        task: &Task,
+        process: TaskId,
+        signal: Option<u8>,
+    ) -> Result<(), Errno> {
+        const CAP_KILL: u64 = 5;
+        if process == task.process || task.credentials.is_capable(CAP_KILL) {
+            return Ok(());
+        }
+        let own = self.processes.get(&task.process);
+        let Some(target) = self.processes.get(&process) else {
+            return Err(Errno::ESRCH);
+        };
+        let is_job =
+            signal == Some(SIGCONT) && own.is_some_and(|own| own.session == target.session);
+        // A zombie has only the user it had.
+        let ids = target
+            .tasks
+            .iter()
+            .find_map(|id| self.tasks.get(id))
+            .map_or((target.user, target.user), |target| {
+                (target.credentials.user.real, target.credentials.user.saved)
+            });
+        let user = &task.credentials.user;
+        let is_same = [user.real, user.effective]
+            .iter()
+            .any(|&id| id == ids.0 || id == ids.1);
+        if is_same || is_job {
+            Ok(())
+        } else {
+            Err(Errno::EPERM)
+        }
     }
 
     /// The process of a living task.
@@ -299,8 +342,10 @@ impl Kernel {
 
     pub(super) fn sys_tkill(&mut self, task: &Task, target: u64, signal: u64) -> SyscallResult {
         let (process, target) = self.process_of(task, target)?;
-        if let Some(number) = signal_or_probe(signal)? {
-            let info = SignalInfo::user(number, SI_TKILL, task.process);
+        let signal = signal_or_probe(signal)?;
+        self.check_permission(task, process, signal)?;
+        if let Some(number) = signal {
+            let info = SignalInfo::user(number, SI_TKILL, task);
             self.send_to_task(process, target, info)?;
         }
         Ok(0)
@@ -360,7 +405,9 @@ impl Kernel {
         if !self.processes.contains_key(&process) {
             return Err(Errno::ESRCH.into());
         }
-        if signal?.is_some() {
+        let signal = signal?;
+        self.check_permission(task, process, signal)?;
+        if signal.is_some() {
             self.send_to_process(process, info)?;
         }
         Ok(0)
@@ -381,7 +428,9 @@ impl Kernel {
         let known = signal.unwrap_or(None);
         let info = self.read_signal_info(task, at, known, process as u32 == task.process)?;
         self.check_thread_group(task, process, target)?;
-        if signal?.is_some() {
+        let signal = signal?;
+        self.check_permission(task, process as u32, signal)?;
+        if signal.is_some() {
             self.send_to_task(process as u32, target as u32, info)?;
         }
         Ok(0)

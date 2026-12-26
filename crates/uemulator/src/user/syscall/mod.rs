@@ -11,6 +11,7 @@ mod timer;
 
 use super::errno::Errno;
 use super::kernel::Kernel;
+use super::process::{CLONE_VFORK, CLONE_VM};
 use super::task::{Task, Wait};
 #[cfg(freestanding)]
 use crate::prelude::*;
@@ -62,7 +63,12 @@ pub(crate) mod number {
     pub const ALARM: u64 = 37;
     pub const SETITIMER: u64 = 38;
     pub const GETPID: u64 = 39;
+    pub const CLONE: u64 = 56;
+    pub const FORK: u64 = 57;
+    pub const VFORK: u64 = 58;
+    pub const EXECVE: u64 = 59;
     pub const EXIT: u64 = 60;
+    pub const WAIT4: u64 = 61;
     pub const KILL: u64 = 62;
     pub const UNAME: u64 = 63;
     pub const FCNTL: u64 = 72;
@@ -95,6 +101,7 @@ pub(crate) mod number {
     pub const CLOCK_NANOSLEEP: u64 = 230;
     pub const EXIT_GROUP: u64 = 231;
     pub const TGKILL: u64 = 234;
+    pub const WAITID: u64 = 247;
     pub const OPENAT: u64 = 257;
     pub const NEWFSTATAT: u64 = 262;
     pub const READLINKAT: u64 = 267;
@@ -104,6 +111,8 @@ pub(crate) mod number {
     pub const RT_TGSIGQUEUEINFO: u64 = 297;
     pub const PRLIMIT64: u64 = 302;
     pub const GETRANDOM: u64 = 318;
+    pub const EXECVEAT: u64 = 322;
+    pub const CLONE3: u64 = 435;
 }
 
 pub(crate) fn dispatch(
@@ -172,12 +181,23 @@ pub(crate) fn dispatch(
         GETPID => Ok(task.process as u64),
         GETTID => Ok(task.id as u64),
         GETPPID => kernel.sys_getppid(task),
-        EXIT | EXIT_GROUP => kernel.sys_exit_group(task, a),
+        CLONE => kernel.sys_clone(task, arguments),
+        CLONE3 => kernel.sys_clone3(task, a, b),
+        FORK => kernel.sys_fork(task, 0),
+        VFORK => kernel.sys_fork(task, CLONE_VFORK | CLONE_VM),
+        EXECVE => kernel.sys_execve(task, a, b, c),
+        EXECVEAT => kernel.sys_execveat(task, a, b, c, d, e),
+        WAIT4 => kernel.sys_wait4(task, a, b, c, d),
+        WAITID => kernel.sys_waitid(task, arguments),
+        EXIT => kernel.sys_exit(task, a),
+        EXIT_GROUP => kernel.sys_exit_group(task, a),
         ARCH_PRCTL => kernel.sys_arch_prctl(task, a, b),
         SET_TID_ADDRESS => kernel.sys_set_tid_address(task, a),
         SET_ROBUST_LIST => Ok(0),
-        GETUID | GETEUID => Ok(super::exec::USER_ID as u64),
-        GETGID | GETEGID => Ok(super::exec::GROUP_ID as u64),
+        GETUID => Ok(task.credentials.user.real as u64),
+        GETEUID => Ok(task.credentials.user.effective as u64),
+        GETGID => Ok(task.credentials.group.real as u64),
+        GETEGID => Ok(task.credentials.group.effective as u64),
         UNAME => kernel.sys_uname(task, a),
         PRLIMIT64 => kernel.sys_prlimit64(task, a, b, c, d),
         GETRANDOM => kernel.sys_getrandom(task, a, b, c),

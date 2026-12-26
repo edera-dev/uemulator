@@ -5,7 +5,7 @@ use alloc::collections::BTreeMap;
 
 use super::kernel::Kernel;
 use super::signal::{SIGALRM, SIGPROF, SIGVTALRM, SignalInfo};
-use super::task::{Task, TaskId};
+use super::task::{Process, Task, TaskId};
 #[cfg(freestanding)]
 use crate::prelude::*;
 
@@ -123,28 +123,25 @@ impl Timers {
     }
 }
 
-impl Kernel {
-    /// Counts the turn that just ended.
-    pub(super) fn count_cpu_time(&mut self, task: &mut Task) {
-        let turn = self.now_ns().saturating_sub(self.turn_started_ns);
-        task.cpu_ns += turn;
-        if let Some(process) = self.processes.get_mut(&task.process) {
-            process.cpu_ns += turn;
-        }
-    }
+/// Processor time of the tasks that are gone and of those in `tasks`, where the running one is not.
+fn past_cpu_ns(process: &Process, tasks: &BTreeMap<TaskId, Box<Task>>) -> u64 {
+    let living = process.tasks.iter().filter_map(|id| tasks.get(id));
+    process.usage.cpu_ns + living.map(|task| task.usage.cpu_ns).sum::<u64>()
+}
 
+impl Kernel {
     /// Time the running task has run.
     pub(crate) fn task_cpu_ns(&self, task: &Task) -> u64 {
-        task.cpu_ns + self.now_ns().saturating_sub(self.turn_started_ns)
+        task.usage.cpu_ns + self.now_ns().saturating_sub(self.turn_started_ns)
     }
 
     /// Time the running task's process has run.
     pub(crate) fn process_cpu_ns(&self, task: &Task) -> u64 {
-        let before = self
+        let others = self
             .processes
             .get(&task.process)
-            .map_or(0, |process| process.cpu_ns);
-        before + self.now_ns().saturating_sub(self.turn_started_ns)
+            .map_or(0, |process| past_cpu_ns(process, &self.tasks));
+        others + self.task_cpu_ns(task)
     }
 
     /// Reads the clock of one of the running task's timers.
@@ -153,7 +150,7 @@ impl Kernel {
             TimerClock::Monotonic => self.now_ns(),
             TimerClock::Process => self.process_cpu_ns(task),
             TimerClock::Task(id) if id == task.id => self.task_cpu_ns(task),
-            TimerClock::Task(id) => self.tasks.get(&id).map_or(0, |task| task.cpu_ns),
+            TimerClock::Task(id) => self.tasks.get(&id).map_or(0, |task| task.usage.cpu_ns),
         }
     }
 
@@ -161,15 +158,16 @@ impl Kernel {
     pub(super) fn expire_timers(&mut self) {
         let mut due = Vec::new();
         for (&id, process) in &mut self.processes {
-            let timers = &mut process.signals.timers;
-            if timers.is_idle() {
+            if process.signals.timers.is_idle() {
                 continue;
             }
+            let cpu_ns = past_cpu_ns(process, &self.tasks);
+            let timers = &mut process.signals.timers;
             let monotonic = self.host.now_ns(super::host::ClockKind::Monotonic);
             let now = |clock| match clock {
                 TimerClock::Monotonic => monotonic,
-                TimerClock::Process => process.cpu_ns,
-                TimerClock::Task(id) => self.tasks.get(&id).map_or(0, |task| task.cpu_ns),
+                TimerClock::Process => cpu_ns,
+                TimerClock::Task(id) => self.tasks.get(&id).map_or(0, |task| task.usage.cpu_ns),
             };
             for (countdown, (clock, number)) in timers.interval.iter_mut().zip(INTERVAL_TIMERS) {
                 if countdown.expire(now(clock)) > 0 {
