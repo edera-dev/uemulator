@@ -9,7 +9,9 @@
 # The program's output and exit status are this script's. RIG_FILES names more files to put in the
 # guest's root directory, RIG_ENV="A=1 B=2" sets variables, RIG_CPUS (2), RIG_MEMORY (2048, MiB)
 # and RIG_TIMEOUT (600, seconds) size the guest, and RIG_CPU names another CPU model for QEMU.
-# RIG_CACHE keeps the Alpine kernel and modules it downloads. Needs qemu-system-*, unsquashfs, cpio and curl.
+# RIG_CACHE keeps the Alpine kernel and modules it downloads. Needs qemu-system-*, unsquashfs, cpio
+# and curl. The library's tests take UEMULATOR_TEST_FEWER_ROUNDS=30, as every exit is slow here.
+# QEMU 8.2's emulation of SVM can abort with several CPUs (qemu_mutex_lock_iothread_impl).
 #
 # Build test binaries for it with, for example:
 #   cargo test --release -p uemulator --lib --no-run --target x86_64-unknown-linux-musl
