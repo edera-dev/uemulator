@@ -242,7 +242,7 @@ pub const LITERAL_BYTES: usize = 16;
 pub const WIDE_LITERAL_BYTES: usize = 32;
 /// What pads the code up to the constants: never executed (the code before them ends in a jump),
 /// and a trap if it ever were.
-const INT3: u8 = 0xcc;
+pub const INT3: u8 = 0xcc;
 /// ModRM.rm value 5 with mod 00 is `[rip + disp32]` in 64-bit mode.
 const RM_RIP_RELATIVE: u8 = 5;
 
@@ -459,6 +459,7 @@ const LOCK_PREFIX: u8 = 0xf0;
 const OPCODE_CMPXCHG: u8 = 0xb1;
 const OPCODE_XADD: u8 = 0xc1;
 const OPCODE_XCHG: u8 = 0x87;
+const OPCODE_LEA: u8 = 0x8d;
 /// `0f c7 /1` with REX.W: cmpxchg16b.
 const OPCODE_GROUP9: u8 = 0xc7;
 const GROUP9_CMPXCHG16B: u8 = 1;
@@ -470,9 +471,37 @@ pub struct Mem {
     /// `(register, log2 scale)`.
     index: Option<(u8, u8)>,
     disp: i32,
+    /// Where the block goes on if the access faults (`guarded`).
+    recovery: Option<Label>,
 }
 
 impl Mem {
+    /// The same operand for an access at a guest address, which may fault in the host MMU's VM:
+    /// every instruction that takes it is noted in `Asm::faults`, but for `lea`.
+    pub fn guarded(self, recovery: Label) -> Mem {
+        Mem {
+            recovery: Some(recovery),
+            ..self
+        }
+    }
+
+    #[cfg(test)]
+    pub fn displacement(self) -> i32 {
+        self.disp
+    }
+
+    pub fn is_guarded(self) -> bool {
+        self.recovery.is_some()
+    }
+
+    /// `[register + displacement]` with this operand's recovery.
+    pub fn with_address(self, register: u8, displacement: i32) -> Mem {
+        Mem {
+            recovery: self.recovery,
+            ..mem(register, displacement)
+        }
+    }
+
     /// The same operand `bytes` further on.
     pub fn plus(self, bytes: i32) -> Mem {
         Mem {
@@ -487,6 +516,7 @@ pub const fn mem(base: u8, disp: i32) -> Mem {
         base,
         index: None,
         disp,
+        recovery: None,
     }
 }
 
@@ -498,11 +528,21 @@ pub fn mem_idx(base: u8, index: u8, scale: u8, disp: i32) -> Mem {
         base,
         index: Some((index, scale)),
         disp,
+        recovery: None,
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Label(usize);
+
+/// An instruction with a `Mem::guarded` operand, by its place in the code: first byte (a fault
+/// names that), end of the operand, and where to go on.
+#[derive(Clone, Copy, Debug)]
+pub struct Fault {
+    pub start: usize,
+    pub end: usize,
+    pub recovery: Label,
+}
 
 pub struct Asm {
     /// Address the finished code will execute at: `jmp_abs` and `here` are relative to it, so it
@@ -521,6 +561,7 @@ pub struct Asm {
     /// Places that depend on where the code or host data is (`jit/reloc.rs`), for the persistent
     /// translation cache: `jmp_abs` displacements and `mov_imm64_relocated` immediates.
     pub relocs: Vec<Reloc>,
+    pub faults: Vec<Fault>,
     /// Host general registers (bit = number) only `write_pinned` may write (`reserve`).
     reserved: u16,
     /// Displacements from a base register that must not be named (`reserve_slot`).
@@ -548,6 +589,7 @@ impl Asm {
             literals: Vec::new(),
             wide_literals: Vec::new(),
             relocs: Vec::new(),
+            faults: Vec::new(),
             reserved: 0,
             reserved_slots: Vec::new(),
             pinned_write_allowed: false,
@@ -633,6 +675,7 @@ impl Asm {
             literals: emptied(self.literals),
             wide_literals: emptied(self.wide_literals),
             relocs: emptied(self.relocs),
+            faults: emptied(self.faults),
             ..Asm::new(base)
         }
     }
@@ -821,12 +864,43 @@ impl Asm {
         reg: u8,
         m: Mem,
     ) {
+        let start = self.code.len();
         if operand_size_prefix {
             self.code.push(OPERAND_SIZE_PREFIX);
         }
         self.rex(w, reg, m.index.map_or(0, |i| i.0), m.base, force_rex);
         self.code.extend_from_slice(opcode);
         self.modrm_mem(reg, m);
+        if opcode != [OPCODE_LEA] {
+            self.note_fault(start, m);
+        }
+    }
+
+    /// Notes that the instruction from `start` to here accesses `m`, if that is guarded.
+    pub fn note_fault(&mut self, start: usize, m: Mem) {
+        if let Some(recovery) = m.recovery {
+            self.faults.push(Fault {
+                start,
+                end: self.code.len(),
+                recovery,
+            });
+        }
+    }
+
+    /// `op_rm_sized` after a LOCK prefix, which the instruction starts with.
+    fn locked_op_rm(&mut self, size: u8, opcode: &[u8], reg: u8, m: Mem) {
+        let start = self.code.len();
+        self.code.push(LOCK_PREFIX);
+        self.op_rm_sized(
+            size,
+            opcode,
+            reg,
+            Mem {
+                recovery: None,
+                ..m
+            },
+        );
+        self.note_fault(start, m);
     }
 
     /// `op_rm` for an instruction whose byte form is its opcode's last byte minus one (`xchg`,
@@ -1112,8 +1186,10 @@ impl Asm {
 
     /// `legacy_rr` with the source in memory.
     pub fn legacy_rm(&mut self, op: VexOp, d: u8, m: Mem) {
+        let start = self.code.len();
         self.legacy_opcode(op, d, m.index.map_or(0, |i| i.0), m.base);
         self.modrm_mem(d, m);
+        self.note_fault(start, m);
     }
 
     fn legacy_opcode(&mut self, op: VexOp, reg: u8, index: u8, base: u8) {
@@ -1135,11 +1211,13 @@ impl Asm {
 
     /// `xmm_op38` with a memory source (pmovzx/pmovsx, which read only what they widen).
     pub fn xmm_op38_mem(&mut self, opcode: u8, d: u8, m: Mem) {
+        let start = self.code.len();
         self.code.push(OPERAND_SIZE_PREFIX);
         self.rex(false, d, m.index.map_or(0, |i| i.0), m.base, false);
         self.code
             .extend_from_slice(&[TWO_BYTE_OPCODE, THREE_BYTE_OPCODE_38, opcode]);
         self.modrm_mem(d, m);
+        self.note_fault(start, m);
     }
 
     /// `66 [REX.W] 0f 3a opcode /r ib` between ModRM.reg `reg` and ModRM.rm `rm`, either of
@@ -1363,8 +1441,10 @@ impl Asm {
 
     /// A VEX instruction with a memory operand as ModRM.rm.
     pub fn vex_rm(&mut self, op: VexOp, wide: bool, d: u8, v: u8, m: Mem) {
+        let start = self.code.len();
         self.vex_prefix(op, wide, d, v, m.index.map_or(0, |i| i.0), m.base);
         self.modrm_mem(d, m);
+        self.note_fault(start, m);
     }
 
     /// `vex_rm` followed by an imm8.
@@ -1490,10 +1570,12 @@ impl Asm {
 
     /// The mandatory prefix comes before REX.
     fn sse_rm(&mut self, prefix: u8, opcode: u8, reg: u8, m: Mem) {
+        let start = self.code.len();
         self.code.push(prefix);
         self.rex(false, reg, m.index.map_or(0, |i| i.0), m.base, false);
         self.code.extend_from_slice(&[TWO_BYTE_OPCODE, opcode]);
         self.modrm_mem(reg, m);
+        self.note_fault(start, m);
     }
 
     fn sse_rr(&mut self, prefix: u8, opcode: u8, reg: u8, rm: u8) {
@@ -1507,21 +1589,41 @@ impl Asm {
     /// The address of `label`, rip-relative. Leaves the host flags alone, like `lea`.
     pub fn lea_label(&mut self, d: u8, label: Label) {
         self.rex(true, d, 0, 0, false);
-        self.code.push(0x8d);
+        self.code.push(OPCODE_LEA);
         self.rip_relative(d, label);
+    }
+
+    /// `lea d, [rip + ...]` of `target`, encoded and relocated as `jmp_abs` does its jump: for data
+    /// in the prologue, at whatever address the code buffer is mapped.
+    pub fn lea_abs(&mut self, d: u8, target: u64) {
+        const REL32_BYTES: u64 = size_of::<i32>() as u64;
+        self.writes(d);
+        self.rex(true, d, 0, 0, false);
+        self.code.extend_from_slice(&[
+            OPCODE_LEA,
+            MOD_NO_DISPLACEMENT << 6 | (d & 7) << 3 | RM_RIP_RELATIVE,
+        ]);
+        let rel = target.wrapping_sub(self.here() + REL32_BYTES) as i64;
+        self.relocs.push(Reloc {
+            offset: self.code.len() as u32,
+            encoding: RelocEncoding::Rel32,
+            target: RelocTarget::Address(target),
+        });
+        self.code
+            .extend_from_slice(&i32::try_from(rel).expect("data out of range").to_le_bytes());
     }
 
     /// Does not touch host flags, which is why the block generator computes effective addresses
     /// with it.
     pub fn lea(&mut self, d: u8, m: Mem) {
         self.writes(d);
-        self.op_rm(false, true, false, &[0x8d], d, m);
+        self.op_rm(false, true, false, &[OPCODE_LEA], d, m);
     }
 
     /// `lea` whose result is truncated to 32 bits and zero-extended.
     pub fn lea32(&mut self, d: u8, m: Mem) {
         self.writes(d);
-        self.op_rm(false, false, false, &[0x8d], d, m);
+        self.op_rm(false, false, false, &[OPCODE_LEA], d, m);
     }
 
     /// `op d, s` for ADD/OR/AND/SUB/XOR/CMP (the `op r/m, r` forms).
@@ -1676,15 +1778,13 @@ impl Asm {
     /// becomes `r` and ZF is set, else rAX takes it (32-bit: zero-extended) and ZF is clear.
     pub fn lock_cmpxchg_mr(&mut self, m: Mem, r: u8, size: u8) {
         self.writes(RAX);
-        self.code.push(LOCK_PREFIX);
-        self.op_rm_sized(size, &[TWO_BYTE_OPCODE, OPCODE_CMPXCHG], r, m);
+        self.locked_op_rm(size, &[TWO_BYTE_OPCODE, OPCODE_CMPXCHG], r, m);
     }
 
     /// `lock xadd [m], r`: the memory operand becomes the sum and `r` its old value.
     pub fn lock_xadd_mr(&mut self, m: Mem, r: u8, size: u8) {
         self.writes(r);
-        self.code.push(LOCK_PREFIX);
-        self.op_rm_sized(size, &[TWO_BYTE_OPCODE, OPCODE_XADD], r, m);
+        self.locked_op_rm(size, &[TWO_BYTE_OPCODE, OPCODE_XADD], r, m);
     }
 
     /// `xchg [m], r`, atomic without a LOCK prefix. No flags.
@@ -1710,11 +1810,9 @@ impl Asm {
     pub fn lock_cmpxchg16b(&mut self, m: Mem) {
         self.writes(RAX);
         self.writes(RDX);
-        self.code.push(LOCK_PREFIX);
-        self.op_rm(
-            false,
-            true,
-            false,
+        const QUADWORD: u8 = 8;
+        self.locked_op_rm(
+            QUADWORD,
             &[TWO_BYTE_OPCODE, OPCODE_GROUP9],
             GROUP9_CMPXCHG16B,
             m,

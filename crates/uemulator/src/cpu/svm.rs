@@ -1116,6 +1116,8 @@ impl Cpu {
 
     /// Swaps the running TLB with the parked one; `tlb_active_base` follows the new array.
     fn swap_parked_tlb(&mut self, parked: &mut ParkedTlb) {
+        // The VM has one set of guest tables, and what is in them came from the running TLB.
+        self.host_mmu_forget_all();
         core::mem::swap(&mut self.tlb, &mut parked.entries);
         core::mem::swap(&mut self.tlb_filled, &mut parked.filled);
         core::mem::swap(&mut self.tlb_global, &mut parked.global);
