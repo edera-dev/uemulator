@@ -13,7 +13,7 @@ impl Tables {
         unimplemented!()
     }
 
-    /// Maps `region` at `region.host | HOST_BIAS`.
+    /// Maps `region` at `biased(region.host)`.
     pub fn map_region(&mut self, _region: &Region) {
         unimplemented!()
     }
