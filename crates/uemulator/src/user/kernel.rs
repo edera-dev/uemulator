@@ -113,7 +113,7 @@ pub(crate) struct Kernel {
     pub(super) ready: VecDeque<TaskId>,
     /// `Wait::deadline_ns` of every sleeping task that has one.
     timers: BTreeSet<(u64, TaskId)>,
-    /// Sleeping tasks with `Wait::files`.
+    /// Sleeping tasks with files that do not say when they change (`FileObject::notifies`).
     file_waiters: BTreeSet<TaskId>,
     next_host_poll_ns: u64,
     /// When the running task's turn began.
@@ -242,6 +242,8 @@ impl Kernel {
             robust_list: 0,
             scheduling: Scheduling::default(),
             parent_death_signal: 0,
+            transferred: 0,
+            opened_fifo: None,
         };
         kernel.tasks.insert(FIRST_PROCESS, Box::new(task));
         kernel.make_ready(FIRST_PROCESS);
@@ -294,8 +296,7 @@ impl Kernel {
         if let Some(deadline) = wait.deadline_ns {
             self.timers.insert((deadline, task.id));
         }
-        if !wait.files.is_empty() {
-            self.watch(task.id, &wait);
+        if wait.files.iter().any(|(file, _)| !file.object.notifies()) {
             self.file_waiters.insert(task.id);
         }
         task.wait = Some(wait);
@@ -342,6 +343,7 @@ impl Kernel {
                     task.context = Context::save(&self.memory.cpu);
                     self.charge_time(&mut task);
                     task.usage.voluntary_switches += 1;
+                    self.watch(id, &wait);
                     self.put_to_sleep(task, wait);
                 }
                 Turn::Exited => self.release_memory(&task),
@@ -360,33 +362,25 @@ impl Kernel {
     /// Resumes the tasks whose wait is over. Files of the host are looked at only every
     /// `HOST_POLL_INTERVAL_NS` unless `poll_host`. Returns whether there were any.
     fn resume_sleepers(&mut self, poll_host: bool) -> bool {
-        if self.timers.is_empty() && self.file_waiters.is_empty() {
-            return false;
-        }
         self.fire_timer_files();
-        let notified = core::mem::take(&mut *self.notified.lock().unwrap());
+        let mut any = self.resume_notified();
+        if self.timers.is_empty() && self.file_waiters.is_empty() {
+            return any;
+        }
         let now = self.now_ns();
         let poll_host = poll_host || now >= self.next_host_poll_ns;
         if poll_host {
             self.next_host_poll_ns = now + HOST_POLL_INTERVAL_NS;
         }
-        let ready = |task: &Task| {
-            let files = task.wait.iter().flat_map(|wait| &wait.files);
-            let is_notified = notified.contains(&task.id);
-            files
-                .filter(|(file, _)| is_notified || poll_host && !file.object.notifies())
-                .any(|(file, events)| {
-                    let always = PollEvents::ERR | PollEvents::HUP;
-                    file.object.poll().intersects(*events | always)
-                })
+        let is_looked_at = |file: &OpenFile| {
+            !file.object.notifies() && (poll_host || file.object.host_token().is_none())
         };
-        let with_file: Vec<TaskId> = self
-            .file_waiters
-            .iter()
-            .filter(|id| self.tasks.get(id).is_some_and(|task| ready(task)))
-            .copied()
-            .collect();
-        let mut any = !with_file.is_empty();
+        let is_over = |id: &&TaskId| {
+            let wait = self.tasks.get(id).and_then(|task| task.wait.as_ref());
+            wait.is_some_and(|wait| has_ready_file(wait, is_looked_at))
+        };
+        let with_file: Vec<TaskId> = self.file_waiters.iter().filter(is_over).copied().collect();
+        any |= !with_file.is_empty();
         for id in with_file {
             self.resume(id, Resumed::File);
         }
@@ -396,6 +390,27 @@ impl Kernel {
             self.timers.pop_first();
             self.resume(id, Resumed::Deadline);
             any = true;
+        }
+        any
+    }
+
+    /// The same for the tasks that a watched file has told of a change.
+    fn resume_notified(&mut self) -> bool {
+        let mut notified = core::mem::take(&mut *self.notified.lock().unwrap());
+        notified.sort_unstable();
+        notified.dedup();
+        let mut any = false;
+        for id in notified {
+            let Some(wait) = self.tasks.get(&id).and_then(|task| task.wait.clone()) else {
+                continue;
+            };
+            if has_ready_file(&wait, |_| true) {
+                self.resume(id, Resumed::File);
+                any = true;
+            } else {
+                // The file told it once and forgot it.
+                self.watch(id, &wait);
+            }
         }
         any
     }
@@ -673,6 +688,13 @@ impl Kernel {
     pub fn files(&self, task: &Task) -> Shared<FileTable> {
         task.files.clone()
     }
+}
+
+fn has_ready_file(wait: &Wait, is_looked_at: impl Fn(&OpenFile) -> bool) -> bool {
+    wait.files.iter().any(|(file, events)| {
+        let always = PollEvents::ERR | PollEvents::HUP;
+        is_looked_at(file) && file.object.poll().intersects(*events | always)
+    })
 }
 
 pub(crate) fn file_name(path: &[u8]) -> &[u8] {

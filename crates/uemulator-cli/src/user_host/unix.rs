@@ -22,8 +22,8 @@ pub struct StdHost {
     is_host_root: bool,
     debug: bool,
     started: Instant,
-    terminals: SavedTerminals,
     signals: HostSignals,
+    terminals: SavedTerminals,
 }
 
 impl StdHost {
@@ -33,8 +33,8 @@ impl StdHost {
             root: root.map_or_else(|| Ok(PathBuf::from("/")), |root| root.canonicalize())?,
             debug,
             started: Instant::now(),
-            terminals: SavedTerminals::default(),
             signals: HostSignals::install()?,
+            terminals: SavedTerminals::default(),
         })
     }
 

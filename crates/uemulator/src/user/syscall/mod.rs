@@ -135,10 +135,10 @@ pub(crate) mod number {
     pub const GETTID: u64 = 186;
     pub const TKILL: u64 = 200;
     pub const TIME: u64 = 201;
-    pub const EPOLL_CREATE: u64 = 213;
     pub const FUTEX: u64 = 202;
     pub const SCHED_SETAFFINITY: u64 = 203;
     pub const SCHED_GETAFFINITY: u64 = 204;
+    pub const EPOLL_CREATE: u64 = 213;
     pub const SET_TID_ADDRESS: u64 = 218;
     pub const RESTART_SYSCALL: u64 = 219;
     pub const TIMER_CREATE: u64 = 222;
@@ -160,25 +160,24 @@ pub(crate) mod number {
     pub const PSELECT6: u64 = 270;
     pub const PPOLL: u64 = 271;
     pub const SET_ROBUST_LIST: u64 = 273;
+    pub const GET_ROBUST_LIST: u64 = 274;
     pub const SPLICE: u64 = 275;
     pub const TEE: u64 = 276;
     pub const VMSPLICE: u64 = 278;
     pub const EPOLL_PWAIT: u64 = 281;
+    pub const SIGNALFD: u64 = 282;
     pub const TIMERFD_CREATE: u64 = 283;
     pub const EVENTFD: u64 = 284;
     pub const TIMERFD_SETTIME: u64 = 286;
     pub const TIMERFD_GETTIME: u64 = 287;
+    pub const SIGNALFD4: u64 = 289;
     pub const EVENTFD2: u64 = 290;
     pub const EPOLL_CREATE1: u64 = 291;
     pub const PIPE2: u64 = 293;
-    pub const GET_ROBUST_LIST: u64 = 274;
-    pub const SIGNALFD: u64 = 282;
-    pub const SIGNALFD4: u64 = 289;
     pub const RT_TGSIGQUEUEINFO: u64 = 297;
     pub const PRLIMIT64: u64 = 302;
     pub const GETCPU: u64 = 309;
     pub const GETRANDOM: u64 = 318;
-    pub const EPOLL_PWAIT2: u64 = 441;
     pub const EXECVEAT: u64 = 322;
     pub const MEMBARRIER: u64 = 324;
     pub const RSEQ: u64 = 334;
@@ -186,6 +185,7 @@ pub(crate) mod number {
     pub const PIDFD_OPEN: u64 = 434;
     pub const CLONE3: u64 = 435;
     pub const PIDFD_GETFD: u64 = 438;
+    pub const EPOLL_PWAIT2: u64 = 441;
 }
 
 pub(crate) fn dispatch(

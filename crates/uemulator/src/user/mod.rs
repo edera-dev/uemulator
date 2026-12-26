@@ -28,6 +28,8 @@ pub(crate) mod pipe;
 #[cfg(test)]
 mod polling_tests;
 pub(crate) mod process;
+#[cfg(test)]
+mod process_tests;
 pub(crate) mod signal;
 pub(crate) mod signal_frame;
 #[cfg(test)]

@@ -61,6 +61,14 @@ pub(crate) trait FileObject: Send + Sync {
     fn host_token(&self) -> Option<HostToken> {
         None
     }
+    /// The process it stands for, if it is a PID file descriptor.
+    fn process(&self) -> Option<u32> {
+        None
+    }
+    /// Itself, if it is a `signalfd`, which can be given another mask.
+    fn signal_file(&self) -> Option<&SignalFile> {
+        None
+    }
     /// The same for an object that stands for several (epoll).
     fn host_requests(&self, events: PollEvents, requests: &mut Vec<PollRequest>) {
         if let Some(token) = self.host_token() {
@@ -87,14 +95,6 @@ pub(crate) trait FileObject: Send + Sync {
     }
     /// For the calls that only one kind of object has.
     fn as_any(&self) -> Option<&dyn Any> {
-        None
-    }
-    /// The process it stands for, if it is a PID file descriptor.
-    fn process(&self) -> Option<u32> {
-        None
-    }
-    /// Itself, if it is a `signalfd`, which can be given another mask.
-    fn signal_file(&self) -> Option<&SignalFile> {
         None
     }
 }
