@@ -32,7 +32,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use super::{Region, Unavailable, VcpuState};
 use api::{Api, HRESULT, PartitionHandle, error_text};
@@ -352,9 +352,18 @@ impl super::Platform for Platform {
     const DOORBELL: super::monitor::Doorbell = a64::DOORBELL;
 
     fn physical_bits() -> Result<u32, Unavailable> {
+        // Asked for every region, and an answer takes a partition on arm64. No answer is asked
+        // for again: the feature can be turned on.
+        static KNOWN: AtomicU32 = AtomicU32::new(0);
+        let known = KNOWN.load(Ordering::Relaxed);
+        if known != 0 {
+            return Ok(known);
+        }
         let api = Api::load()?;
         api.require_hypervisor()?;
-        arch::physical_bits(&api)
+        let bits = arch::physical_bits(&api)?;
+        KNOWN.store(bits, Ordering::Relaxed);
+        Ok(bits)
     }
 
     fn new(state: &VcpuState) -> Result<Self, Unavailable> {
