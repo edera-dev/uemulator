@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hwcorpus import BUILD, REPO, assemble, corpus_bytes, run_on_host, runner_path
 import categories_undefined
 import categories_user
+import smc_categories
 import sweep
 
 HUNT = os.path.join(BUILD, "hunt")
@@ -31,7 +32,8 @@ def record(cases):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("space", choices=[*sweep.SPACES, *categories_user.CATEGORIES, "undefined"])
+    parser.add_argument("space", choices=[*sweep.SPACES, *categories_user.CATEGORIES, "undefined",
+                                          *smc_categories.CATEGORIES])
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=2)
     parser.add_argument("--only", default="", help="regular expression over mnemonics")
@@ -47,6 +49,8 @@ def main():
         cases = [case for case in cases if not sweep.up_to_the_processor(case)]
     elif options.space == "undefined":
         cases, _blobs = categories_undefined.cases(options.seed, options.repeats)
+    elif options.space in smc_categories.CATEGORIES:
+        cases, _blobs = smc_categories.smc_cases(options.seed, 100 * options.repeats)
         cases = [case for case in cases if only.match(case.name)]
         record(cases)
     else:

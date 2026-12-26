@@ -32,6 +32,7 @@ OVERRIDE_UNDEFINED_REGISTER = 40
 OVERRIDE_UNDEFINED_BITS = 41
 # And the registers, a bit each, that another processor may leave differently.
 OVERRIDE_PROCESSOR_REGISTERS = 42
+OVERRIDE_CODE_ALIAS = 60
 MODE_USER64 = 1
 MODE_COMPAT32 = 2
 
