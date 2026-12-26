@@ -1,6 +1,6 @@
 # A guest address space backed by the host MMU
 
-**Status:** phase 0 measured on an x86-64 host (2026-12-18, "Phase 0 results" below). It found the kernel's direct map under 1% of most rows' loads, so phase 1 is not being built. The cheaper step, a 16-byte TLB entry, is built ("The 16-byte TLB entry"). Phase 2 is designed for 4 KiB hosts ("Phase 2 on 4 KiB hosts") and not built. The constraints below decide what is possible on which host.
+**Status:** phase 0 measured on an x86-64 host (2026-12-18, "Phase 0 results" below). It found the kernel's direct map under 1% of most rows' loads, so phase 1 is not being built. The cheaper step, a 16-byte TLB entry, is built ("The 16-byte TLB entry"). Phase 2 is designed for 4 KiB hosts ("Phase 2 on 4 KiB hosts") and not built; `53-host-mmu-vm.md`, which gives generated code page tables of its own inside a VM, takes its place. The constraints below decide what is possible on which host.
 
 Let a guest load or store be one host load or store at a host address the host MMU translates, instead of the soft-TLB probe in front of every access. This is the other structural lever from round 15 of `20-jit-perf.md`, beside `46-jit-regions.md`. The rows it is for are the memory-bound ones in `45-qemu-tcg-bench.md`.
 

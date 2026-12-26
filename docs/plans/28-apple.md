@@ -150,6 +150,10 @@ A machine keeps its native JIT's compiled code in `jit-cache.bin` in its folder,
 - UI: Settings, Advanced, "JIT Cache" (Off, 32 MiB to 512 MiB, plus a size the CLI saved), shown while the JIT is on; the New Machine sheet has the same picker. On iOS the native engine interprets, so the setting does nothing there. The WebKit engine keeps the web build's cache (which code got hot, `jit/wasm_persist.rs`) in `jit-cache-wasm.bin` under the same size: `WebKitEngine` registers the file with `registerKeyValueLog` and names it in the boot message's `jitCache: { url, mib }`, `engine.js` passes it to `worker.js`, which reads it whole and saves it with `replace=1`. It measured no faster on the web build; the footer says so.
 - Checked: `cargo test -p uemulator-apple` (`a_machine_keeps_its_jit_code_in_the_cache_file`: size 0 writes nothing, 16 MiB writes the file when the JIT runs), the macOS build and the iOS simulator build (`ARCHS=arm64`) with zero Swift warnings. Not checked: the app run by hand, either engine.
 
+## Host MMU
+
+`53-host-mmu-vm.md`: the native engine's JIT runs its code in a Hypervisor.framework VM on macOS. `ua_config.host_mmu` (`UA_HOST_MMU_AUTO`, `_ON`, `_OFF`; any other value is auto) is appended to the struct, `machine.toml` has the CLI's `host_mmu`, written only when it is not `auto`, and Settings, Advanced has a "Host MMU" picker below "JIT Cache" on the Mac, for the native engine with the JIT on. iOS and the WebKit engine ignore it and keep what the file says.
+
 ## NVRAM on both engines (2026-11-16)
 
 A machine keeps its UEFI variables (boot entries, Secure Boot keys) and TPM state in its `nvram.kv` on either engine, so moving it between them (Settings, while stopped) loses nothing: before, a machine moved to the WebKit engine lost its boot entries and, worse, its TPM seeds, so a LUKS key sealed with `systemd-cryptenroll` would no longer unseal.

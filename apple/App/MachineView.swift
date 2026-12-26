@@ -487,6 +487,7 @@ final class MachineModel: ObservableObject, ScreenInput {
         settings.jitCache = store.jitCache(name)
         settings.webJitCache = store.webJitCache(name)
         settings.jitCacheMib = UInt32(clamping: definition.jitCacheMib)
+        settings.hostMmu = definition.hostMmu
         settings.memoryMib = UInt32(clamping: definition.memoryMib)
         settings.cpus = UInt32(clamping: definition.cpus)
         settings.serialConsole = definition.serialConsole

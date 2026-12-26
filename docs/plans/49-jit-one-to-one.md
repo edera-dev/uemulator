@@ -138,7 +138,7 @@ Prior art (read as papers, code and FEX's instruction-count tests; Rosetta 2, FE
 - With about a third of guest instructions touching memory, a seven-instruction probe alone adds about 2.3 per guest instruction. Below about 3:1 needs the host MMU.
 - `FEAT_AFP` (FPCR.NEP, AH, FIZ) makes scalar SSE one host instruction, if FPSR's cumulative flags are read only where the guest can see MXCSR.
 - Apple's PF and AF bits in NZCV cannot be enabled from macOS. The deferred record is already the right answer for them.
-- Inside a Hypervisor.framework VM the JIT would own 4 KiB stage-1 page tables and could turn on hardware TSO, which removes both reasons `47-host-mmu.md` gave against the host MMU on a Mac. Nobody is known to have built that; what it costs has to be measured on a standalone prototype first.
+- Inside a Hypervisor.framework VM the JIT would own 4 KiB stage-1 page tables and could turn on hardware TSO, which removes both reasons `47-host-mmu.md` gave against the host MMU on a Mac. Nobody is known to have built that; what it costs has to be measured on a standalone prototype first. `53-host-mmu-vm.md` builds it, for KVM and Windows too.
 
 ## Workstreams
 
@@ -155,4 +155,4 @@ All landed except E, a measured "not yet", and the parts named under Tried and n
 | H | the vector register cache and lane moves; integer SSE and AVX | one per 128-bit lane |
 | I | `push`/`pop`, string instructions, the code check after a store | one probe per run of stack accesses |
 | K | flag records not stored when the linked successor overwrites them | no record on those exits |
-| E | a prototype of the JIT in a VM (research only) | a measured yes or no |
+| E | a prototype of the JIT in a VM (research only; the real one is `53-host-mmu-vm.md`) | a measured yes or no |

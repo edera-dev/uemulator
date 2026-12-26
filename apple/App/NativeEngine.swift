@@ -194,7 +194,8 @@ final class NativeEngine: MachineEngine, @unchecked Sendable {
                                     suspend_path: suspendTo,
                                     resume_path: resumeFrom,
                                     jit_cache_path: jitCache,
-                                    jit_cache_mib: settings.jitCacheMib)
+                                    jit_cache_mib: settings.jitCacheMib,
+                                    host_mmu: settings.hostMmu.code)
                                 return ua_create(&config, NativeEngine.outputCallback, NativeEngine.exitCallback, context,
                                                  &error, error.count)
                             }
@@ -447,6 +448,17 @@ final class NativeEngine: MachineEngine, @unchecked Sendable {
             guard let self, self.isCurrent(run) else { return }
             self.flush()
             self.onState?(.stopped(text))
+        }
+    }
+}
+
+private extension HostMmuChoice {
+    // `ua_config.host_mmu`.
+    var code: UInt32 {
+        switch self {
+        case .auto: UInt32(UA_HOST_MMU_AUTO)
+        case .on: UInt32(UA_HOST_MMU_ON)
+        case .off: UInt32(UA_HOST_MMU_OFF)
         }
     }
 }

@@ -276,6 +276,11 @@ struct MachineSettingsView: View {
             Toggle("JIT", isOn: $draft.jit)
             if draft.jit {
                 jitCachePicker
+                #if os(macOS)
+                if engine == .native {
+                    hostMmuPicker
+                }
+                #endif
             }
             Toggle("IOMMU", isOn: $draft.iommu)
             Toggle("SMT", isOn: $draft.smt)
@@ -302,6 +307,22 @@ struct MachineSettingsView: View {
             Text(jitCacheFooter)
         }
     }
+
+    #if os(macOS)
+    private var hostMmuPicker: some View {
+        LabeledContent {
+            Picker("Host MMU", selection: $draft.hostMmu) {
+                Text("Automatic").tag(HostMmuChoice.auto)
+                Text("Always").tag(HostMmuChoice.on)
+                Text("Off").tag(HostMmuChoice.off)
+            }
+            .labelsHidden()
+        } label: {
+            Text("Host MMU")
+            Text("The Mac's MMU translates the guest's addresses. Always is for tests, and slower.")
+        }
+    }
+    #endif
 
     private var jitCacheFooter: String {
         #if os(iOS)
