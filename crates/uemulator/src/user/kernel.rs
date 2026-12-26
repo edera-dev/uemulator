@@ -242,8 +242,6 @@ impl Kernel {
             robust_list: 0,
             scheduling: Scheduling::default(),
             parent_death_signal: 0,
-            transferred: 0,
-            opened_fifo: None,
         };
         kernel.tasks.insert(FIRST_PROCESS, Box::new(task));
         kernel.make_ready(FIRST_PROCESS);
