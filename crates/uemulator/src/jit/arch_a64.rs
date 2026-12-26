@@ -216,6 +216,13 @@ const _: () = assert!(
 /// result or first operand, and the second operand (`emit::FlagOperand::Saved`).
 pub(crate) const SAVED_FLAG_RESULT_SLOT: u32 = 376;
 pub(crate) const SAVED_FLAG_SOURCE_SLOT: u32 = 384;
+/// Where the helper of a direct load leaves the value (`direct_load`).
+#[cfg(host_mmu)]
+const DIRECT_LOAD_SLOT: u32 = 392;
+#[cfg(host_mmu)]
+const _: () = assert!(
+    SAVED_FLAG_SOURCE_SLOT + 8 <= DIRECT_LOAD_SLOT && DIRECT_LOAD_SLOT + 8 <= FRAME_SIZE as u32
+);
 
 /// Builds `extern "C" fn(cpu: *mut Cpu, block: u64, jump_cache: u64, valid: u64)
 /// -> u64` (the call in `Cpu::step_block`).
@@ -223,6 +230,106 @@ pub(crate) const SAVED_FLAG_SOURCE_SLOT: u32 = 384;
 /// into the block. Blocks call helpers with `blr`, which overwrites x30, so the return address
 /// is saved in the frame and the stubs return through the restored x30.
 pub(crate) fn prologue(base: u64) -> Prologue {
+    build_prologue(base, false)
+}
+
+/// The direct tier's `prologue`, for the same `base` (a host address, not biased): the trampoline
+/// that `HostMmu::run` has called, then stubs of its own, all for code that runs inside the VM
+/// (`docs/plans/53-host-mmu-vm.md`). They differ from the soft tier's in this:
+/// - Rust is behind the doorbell (`host_mmu::emit_call`), which takes four arguments, returns one
+///   value and turns only the first argument back into a host address.
+/// - A pointer to the library's memory is of use only biased (`flip_bias`). `CPU`, sp, whatever
+///   `adr` makes and the trampoline's arguments are, and so are `Cpu::return_ring` and the
+///   code addresses in the jump cache and the return rings; `Cpu::tlb_active_base` is not. Host
+///   addresses that are only compared (`cross_page_check`, `chain_stub`) stay as they are.
+/// - The thunks do not look at the soft TLB, which guest accesses here never go through.
+///
+/// FPCR and FPSR are the vCPU's own: `arm_float_stub` puts the VM's FPCR aside in
+/// `Cpu::host_fpcr`, and every way out disarms, so nothing the host sees changes.
+#[cfg(host_mmu)]
+pub(crate) fn direct_prologue(base: u64) -> Prologue {
+    build_prologue(base, true)
+}
+
+/// Between a host address and the one it has in the VM, either way (`host_mmu::HOST_BIAS`).
+/// Leaves NZCV alone.
+pub(super) fn flip_bias(asm: &mut Asm, register: u32) {
+    #[cfg(host_mmu)]
+    {
+        let encodable = asm.eor_imm(register, register, super::host_mmu::HOST_BIAS, true);
+        debug_assert!(encodable);
+    }
+    #[cfg(not(host_mmu))]
+    let _ = (asm, register);
+}
+
+/// Calls the Rust function in `CALL_TARGET`: with `blr`, or out of the VM.
+fn call_host(asm: &mut Asm, direct: bool) {
+    #[cfg(host_mmu)]
+    if direct {
+        super::host_mmu::emit_call(asm);
+        return;
+    }
+    debug_assert!(!direct);
+    asm.blr(CALL_TARGET);
+}
+
+/// `helper_load` for the direct tier's thunks: the value goes to `out`, since a call out of the
+/// VM returns only one.
+#[cfg(host_mmu)]
+extern "C" fn direct_load<const SIZE: u64, const STACK: bool>(
+    cpu: &mut Cpu,
+    linear_addr: u64,
+    out: &mut u64,
+    rip: u64,
+) -> u64 {
+    let result = if STACK {
+        helpers::helper_load_stack(cpu, linear_addr, SIZE, rip)
+    } else {
+        helpers::helper_load(cpu, linear_addr, SIZE, rip)
+    };
+    *out = result.val;
+    result.status
+}
+
+/// `helper_store` with the four arguments a call out of the VM has.
+#[cfg(host_mmu)]
+extern "C" fn direct_store<const SIZE: u64, const STACK: bool>(
+    cpu: &mut Cpu,
+    linear_addr: u64,
+    value: u64,
+    rip: u64,
+) -> u64 {
+    if STACK {
+        helpers::helper_store_stack(cpu, linear_addr, SIZE, value, rip)
+    } else {
+        helpers::helper_store(cpu, linear_addr, SIZE, value, rip)
+    }
+}
+
+/// The helper of a direct thunk.
+#[cfg(host_mmu)]
+fn direct_helper(access: Access) -> u64 {
+    let helper = match access {
+        Access::Load { size: 1, .. } => direct_load::<1, false> as *const (),
+        Access::Load { size: 2, .. } => direct_load::<2, false> as *const (),
+        Access::Load { size: 4, .. } => direct_load::<4, false> as *const (),
+        Access::Load { .. } => direct_load::<8, false> as *const (),
+        Access::LoadStack { size: 4 } => direct_load::<4, true> as *const (),
+        Access::LoadStack { .. } => direct_load::<8, true> as *const (),
+        Access::Store { size: 1 } => direct_store::<1, false> as *const (),
+        Access::Store { size: 2 } => direct_store::<2, false> as *const (),
+        Access::Store { size: 4 } => direct_store::<4, false> as *const (),
+        Access::Store { .. } => direct_store::<8, false> as *const (),
+        Access::StoreStack { size: 4 } => direct_store::<4, true> as *const (),
+        Access::StoreStack { .. } => direct_store::<8, true> as *const (),
+    };
+    helper as usize as u64
+}
+
+fn build_prologue(base: u64, direct: bool) -> Prologue {
+    /// What direct blocks never call.
+    const NO_STUB: Stub = Stub(0);
     let mut asm = Asm::new(base);
     asm.stp_pre(FRAME_POINTER, LINK_REGISTER, a64::SP, -FRAME_SIZE);
     asm.stp_off(19, 20, a64::SP, SAVE_X19_X20);
@@ -243,6 +350,9 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         CPU,
         core::mem::offset_of!(Cpu, tlb_active_base) as u32,
     );
+    if direct {
+        flip_bias(&mut asm, TLB_BASE);
+    }
     // The run loop enters at `Cpu::rip`, so that is the page the block runs from.
     asm.ldr(PAGE_BASE, CPU, offset_of!(Cpu, rip) as u32);
     assert!(asm.and_imm(PAGE_BASE, PAGE_BASE, !PAGE_OFFSET_MASK, true));
@@ -283,13 +393,15 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     let chain = chain_stub(&mut asm, exit_ok);
     let cross_page_check = cross_page_check(&mut asm);
     let addrs = Addrs {
-        exec: exec_stub(&mut asm, disarm),
+        direct,
+        exec: exec_stub(&mut asm, disarm, direct),
         arm_float,
         cond: {
             let rust = helper_stub(
                 &mut asm,
                 helpers::helper_cond as *const () as usize as u64,
                 None,
+                direct,
             );
             flags_stub(&mut asm, FlagsStub::Condition, rust)
         },
@@ -297,17 +409,20 @@ pub(crate) fn prologue(base: u64) -> Prologue {
             &mut asm,
             helpers::helper_set_rotate_flags as *const () as usize as u64,
             None,
+            direct,
         ),
         whole_vector: helper_stub(
             &mut asm,
             helpers::helper_whole_vector as *const () as usize as u64,
             None,
+            direct,
         ),
         record_eflags: {
             let rust = helper_stub(
                 &mut asm,
                 helpers::helper_materialize_flags as *const () as usize as u64,
                 None,
+                direct,
             );
             let materialize = flags_stub(&mut asm, FlagsStub::Materialize, rust);
             record_eflags_stub(&mut asm, materialize)
@@ -317,16 +432,19 @@ pub(crate) fn prologue(base: u64) -> Prologue {
             &mut asm,
             helpers::helper_rdtsc as *const () as usize as u64,
             Some(disarm),
+            direct,
         ),
         pause: helper_stub(
             &mut asm,
             helpers::helper_pause as *const () as usize as u64,
             Some(disarm),
+            direct,
         ),
         sti: helper_stub(
             &mut asm,
             helpers::helper_sti as *const () as usize as u64,
             Some(disarm),
+            direct,
         ),
         exit_ok,
         exit_fail,
@@ -342,6 +460,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
                 exit_fail,
                 arm_float,
                 disarm,
+                direct,
             )
         }),
         load_signed: [1u8, 2, 4].map(|size| {
@@ -351,6 +470,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
                 exit_fail,
                 arm_float,
                 disarm,
+                direct,
             )
         }),
         load_stack: STACK_SLOT_SIZES.map(|size| {
@@ -360,6 +480,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
                 exit_fail,
                 arm_float,
                 disarm,
+                direct,
             )
         }),
         store: SIZES.map(|size| {
@@ -369,6 +490,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
                 exit_fail,
                 arm_float,
                 disarm,
+                direct,
             )
         }),
         store_stack: STACK_SLOT_SIZES.map(|size| {
@@ -378,13 +500,21 @@ pub(crate) fn prologue(base: u64) -> Prologue {
                 exit_fail,
                 arm_float,
                 disarm,
+                direct,
             )
         }),
         displaced_probe: [false, true].map(|stores| {
-            core::array::from_fn(|shift| displaced_probe(&mut asm, stores, 1 << shift))
+            core::array::from_fn(|shift| match direct {
+                true => NO_STUB,
+                false => displaced_probe(&mut asm, stores, 1 << shift),
+            })
         }),
-        stack_refill: [false, true]
-            .map(|stores| core::array::from_fn(|shift| stack_refill(&mut asm, stores, 1 << shift))),
+        stack_refill: [false, true].map(|stores| {
+            core::array::from_fn(|shift| match direct {
+                true => NO_STUB,
+                false => stack_refill(&mut asm, stores, 1 << shift),
+            })
+        }),
     };
     asm.finish();
     Prologue {
@@ -900,7 +1030,7 @@ const SIZES: [u8; 4] = [1, 2, 4, 8];
 /// the pinned guest registers around it (see `Stub`). The return address waits in
 /// `STUB_RETURN_SLOT`. With `disarm` (`disarm_float`) the block has to arm the host's floating
 /// point again after the call; without it the helper is one that `arm_float_stub` names.
-fn helper_stub(asm: &mut Asm, helper: u64, disarm: Option<u64>) -> Stub {
+fn helper_stub(asm: &mut Asm, helper: u64, disarm: Option<u64>, direct: bool) -> Stub {
     let start = asm.here();
     asm.str(LINK_REGISTER, a64::SP, STUB_RETURN_SLOT);
     spill_pinned(asm);
@@ -908,7 +1038,7 @@ fn helper_stub(asm: &mut Asm, helper: u64, disarm: Option<u64>) -> Stub {
         call_if_armed(asm, disarm);
     }
     asm.mov_imm(CALL_TARGET, helper);
-    asm.blr(CALL_TARGET);
+    call_host(asm, direct);
     reload_pinned(asm);
     asm.ldr(LINK_REGISTER, a64::SP, STUB_RETURN_SLOT);
     asm.ret();
@@ -917,16 +1047,22 @@ fn helper_stub(asm: &mut Asm, helper: u64, disarm: Option<u64>) -> Stub {
 
 /// `helper_exec_pair(cpu, pair, page_base)`: the pair holds the instruction's page offset, and the
 /// helper needs the page base to turn it into its `rip` (see `PAGE_BASE`).
-fn exec_stub(asm: &mut Asm, disarm: u64) -> Stub {
+fn exec_stub(asm: &mut Asm, disarm: u64, direct: bool) -> Stub {
+    const PAIR_ARGUMENT: u32 = 1;
     const PAGE_BASE_ARGUMENT: u32 = 2;
     let start = asm.here();
     asm.mov(PAGE_BASE_ARGUMENT, PAGE_BASE);
+    if direct {
+        // The block's `adr` made it.
+        flip_bias(asm, PAIR_ARGUMENT);
+    }
     let call = helper_stub(
         asm,
         helpers::helper_exec_pair as *const () as usize as u64,
         Some(disarm),
+        direct,
     );
-    debug_assert_eq!(call.address(), start + 4);
+    debug_assert_eq!(call.address(), start + if direct { 8 } else { 4 });
     Stub(start)
 }
 
@@ -952,12 +1088,21 @@ enum Access {
 ///
 /// The host's floating point is disarmed for the helper, which may run a device, and armed again
 /// for the block if it was, since the block's code after a memory access goes on assuming it.
-fn thunk(asm: &mut Asm, access: Access, exit_fail: u64, arm_float: Stub, disarm: u64) -> Stub {
+fn thunk(
+    asm: &mut Asm,
+    access: Access,
+    exit_fail: u64,
+    arm_float: Stub,
+    disarm: u64,
+    direct: bool,
+) -> Stub {
     const LOAD_STATUS: u32 = 1;
     /// Free from the store of the return address to its reload.
     const TEMPORARY: u32 = LINK_REGISTER;
     let start = asm.here();
-    displaced_access(asm, access);
+    if !direct {
+        displaced_access(asm, access);
+    }
     asm.str(LINK_REGISTER, a64::SP, STUB_RETURN_SLOT);
     asm.mrs_nzcv(TEMPORARY);
     asm.stp_off(ADDRESS, TEMPORARY, a64::SP, THUNK_ADDRESS_SLOT as i32);
@@ -994,7 +1139,36 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64, arm_float: Stub, disarm:
             false,
         ),
     };
-    if is_load {
+    #[cfg(host_mmu)]
+    let direct_helper = direct.then(|| direct_helper(access));
+    #[cfg(not(host_mmu))]
+    let direct_helper: Option<u64> = None;
+    if let Some(helper) = direct_helper {
+        // direct_load(cpu, address, out, rip) or direct_store(cpu, address, value, rip) -> status
+        const _: () = assert!(ADDRESS == 2);
+        asm.mov(1, ADDRESS);
+        if is_load {
+            #[cfg(host_mmu)]
+            asm.add_imm(2, a64::SP, DIRECT_LOAD_SLOT, true);
+            flip_bias(asm, 2);
+        } else {
+            asm.mov(2, VALUE);
+        }
+        asm.ldr(3, SLOW_INFO, 0);
+        asm.add(3, 3, PAGE_BASE, true);
+        asm.mov(0, CPU);
+        spill_pinned(asm);
+        call_if_armed(asm, disarm);
+        asm.mov_imm(CALL_TARGET, helper);
+        call_host(asm, direct);
+        reload_pinned(asm);
+        asm.cbnz(0, fail, true);
+        #[cfg(host_mmu)]
+        if is_load {
+            asm.ldr(0, a64::SP, DIRECT_LOAD_SLOT);
+            extend_result(asm, access, 0);
+        }
+    } else if is_load {
         // helper_load(cpu, address, size, rip) -> (value in x0, status in x1)
         asm.mov(1, ADDRESS);
         asm.mov(0, CPU);
@@ -1038,7 +1212,7 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64, arm_float: Stub, disarm:
     asm.ldr(LINK_REGISTER, a64::SP, STUB_RETURN_SLOT);
     asm.ret();
     asm.bind(fail);
-    if is_load {
+    if is_load && !direct {
         // `exit_fail` wants the status in x0.
         asm.mov(0, LOAD_STATUS);
     }
@@ -1404,21 +1578,15 @@ fn cross_page_check(asm: &mut Asm) -> u64 {
     start
 }
 
-/// The addresses blocks are compiled against. Without `chaining` the chain address is 0 and
-/// every control transfer returns to the run loop.
-/// The direct tier's `prologue`, for the same `base` (a host address, not biased): the trampoline
-/// for `HostMmu::run` first, then stubs of its own.
-#[cfg(host_mmu)]
-pub(crate) fn direct_prologue(base: u64) -> Prologue {
-    prologue(base)
-}
-
 /// `addrs` for a `direct_prologue`: what makes `compile_block` generate direct code.
 #[cfg(host_mmu)]
 pub(crate) fn direct_addrs(prologue: &Prologue, chaining: bool) -> Addrs {
+    debug_assert!(prologue.addrs.direct);
     addrs(prologue, chaining)
 }
 
+/// The addresses blocks are compiled against. Without `chaining` the chain address is 0 and
+/// every control transfer returns to the run loop.
 pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
     let mut addrs = prologue.addrs.clone();
     if !chaining {
@@ -1485,7 +1653,8 @@ pub(crate) fn compile_block(
         generator.rcpc = ordered && host_has_rcpc();
         generator.rcpc2 = ordered && host_has_rcpc2();
         generator.lse2 = ordered && host_has_lse2();
-        generator.lse = ordered && host_has_lse() && !exclusive_loops;
+        generator.atomics = host_has_lse() && !exclusive_loops;
+        generator.lse = ordered && generator.atomics;
         generator.cssc = host_has_cssc();
         #[cfg(test)]
         {
@@ -1506,6 +1675,10 @@ pub(crate) fn compile_block(
             let capacity = COUNTERS_PER_INSN * (insns.len() + 1);
             generator.profile = super::profile::BlockProfile::new(insns, rips, capacity);
         }
+        debug_assert!(
+            !(addrs.direct && shadow_stack),
+            "shadow stacks have no direct form"
+        );
         generator.compile(rips, end_rip);
         generator
     };
@@ -1544,7 +1717,7 @@ pub(crate) fn compile_block(
         flag_records_skipped: generator.flag_records_skipped,
         relocs: core::mem::take(&mut generator.asm.relocs),
         #[cfg(host_mmu)]
-        fault_sites: Vec::new(),
+        fault_sites: generator.fault_sites(),
         #[cfg(test)]
         instruction_words: generator.asm.instruction_words,
         #[cfg(jit_profile)]
