@@ -297,7 +297,7 @@ int main(int argc, char **argv) {
     struct sigaction action = {0};
     action.sa_sigaction = on_signal;
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    int signals[] = {SIGSEGV, SIGFPE, SIGILL, SIGTRAP, SIGBUS, SIGALRM};
+    int signals[] = {SIGSEGV, SIGFPE, SIGILL, SIGTRAP, SIGBUS, SIGPROF};
     for (unsigned i = 0; i < sizeof signals / sizeof *signals; i++)
         sigaction(signals[i], &action, NULL);
 
@@ -341,12 +341,13 @@ int main(int argc, char **argv) {
 
         memset(&cap, 0, sizeof cap);
         if (!sigsetjmp(back, 1)) {
+            // CPU time, so that a busy host does not look like a runaway case.
             struct itimerval timer = {.it_value = {.tv_sec = 2}};
-            setitimer(ITIMER_REAL, &timer, NULL);
+            setitimer(ITIMER_PROF, &timer, NULL);
             hw_enter(&entry);
         }
         struct itimerval off = {0};
-        setitimer(ITIMER_REAL, &off, NULL);
+        setitimer(ITIMER_PROF, &off, NULL);
 
         uint8_t *cursor = record;
         uint64_t rip = cap.gregs[REG_RIP];
@@ -356,7 +357,7 @@ int main(int argc, char **argv) {
             rip < CODE_PAGE + CODE_MAP && code[rip - CODE_PAGE] == 0xf4) {
             stop = 0;
             rip += 1; // the emulator retires hlt; the host faulted on it
-        } else if (cap.signal == SIGALRM) {
+        } else if (cap.signal == SIGPROF) {
             stop = 2;
         } else {
             stop = 1;

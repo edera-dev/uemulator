@@ -88,7 +88,7 @@ const MAX_INSN_BYTES: usize = 15;
 
 /// Every category, for walking the whole corpus (`Corpus::take_census`).
 #[cfg(feature = "jit")]
-pub(crate) static CORPORA: [&Corpus; 27] = [
+pub(crate) static CORPORA: &[&Corpus] = &[
     &addressing::CORPUS,
     &alu::CORPUS,
     &avx::CORPUS,

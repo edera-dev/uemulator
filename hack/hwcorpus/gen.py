@@ -26,10 +26,18 @@ import programs
 import sweep
 
 CATEGORIES = {}
-for module in (categories_int, categories_vec, categories_misc, programs):
+for module in (
+        categories_int,
+        categories_vec,
+        categories_misc,
+        programs,
+):
     CATEGORIES.update(module.CATEGORIES)
 # Categories with a test per instruction form rather than per case.
-GROUPED = {**categories_user.CATEGORIES, **sweep.CATEGORIES}
+GROUPED = {
+    **categories_user.CATEGORIES,
+    **sweep.CATEGORIES,
+}
 CATEGORIES.update(GROUPED)
 # Not a category: the map of which encodings exist (opcode_map.py).
 OPCODE_MAP = "opcode_map"
