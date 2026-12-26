@@ -249,10 +249,6 @@ mod x64 {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-#[path = "run_tests.rs"]
-mod run;
-
 #[cfg(target_arch = "aarch64")]
 mod a64 {
     use super::*;
@@ -567,6 +563,10 @@ mod a64 {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "run_tests.rs"]
+mod run;
 
 #[test]
 fn pieces_are_rounded_out_and_merged_with_the_rights_of_both() {
