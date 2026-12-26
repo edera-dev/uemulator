@@ -6,6 +6,7 @@
 
 use super::super::fma::{FmaForm, FmaSign, fused_lane, half_to_single, single_to_half};
 use super::*;
+use core::cmp::Ordering;
 
 const OPCODE_MAP_0F: u16 = 1;
 const OPCODE_MAP_0F38: u16 = 2;
@@ -31,13 +32,21 @@ const RNDSCALE_USE_MXCSR: u8 = 1 << 2;
 const RNDSCALE_MODE_MASK: u8 = 3;
 
 /// vgetmant immediate: bits 1:0 interval, bits 3:2 sign control.
+const RANGE_MAX: u8 = 1 << 0;
+const RANGE_BY_MAGNITUDE: u8 = 1 << 1;
+const RANGE_SIGN_SHIFT: u32 = 2;
+const RANGE_SIGN_MASK: u8 = 3;
+const RANGE_SIGN_FROM_FIRST: u8 = 0;
+const RANGE_SIGN_FROM_RESULT: u8 = 1;
+const RANGE_SIGN_CLEAR: u8 = 2;
 const GETMANT_INTERVAL_MASK: u8 = 3;
 const GETMANT_SIGN_SHIFT: u32 = 2;
 const GETMANT_SIGN_MASK: u8 = 3;
 const INTERVAL_ONE_TO_TWO: u8 = 0;
 const INTERVAL_HALF_TO_TWO: u8 = 1;
 const INTERVAL_HALF_TO_ONE: u8 = 2;
-const SIGN_FROM_SOURCE: u8 = 0;
+/// Sign control bit 0 drops the source's sign.
+const SIGN_CLEAR: u8 = 1;
 /// Sign controls 10 and 11 both make a negative input invalid.
 const SIGN_NEGATIVE_INVALID: u8 = 2;
 
@@ -152,7 +161,7 @@ fn get_mantissa(env: &mut FpEnv, format: Format, bits: u64, control: u8) -> u64 
     if sign_control & SIGN_NEGATIVE_INVALID != 0 && value.sign && value.kind != Kind::Zero {
         return invalid(env, format);
     }
-    let sign = sign_control == SIGN_FROM_SOURCE && value.sign;
+    let sign = sign_control & SIGN_CLEAR == 0 && value.sign;
     let sign_bit = if sign { format.sign_bit() } else { 0 };
     let one = (format.bias() as u64) << format.fraction_bits;
     // Zero has no mantissa to normalise: like infinity it gives 1.0 (SDM "VGETMANTPS special
@@ -184,12 +193,15 @@ fn get_mantissa(env: &mut FpEnv, format: Format, bits: u64, control: u8) -> u64 
 
 /// x * 2^floor(y), the semantics of vscalef including the special-value table.
 fn scale_float(env: &mut FpEnv, format: Format, a: u64, b: u64) -> u64 {
+    let before = env.flags;
     let x = unpack(env, format, a);
     // The denormal operand is checked on src1 only (SDM, VSCALEFPS).
-    let before = env.flags;
+    let after_first = env.flags;
     let y = unpack(env, format, b);
-    forget_denormal(env, before);
+    forget_denormal(env, after_first);
     if x.is_nan() || y.is_nan() {
+        // A NaN count leaves a denormal src1 unreported.
+        env.flags = before;
         if x.kind == Kind::SignalingNan || y.kind == Kind::SignalingNan {
             env.flags |= FLAG_INVALID;
         }
@@ -320,8 +332,7 @@ fn reduce_element(env: &mut FpEnv, format: Format, bits: u64, immediate: u8) -> 
 }
 
 /// vfpclass: whether the value falls into any class `selector` names.
-fn classify(format: Format, bits: u64, selector: u8) -> bool {
-    // Classification looks at the raw encoding: DAZ does not apply.
+fn classify(format: Format, bits: u64, selector: u8, denormals_are_zero: bool) -> bool {
     let exponent = (bits >> format.fraction_bits) & format.exponent_mask();
     let fraction = bits & format.fraction_mask();
     let negative = bits & format.sign_bit() != 0;
@@ -339,7 +350,7 @@ fn classify(format: Format, bits: u64, selector: u8) -> bool {
             classes |= FPCLASS_SNAN;
         }
     } else if exponent == 0 {
-        if fraction == 0 {
+        if fraction == 0 || denormals_are_zero {
             classes |= if negative {
                 FPCLASS_NEGATIVE_ZERO
             } else {
@@ -436,35 +447,48 @@ fn fixup_element(
     }
 }
 
-/// vrange: min/max (optionally by magnitude) with a sign control.
+/// vrange: min/max (optionally by magnitude) with a sign control. Every rule below was compared
+/// with hardware over all pairs of special values and all controls.
 fn range_element(env: &mut FpEnv, format: Format, a: u64, b: u64, immediate: u8) -> u64 {
+    let before = env.flags;
     let x = unpack(env, format, a);
     let y = unpack(env, format, b);
     if x.is_nan() || y.is_nan() {
-        if x.kind == Kind::SignalingNan || y.kind == Kind::SignalingNan {
-            env.flags |= FLAG_INVALID;
+        env.flags = before;
+        for operand in [&x, &y] {
+            if operand.kind == Kind::SignalingNan {
+                env.flags |= FLAG_INVALID;
+                return operand.bits | format.quiet_bit();
+            }
         }
-        let chosen = if x.is_nan() { &x } else { &y };
-        return chosen.bits | format.quiet_bit();
     }
-    let by_magnitude = immediate & 2 != 0;
-    let want_max = immediate & 1 != 0;
-    let (ax, ay) = (Unpacked { sign: false, ..x }, Unpacked { sign: false, ..y });
-    let ordering = if by_magnitude {
-        order(&ax, &ay)
+    let want_max = immediate & RANGE_MAX != 0;
+    let pick_first = if x.is_nan() || y.is_nan() {
+        // A quiet NaN loses to a number, unlike in vmin and vmax; of two the first is kept.
+        y.is_nan()
     } else {
-        order(&x, &y)
+        let magnitudes = (Unpacked { sign: false, ..x }, Unpacked { sign: false, ..y });
+        let by_magnitude = if immediate & RANGE_BY_MAGNITUDE != 0 {
+            order(&magnitudes.0, &magnitudes.1)
+        } else {
+            Ordering::Equal
+        };
+        // Equal magnitudes are told apart by the sign, zeros included: -0 is below +0.
+        let ordering = by_magnitude
+            .then_with(|| order(&x, &y))
+            .then_with(|| y.sign.cmp(&x.sign));
+        let losing = if want_max {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        ordering != losing
     };
-    // Ties go to the first operand.
-    let pick_first = !matches!(
-        (want_max, ordering),
-        (true, core::cmp::Ordering::Less) | (false, core::cmp::Ordering::Greater)
-    );
     let chosen = if pick_first { &x } else { &y };
-    let sign = match immediate >> 2 & 3 {
-        0 => chosen.sign,
-        1 => x.sign,
-        2 => false,
+    let sign = match immediate >> RANGE_SIGN_SHIFT & RANGE_SIGN_MASK {
+        RANGE_SIGN_FROM_FIRST => x.sign,
+        RANGE_SIGN_FROM_RESULT => chosen.sign,
+        RANGE_SIGN_CLEAR => false,
         _ => true,
     };
     let magnitude = chosen.bits & !format.sign_bit();
@@ -837,10 +861,11 @@ impl Cpu {
             ..RmShape::full(bytes, element)
         };
         let source = self.fetch_rm(i, next, shape)?;
+        let denormals_are_zero = FpEnv::new(self.mxcsr).denormals_are_zero;
         let mut bits = 0u64;
         for k in 0..bytes / element {
-            if mask >> k & 1 == 1 && classify(format, super::element(&source, element, k), selector)
-            {
+            let value = super::element(&source, element, k);
+            if mask >> k & 1 == 1 && classify(format, value, selector, denormals_are_zero) {
                 bits |= 1 << k;
             }
         }
@@ -969,16 +994,13 @@ impl Cpu {
             } else {
                 (selector & 3) as u32
             };
-            let mut flags = 0;
             let out = build(count * 2, 2, |k| {
                 if mask >> k & 1 == 0 {
                     return 0;
                 }
-                let (half, raised) = single_to_half(element(&source, 4, k) as u32, rounding);
-                flags |= raised;
-                half as u64
+                let single = element(&source, 4, k) as u32;
+                single_to_half(&mut env, single, rounding) as u64
             });
-            env.flags = flags;
             cpu.fp_commit(&env)?;
             Ok(out)
         })?;

@@ -772,18 +772,26 @@ fn dot_product(fp: &mut FpEnv, double: bool, dst: u128, src: u128, selector: u8)
             );
         }
     }
-    let sum = if double {
-        arithmetic(fp, format, Arithmetic::Add, products[0], products[1])
-    } else {
-        let low = arithmetic(fp, format, Arithmetic::Add, products[0], products[1]);
-        let high = arithmetic(fp, format, Arithmetic::Add, products[2], products[3]);
-        arithmetic(fp, format, Arithmetic::Add, low, high)
+    let mut add = |a: u64, b: u64| arithmetic(fp, format, Arithmetic::Add, a, b);
+    // Hardware adds the products to shuffles of themselves, so every lane has the same sum but,
+    // of several NaNs, keeps the one its own operand order puts first.
+    let mut sum_for = |lane: usize| {
+        if double {
+            return add(products[lane], products[lane ^ 1]);
+        }
+        let own = add(products[lane ^ 1], products[lane]);
+        let other = add(products[lane ^ 3], products[lane ^ 2]);
+        add(own, other)
     };
     let mut result = 0;
     for lane in 0..format.lanes() {
         if (output_mask >> lane) & 1 != 0 {
-            lane_put(&mut result, format, lane, sum);
+            lane_put(&mut result, format, lane, sum_for(lane));
         }
+    }
+    if output_mask == 0 {
+        // The exceptions are raised all the same.
+        sum_for(0);
     }
     result
 }

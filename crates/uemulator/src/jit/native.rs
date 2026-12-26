@@ -1831,7 +1831,8 @@ impl Cpu {
         match exit_code & helpers::EXIT_STATUS_MASK {
             helpers::STATUS_EXCEPTION => {
                 self.icount = self.icount.wrapping_add(done - prepaid_icount);
-                Err(self.pending.take().expect("pending exception"))
+                let exception = self.pending.take().expect("pending exception");
+                Err(self.block_fault(exception))
             }
             _ => {
                 self.icount = self

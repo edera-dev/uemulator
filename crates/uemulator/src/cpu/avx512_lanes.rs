@@ -88,9 +88,7 @@ impl Cpu {
                 let size = if wide { 8 } else { 4 };
                 self.extract_general(i, next, size, i.imm as usize & (16 / size - 1))?;
             }
-            (OPCODE_MAP_0F3A, 0x17) if !wide => {
-                self.extract_general(i, next, 4, i.imm as usize & 3)?
-            }
+            (OPCODE_MAP_0F3A, 0x17) => self.extract_general(i, next, 4, i.imm as usize & 3)?,
             (OPCODE_MAP_0F3A, 0x20) => self.insert_general(i, next, 1, i.imm as usize & 15)?,
             (OPCODE_MAP_0F3A, 0x22) => {
                 let size = if wide { 8 } else { 4 };

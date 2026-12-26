@@ -1395,7 +1395,14 @@ mod moves {
         assert_eq!(stop_of(VMOVDQA64_Z_M, |h| h.cpu.gpr[RSI] = DATA + 8), gp);
         assert_eq!(stop_of(VMOVDQA64_M_Z, |h| h.cpu.gpr[RDI] = OUT + 32), gp);
         assert_eq!(stop_of(VMOVNTDQ_M_Z, |h| h.cpu.gpr[RDI] = OUT + 16), gp);
-        assert_eq!(stop_of(VMOVAPS_M_Z_K, |h| h.cpu.gpr[RDI] = OUT + 4), gp);
+        for (mask, stop) in [(1 << 15, gp), (1 << 16, Stop::Halted), (0, Stop::Halted)] {
+            // Nothing selected, nothing accessed, no alignment to check.
+            let masked = stop_of(VMOVAPS_M_Z_K, |h| {
+                h.cpu.gpr[RDI] = OUT + 4;
+                h.cpu.opmask = [mask; 8];
+            });
+            assert_eq!(masked, stop, "{mask:#x}");
+        }
         assert_eq!(
             stop_of(VMOVUPS_M_Z_K, |h| h.cpu.gpr[RDI] = OUT + 4),
             Stop::Halted

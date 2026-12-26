@@ -14,7 +14,7 @@
 //! never clobber a register the instruction still has to read. `free_register` hands out a
 //! scratch register when the destination collides with another operand.
 
-use super::decode::{Insn, VEX_OP_FLAG};
+use super::decode::{CodeMode, Insn, VEX_OP_FLAG};
 use super::exception::Exception;
 use super::sse::Prefix;
 use super::sse::ext::{Op, decode_op};
@@ -275,11 +275,17 @@ impl Cpu {
             if i.vex_v != 0 {
                 return Err(Exception::invalid_opcode());
             }
-            // vzeroupper clears bits 255:128 of every register; vzeroall also clears the low halves
-            self.ymm_hi = [0; REGISTER_COUNT];
-            self.zmm_hi = [[0; 2]; REGISTER_COUNT];
+            // vzeroupper clears bits 511:128 and vzeroall everything, of every register
+            // that this mode can name.
+            let named = if i.mode == CodeMode::Long64 {
+                REGISTER_COUNT
+            } else {
+                REGISTER_COUNT / 2
+            };
+            self.ymm_hi[..named].fill(0);
+            self.zmm_hi[..named].fill([0; 2]);
             if i.vex_l {
-                self.xmm = [0; REGISTER_COUNT];
+                self.xmm[..named].fill(0);
             }
             self.rip = next;
             return Ok(());
@@ -353,6 +359,11 @@ impl Cpu {
             if address & 31 != 0 {
                 return Err(Exception::general_protection(0));
             }
+        }
+        if two_lanes && matches!(form.dest, Dest::Rm) && i.md != MODRM_MOD_REGISTER {
+            // The lanes are stored one after the other below.
+            let address = self.linear_address(i, self.effective_address(i, next))?;
+            self.probe(address, 32, super::mem::AccessKind::Write)?;
         }
         self.vex_active = true;
         for lane in 0..if two_lanes { 2 } else { 1 } {

@@ -62,6 +62,7 @@ impl Cpu {
         let mut data = self.zmm(register);
         let source = self.zmm(register);
         let mut failure = None;
+        let mut completed = false;
         for k in 0..count {
             if mask >> k & 1 == 0 {
                 continue;
@@ -81,7 +82,10 @@ impl Cpu {
                 self.write(linear, data_bytes as u8, element(&source, data_bytes, k))
             };
             match outcome {
-                Ok(()) => mask &= !(1 << k),
+                Ok(()) => {
+                    mask &= !(1 << k);
+                    completed = true;
+                }
                 Err(error) => {
                     failure = Some(error);
                     break;
@@ -99,8 +103,10 @@ impl Cpu {
                     element(&data, data_bytes, k)
                 });
                 self.set_zmm(register, kept);
-            } else {
-                self.set_zmm(register, data);
+            } else if completed {
+                // An element that arrived zeroed what lies above the vector length.
+                let kept = build(length, data_bytes, |k| element(&data, data_bytes, k));
+                self.set_zmm(register, kept);
             }
         }
         match failure {

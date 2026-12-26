@@ -92,10 +92,9 @@ fn evex_inserts_and_extracts_with_masks_or_lengths_stay_in_the_interpreter_and_a
     for (name, code) in EVEX_INSERTS_AND_EXTRACTS {
         let insert = name.contains("ins");
         for (change, index, bits) in changes {
-            // W picks pinsrd or pinsrq, pextrd or pextrq; only the singles are W0 only. vvvv is
-            // an insert's kept vector.
-            let single = name.contains("insertps") || name.contains("extractps");
-            if (change == "W1" && !single)
+            // W picks pinsrd or pinsrq, pextrd or pextrq, and vextractps ignores it (WIG). vvvv
+            // is an insert's kept vector.
+            if (change == "W1" && !name.contains("insertps"))
                 || (change.starts_with('V') || change.starts_with('v')) && insert
             {
                 continue;
@@ -393,7 +392,13 @@ fn the_new_vector_forms_run_without_the_interpreter() {
         assert_inline(table, &[]);
     }
     let refused = with_broadcast_bit(BROADCAST_REFUSED);
-    let refused: Vec<(&str, &[u8])> = refused.iter().map(|(n, c)| (*n, c.as_slice())).collect();
+    // The rest are #UD, which the decoder raises before either engine sees them.
+    let refused: Vec<(&str, &[u8])> = refused
+        .iter()
+        .map(|(name, code)| (*name, code.as_slice()))
+        .filter(|(_, code)| crate::cpu::decode::decode(code).is_ok())
+        .collect();
+    assert!(!refused.is_empty());
     assert_inline(&refused, &[""]);
     for table in [FLOAT_MASK_COMPARES, FLOAT_BROADCASTS] {
         for (name, code) in table {

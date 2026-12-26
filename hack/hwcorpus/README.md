@@ -20,8 +20,15 @@ same cases; only the expected records could differ, where the vendors do.
 - `hwcorpus.py`: `Case`, `Flags` (which arithmetic flags are undefined and so not compared),
   the seeded `Rng`, the assembler (clang, one section per case; a case it rejects is dropped),
   the host runner, and the writers.
-- `categories_int.py`, `categories_vec.py`, `categories_misc.py`, `programs.py`: the generators,
-  written from the SDM and the APM, not from the emulator's code.
+- `categories_int.py`, `categories_vec.py`, `categories_misc.py`, `categories_user.py`,
+  `programs.py`: the generators, written from the SDM and the APM, not from the emulator's code.
+  `categories_user.py` is ring 3 as Linux sets it up: faults, segments, addressing, state images.
+- `opcode_space.py`: enumerates every legacy, VEX and EVEX encoding and asks the host which exist.
+  `sweep.py` makes a case with random operands for each, `opcode_map.py` records which are #UD
+  (`gen.py opcode_map`).
+- `hunt.py`: records and replays any number of fresh cases without keeping them:
+
+      python3 hack/hwcorpus/hunt.py sweep64 --seed 7 --repeats 20
 - `runner.c`, `enter.S`: run a case natively and print its record. `runner --derive-hash` prints
   the hash `state_derivation_matches_the_recorder` checks, which pins the state derivation the
   Rust side duplicates.

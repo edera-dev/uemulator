@@ -698,22 +698,22 @@ mod range_and_class {
     fn range_picks_min_or_max_with_a_sign_control() {
         let a = [1.0f32, -5.0, 3.0, -2.0];
         let b = [2.0f32, 4.0, -3.5, -2.5];
-        // imm 0: min, sign from the selected value
+        // imm 0: min, sign of the first operand (hardware corpus: vrangeps)
         let h = run(VRANGEPS_MIN.p[2], |h| {
             h.cpu.set_zmm(1, singles(&a));
             h.cpu.set_zmm(2, singles(&b));
         });
         for k in 0..4 {
-            assert_eq!(f32_at(&h.cpu.zmm(0), k), a[k].min(b[k]));
+            assert_eq!(f32_at(&h.cpu.zmm(0), k), a[k].min(b[k]).copysign(a[k]));
         }
-        // imm 0x06: min by magnitude, sign of the first operand
+        // imm 0x06: min by magnitude, sign of the selected value
         let h = run(VRANGEPS_MINABS.p[2], |h| {
             h.cpu.set_zmm(1, singles(&a));
             h.cpu.set_zmm(2, singles(&b));
         });
         for k in 0..4 {
-            let magnitude = a[k].abs().min(b[k].abs());
-            assert_eq!(f32_at(&h.cpu.zmm(0), k), magnitude.copysign(a[k]));
+            let selected = if a[k].abs() <= b[k].abs() { a[k] } else { b[k] };
+            assert_eq!(f32_at(&h.cpu.zmm(0), k), selected);
         }
         // imm 0x0f: max by magnitude, sign set
         let h = run(VRANGEPD_MAXABS_NEG.p[2], |h| {

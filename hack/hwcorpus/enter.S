@@ -5,7 +5,7 @@
     .text
     .globl hw_enter
 // rdi = struct entry_state (see runner.c): gpr[16] at 0, rflags at 128, fxsave image at 192,
-// zmm[32] at 704, k[8] at 2752, target rip at 2816.
+// zmm[32] at 704, k[8] at 2752, target rip at 2816, compat32 at 2824.
 hw_enter:
     fxrstor64 [rdi + 192]
     .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
@@ -16,6 +16,17 @@ hw_enter:
     .endr
     mov rax, [rdi + 2816]
     mov [rip + hw_target], rax
+    cmp qword ptr [rdi + 2824], 0
+    jne 1f
+    mov word ptr [rip + hw_target + 8], cs
+    jmp 2f
+1:
+    // A 64-bit process runs with null DS and ES, which compatibility mode cannot use.
+    mov eax, 0x2b
+    mov ds, eax
+    mov es, eax
+    mov word ptr [rip + hw_target + 8], 0x23
+2:
     lea rsp, [rdi + 128]
     popfq
     mov rax, [rdi + 0]
@@ -34,7 +45,7 @@ hw_enter:
     mov r14, [rdi + 112]
     mov r15, [rdi + 120]
     mov rdi, [rdi + 56]
-    jmp [rip + hw_target]
+    rex.w jmp fword ptr [rip + hw_target]
     .data
-hw_target: .quad 0
+hw_target: .quad 0, 0
     .section .note.GNU-stack,"",@progbits

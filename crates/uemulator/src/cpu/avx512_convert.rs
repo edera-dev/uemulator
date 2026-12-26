@@ -29,25 +29,25 @@ impl Cpu {
                 })?;
             }
             (0xe6, F3) => {
-                // vcvtdq2pd (W0) and vcvtqq2pd (W1)
-                let rounding = if wide {
-                    Rounding::Embedded
-                } else {
-                    Rounding::None
-                };
-                self.convert_packed(i, next, dword_or_qword, 8, rounding, move |env, bits| {
-                    int_to_float(env, DOUBLE, signed(bits, dword_or_qword))
-                })?;
+                // vcvtdq2pd (W0) and vcvtqq2pd (W1). The first is exact, but takes embedded rounding.
+                self.convert_packed(
+                    i,
+                    next,
+                    dword_or_qword,
+                    8,
+                    Rounding::Embedded,
+                    move |env, bits| int_to_float(env, DOUBLE, signed(bits, dword_or_qword)),
+                )?;
             }
             (0x7a, F3) => {
-                let rounding = if wide {
-                    Rounding::Embedded
-                } else {
-                    Rounding::None
-                };
-                self.convert_packed(i, next, dword_or_qword, 8, rounding, move |env, bits| {
-                    uint_to_float(env, DOUBLE, bits & size_mask(dword_or_qword))
-                })?;
+                self.convert_packed(
+                    i,
+                    next,
+                    dword_or_qword,
+                    8,
+                    Rounding::Embedded,
+                    move |env, bits| uint_to_float(env, DOUBLE, bits & size_mask(dword_or_qword)),
+                )?;
             }
             (0x7a, F2) => {
                 // vcvtudq2ps (W0) and vcvtuqq2ps (W1)

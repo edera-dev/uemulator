@@ -149,6 +149,34 @@ impl Cpu {
         self.load_data_seg(index, selector)
     }
 
+    /// les, lds, lss, lfs, lgs: an offset, then a selector. REX.W does not widen the offset on AMD
+    /// (APM vol. 3, LDS: "executing LFS, LGS, or LSS with a 64-bit operand size only loads a 32-bit
+    /// general purpose register"); Intel loads m16:64.
+    pub(super) fn load_far_pointer(&mut self, i: &Insn, next: u64) -> ExecResult<()> {
+        let index = match i.op {
+            0xc4 => SEG_ES,
+            0xc5 => SEG_DS,
+            0x1b2 => SEG_SS,
+            0x1b4 => SEG_FS,
+            _ => SEG_GS,
+        };
+        if i.md == 3 {
+            return Err(Exception::invalid_opcode());
+        }
+        let Loc::Mem(address) = self.modrm_location(i, next)? else {
+            return Err(Exception::invalid_opcode());
+        };
+        let size = i.opsize.min(4);
+        let offset = self.read(address, size)?;
+        let selector = self.read(address.wrapping_add(size as u64), 2)? as u16;
+        self.load_segment_register(index, selector)?;
+        if index == SEG_SS {
+            self.interrupt_shadow = true;
+        }
+        self.write_gpr(i.reg, size, true, offset);
+        Ok(())
+    }
+
     /// Returns whether `i` was an opcode this module handles (RIP is then already updated).
     pub(super) fn exec_legacy(&mut self, i: &Insn, next: u64) -> ExecResult<bool> {
         let op = i.op;
@@ -370,29 +398,7 @@ impl Cpu {
             // call / jmp ptr16:16/32
             0x9a | 0xea => return self.far_branch_pointer(i, next).map(|()| true),
             // les / lds, lss / lfs / lgs
-            0xc4 | 0xc5 | 0x1b2 | 0x1b4 | 0x1b5 => {
-                if i.md == 3 {
-                    return Err(Exception::invalid_opcode());
-                }
-                let index = match op {
-                    0xc4 => SEG_ES,
-                    0xc5 => SEG_DS,
-                    0x1b2 => SEG_SS,
-                    0x1b4 => SEG_FS,
-                    _ => SEG_GS,
-                };
-                let loc = self.modrm_location(i, next)?;
-                let Loc::Mem(address) = loc else {
-                    return Err(Exception::invalid_opcode());
-                };
-                let offset = self.read(address, osz)?;
-                let selector = self.read(address.wrapping_add(osz as u64), 2)? as u16;
-                self.load_segment_register(index, selector)?;
-                if index == SEG_SS {
-                    self.interrupt_shadow = true;
-                }
-                self.write_gpr(i.reg, osz, true, offset);
-            }
+            0xc4 | 0xc5 | 0x1b2 | 0x1b4 | 0x1b5 => self.load_far_pointer(i, next)?,
             0xc2 | 0xc3 => {
                 let extra = if op == 0xc2 {
                     i.imm as u64 & WORD_MASK
@@ -743,11 +749,12 @@ impl Cpu {
         } else {
             SEG_DS
         };
+        // The permission check comes first even when there is nothing to repeat.
+        self.check_io_permission(port, size)?;
         loop {
             if rep && self.gpr[GPR_RCX] & amask == 0 {
                 break;
             }
-            self.check_io_permission(port, size)?;
             let now = self.now_ns();
             if input {
                 let destination = self.gpr[GPR_RDI] & amask;

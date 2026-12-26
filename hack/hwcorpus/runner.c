@@ -11,6 +11,10 @@
 //   u32 code_len, code bytes (placed at CODE_BASE), u32 entry offset, u64 seed,
 //   u8 override count, (u8 register, u64 value) per override.
 // Output on stdout per case: u32 length, then the expected-state record.
+//
+// `runner --probe` reads the same input but resets only the first page of code between cases
+// and prints just u8 stop, u8 vector, u64 rip for each: enough to map which encodings exist,
+// fast enough to ask about hundreds of thousands of them (opcode_space.py).
 #define _GNU_SOURCE
 #include <cpuid.h>
 #include <setjmp.h>
@@ -35,10 +39,18 @@
 #define STACK_TOP 0x800000ull
 #define STACK_WINDOW 0x10000ull
 #define MAX_RUN_BYTES 4096
+#define PROBE_CODE_BYTES 4096
 
 #define OVERRIDE_RFLAGS 16
 #define OVERRIDE_MXCSR 17
 #define OVERRIDE_FCW 18
+// How the case runs: 0 or 1 in 64-bit mode (the emulator replays 1 at CPL 3, natively they are
+// the same), 2 in 32-bit compatibility mode.
+#define OVERRIDE_MODE 19
+#define MODE_COMPAT32 2
+
+
+#define PAGE_FAULT_VECTOR 14
 
 #define ARITH_FLAGS 0x8d5ull
 #define RFLAGS_RESERVED 0x2ull
@@ -51,6 +63,7 @@ struct entry_state {
     uint8_t zmm[32][64];
     uint64_t k[8];
     uint64_t target;
+    uint64_t compat32;
 } __attribute__((aligned(64)));
 
 _Static_assert(__builtin_offsetof(struct entry_state, rflags) == 128, "layout");
@@ -58,6 +71,7 @@ _Static_assert(__builtin_offsetof(struct entry_state, fx) == 192, "layout");
 _Static_assert(__builtin_offsetof(struct entry_state, zmm) == 704, "layout");
 _Static_assert(__builtin_offsetof(struct entry_state, k) == 2752, "layout");
 _Static_assert(__builtin_offsetof(struct entry_state, target) == 2816, "layout");
+_Static_assert(__builtin_offsetof(struct entry_state, compat32) == 2824, "layout");
 
 void hw_enter(struct entry_state *state) __attribute__((noreturn));
 
@@ -156,7 +170,23 @@ struct captured {
 static struct captured cap;
 static sigjmp_buf back;
 
+// The runner's own FS base (its thread pointer); a case may change it.
+static uint64_t host_fs_base;
+
+// Undoes what a case can leave behind that would break the C code below: RFLAGS.AC (which would
+// make every misaligned access of memcpy raise #AC), the segment registers and their bases.
+// Runs first in the handler, which must not touch thread-local data before it.
+static inline __attribute__((always_inline)) void restore_host_state(void) {
+    __asm__ volatile("pushfq\n andq $~0x40000, (%%rsp)\n popfq\n"
+                     "movl %0, %%ds\n movl %0, %%es\n movl %0, %%fs\n movl %0, %%gs\n"
+                     "wrfsbase %1\n wrgsbase %2\n"
+                     :
+                     : "r"(0), "r"(host_fs_base), "r"(0ull)
+                     : "memory", "cc");
+}
+
 static void on_signal(int signal, siginfo_t *info, void *context) {
+    restore_host_state();
     (void)info;
     ucontext_t *uc = context;
     cap.signal = signal;
@@ -229,6 +259,8 @@ static int read_exact(void *buffer, size_t len) {
 }
 
 int main(int argc, char **argv) {
+    int probe = argc > 1 && !strcmp(argv[1], "--probe");
+    __asm__ volatile("rdfsbase %0" : "=r"(host_fs_base));
     // The hash State::derive's test in the Rust module pins, so the two derivations agree.
     if (argc > 1 && !strcmp(argv[1], "--derive-hash")) {
         derive_state(1);
@@ -270,6 +302,8 @@ int main(int argc, char **argv) {
         sigaction(signals[i], &action, NULL);
 
     static uint8_t blob[CODE_MAP];
+    static struct entry_state first;
+    int derived = 0;
     uint32_t code_len;
     while (read_exact(&code_len, 4)) {
         uint32_t entry_offset;
@@ -278,7 +312,11 @@ int main(int argc, char **argv) {
         if (code_len > CODE_MAP - (CODE_BASE - CODE_PAGE) || !read_exact(blob, code_len) ||
             !read_exact(&entry_offset, 4) || !read_exact(&seed, 8) || !read_exact(&overrides, 1))
             return 2;
-        derive_state(seed);
+        // Every probe starts from the first one's state; deriving it is most of a case's time.
+        if (!probe || !derived) derive_state(seed);
+        else entry = first;
+        if (!derived) first = entry;
+        derived = 1;
         for (int i = 0; i < overrides; i++) {
             uint8_t reg;
             uint64_t value;
@@ -287,14 +325,17 @@ int main(int argc, char **argv) {
             else if (reg == OVERRIDE_RFLAGS) entry.rflags = (value & ARITH_FLAGS) | RFLAGS_RESERVED;
             else if (reg == OVERRIDE_MXCSR) memcpy(entry.fx + 24, &value, 4);
             else if (reg == OVERRIDE_FCW) memcpy(entry.fx + 0, &value, 2);
+            else if (reg == OVERRIDE_MODE) entry.compat32 = value == MODE_COMPAT32;
             else return 3;
         }
         struct entry_state initial = entry;
-        memset(code, 0, CODE_MAP);
+        memset(code, 0, probe ? PROBE_CODE_BYTES : CODE_MAP);
         memcpy(code + (CODE_BASE - CODE_PAGE), blob, code_len);
         memcpy(initial_code, blob, code_len);
-        memcpy(scratch, initial_scratch, SCRATCH_BYTES);
-        memset(stack, 0, STACK_MAP_BYTES);
+        if (!probe) {
+            memcpy(scratch, initial_scratch, SCRATCH_BYTES);
+            memset(stack, 0, STACK_MAP_BYTES);
+        }
         entry.target = CODE_BASE + entry_offset;
         __builtin___clear_cache((char *)code, (char *)code + CODE_MAP);
 
@@ -319,6 +360,12 @@ int main(int argc, char **argv) {
             stop = 2;
         } else {
             stop = 1;
+        }
+        if (probe) {
+            fwrite(&stop, 1, 1, stdout);
+            fwrite(&vector, 1, 1, stdout);
+            fwrite(&rip, 8, 1, stdout);
+            continue;
         }
         out(&stop, 1, &cursor);
         out(&vector, 1, &cursor);
@@ -393,6 +440,7 @@ int main(int argc, char **argv) {
         region(STACK_TOP - STACK_WINDOW, stack + (STACK_TOP - STACK_WINDOW - STACK_MAP),
                zero_stack, STACK_WINDOW, &cursor);
         region(CODE_BASE, code + (CODE_BASE - CODE_PAGE), initial_code, code_len, &cursor);
+        if (stop == 1 && vector == PAGE_FAULT_VECTOR) out(&cap.gregs[REG_CR2], 8, &cursor);
 
         uint32_t len = cursor - record;
         fwrite(&len, 4, 1, stdout);

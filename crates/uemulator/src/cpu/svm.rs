@@ -206,6 +206,7 @@ const INTERCEPT_STGI: u32 = 1 << 4;
 const INTERCEPT_CLGI: u32 = 1 << 5;
 const INTERCEPT_SKINIT: u32 = 1 << 6;
 const INTERCEPT_RDTSCP: u32 = 1 << 7;
+const INTERCEPT_ICEBP: u32 = 1 << 8;
 const INTERCEPT_WBINVD: u32 = 1 << 9;
 const INTERCEPT_MONITOR: u32 = 1 << 10;
 const INTERCEPT_MWAIT: u32 = 1 << 11;
@@ -257,6 +258,7 @@ const VMEXIT_STGI: u64 = 0x84;
 const VMEXIT_CLGI: u64 = 0x85;
 const VMEXIT_SKINIT: u64 = 0x86;
 const VMEXIT_RDTSCP: u64 = 0x87;
+const VMEXIT_ICEBP: u64 = 0x88;
 const VMEXIT_WBINVD: u64 = 0x89;
 const VMEXIT_MONITOR: u64 = 0x8a;
 const VMEXIT_MWAIT: u64 = 0x8b;
@@ -2058,6 +2060,7 @@ impl Cpu {
         let hit = match op {
             0x1a2 => simple(VMEXIT_CPUID, v3 & INTERCEPT_CPUID != 0),
             0xf4 => simple(VMEXIT_HLT, v3 & INTERCEPT_HLT != 0),
+            0xf1 => simple(VMEXIT_ICEBP, v4 & INTERCEPT_ICEBP != 0),
             0x131 => simple(VMEXIT_RDTSC, v3 & INTERCEPT_RDTSC != 0),
             0x133 => simple(VMEXIT_RDPMC, v3 & INTERCEPT_RDPMC != 0),
             0x9c => simple(VMEXIT_PUSHF, v3 & INTERCEPT_PUSHF != 0),
@@ -2317,7 +2320,7 @@ impl Cpu {
             0x101 if i.md != 3 => self.need_cpl0(),
             0x101 => match i.modrm {
                 // monitor, mwait
-                0xc8 | 0xc9 => self.need_cpl0(),
+                0xc8 | 0xc9 => self.monitor_privilege_check(),
                 // xsetbv exits before its CPL check, but not before CR4.OSXSAVE is looked at
                 0xd1 if self.cr4 & super::sys::CR4_OSXSAVE == 0 => Err(Exception::invalid_opcode()),
                 // the SVM instructions but vmmcall
@@ -3117,6 +3120,7 @@ mod tests {
             (&[0xcd, 0x80], INTERCEPT_INT, 0, VMEXIT_INT),
             (&[0x0f, 0x08], INTERCEPT_INVD, 0, VMEXIT_INVD),
             (&[0xf3, 0x90], INTERCEPT_PAUSE, 0, VMEXIT_PAUSE),
+            (&[0xf1], 0, INTERCEPT_ICEBP, VMEXIT_ICEBP),
             (&[0x0f, 0x09], 0, INTERCEPT_WBINVD, VMEXIT_WBINVD),
             (&[0x0f, 0x01, 0xc8], 0, INTERCEPT_MONITOR, VMEXIT_MONITOR),
             (&[0x0f, 0x01, 0xc9], 0, INTERCEPT_MWAIT, VMEXIT_MWAIT),
@@ -6436,8 +6440,8 @@ mod tests {
             (vec![0x0f, 0x31], GP),                   // rdtsc, with CR4.TSD
             (vec![0x0f, 0x01, 0xf9], GP),             // rdtscp
             (vec![0x0f, 0x33], GP),                   // rdpmc, without CR4.PCE
-            (vec![0x0f, 0x01, 0xc8], GP),             // monitor
-            (vec![0x0f, 0x01, 0xc9], GP),             // mwait
+            (vec![0x0f, 0x01, 0xc8], UD),             // monitor
+            (vec![0x0f, 0x01, 0xc9], UD),             // mwait
             (vec![0x0f, 0x01, 0xd1], UD),             // xsetbv, without CR4.OSXSAVE
             (vec![0x0f, 0x01, 0xd8], GP),             // vmrun
             (vec![0x0f, 0x01, 0xda], GP),             // vmload

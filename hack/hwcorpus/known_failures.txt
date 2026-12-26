@@ -1,3 +1,4 @@
 # Corpus cases the emulator fails by design. gen.py --tests-only turns each into an
 # #[ignore = "known: ..."] test; `cargo test ... hwcorpus -- --ignored` runs them.
 # <category>::<test> <reason key from KNOWN_REASONS in hwcorpus.py>
+faults::canonical_target branch-target

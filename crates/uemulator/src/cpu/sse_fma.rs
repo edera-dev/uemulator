@@ -182,87 +182,20 @@ pub(super) fn half_to_single(half: u16) -> (u32, bool) {
     )
 }
 
-/// Single to half under `rounding` (an MXCSR.RC value). Returns the half and the exception flags.
-/// Denormal inputs are not flushed (DAZ and FTZ do not apply to F16C), but they do raise the
-/// denormal-operand flag, as on hardware.
-pub(super) fn single_to_half(single: u32, rounding: u32) -> (u16, u32) {
-    let sign = ((single >> 31) as u16) << 15;
-    let negative = single >> 31 != 0;
-    let exponent_field = (single >> SINGLE_FRACTION_BITS) & 0xff;
-    let fraction = single & ((1 << SINGLE_FRACTION_BITS) - 1);
-    if exponent_field == 0xff {
-        if fraction == 0 {
-            return (sign | 0x7c00, 0);
-        }
-        let flags = if fraction & SINGLE_QUIET_BIT == 0 {
-            FLAG_INVALID
-        } else {
-            0
-        };
-        let payload = (fraction >> (SINGLE_FRACTION_BITS - HALF_FRACTION_BITS)) as u16;
-        return (sign | 0x7c00 | HALF_QUIET_BIT as u16 | payload, flags);
-    }
-    // value = mantissa * 2^(exponent - 23)
-    let (mantissa, exponent) = if exponent_field == 0 {
-        (fraction as u64, -126)
-    } else {
-        (
-            (fraction | (1 << SINGLE_FRACTION_BITS)) as u64,
-            exponent_field as i32 - 127,
-        )
-    };
-    if mantissa == 0 {
-        return (sign, 0);
-    }
-    let half_min_exponent = -14;
-    let tiny = exponent < half_min_exponent;
-    let shift = (SINGLE_FRACTION_BITS - HALF_FRACTION_BITS) as i32
-        + if tiny {
-            half_min_exponent - exponent
-        } else {
-            0
-        };
-    let (kept, remainder, half) = if shift >= 63 {
-        (0u64, mantissa, 1u64 << 62)
-    } else {
-        (
-            mantissa >> shift,
-            mantissa & ((1u64 << shift) - 1),
-            1u64 << (shift - 1),
-        )
-    };
-    let inexact = remainder != 0;
-    let round_up = match rounding {
-        ROUND_NEAREST_EVEN => remainder > half || (remainder == half && kept & 1 == 1),
-        ROUND_DOWN => negative && inexact,
-        ROUND_UP => !negative && inexact,
-        _ => false,
-    };
-    let kept = kept + round_up as u64;
-    let mut flags = if inexact { FLAG_PRECISION } else { 0 };
-    if exponent_field == 0 {
-        flags |= FLAG_DENORMAL;
-    }
-    let bits = if tiny {
-        if inexact {
-            flags |= FLAG_UNDERFLOW;
-        }
-        // kept == 0x400 is the smallest normal: the same bits as exponent field 1
-        kept
-    } else {
-        ((exponent + 15) as u64) * (1 << HALF_FRACTION_BITS) + kept - (1 << HALF_FRACTION_BITS)
-    };
-    if bits >= 0x7c00 {
-        flags |= FLAG_OVERFLOW | FLAG_PRECISION;
-        let to_infinity = match rounding {
-            ROUND_NEAREST_EVEN => true,
-            ROUND_DOWN => negative,
-            ROUND_UP => !negative,
-            _ => false,
-        };
-        return (sign | if to_infinity { 0x7c00 } else { 0x7bff }, flags);
-    }
-    (sign | bits as u16, flags)
+const HALF: Format = Format {
+    exponent_bits: 5,
+    fraction_bits: HALF_FRACTION_BITS,
+};
+
+/// Single to half under `rounding` (an MXCSR.RC value). FTZ does not apply to the result, but DAZ
+/// does to the operand.
+pub(super) fn single_to_half(env: &mut FpEnv, single: u32, rounding: u32) -> u16 {
+    let (mxcsr_rounding, flush_to_zero) = (env.rounding, env.flush_to_zero);
+    (env.rounding, env.flush_to_zero) = (rounding, false);
+    // The host lanes only convert between the two wider formats.
+    let half = soft_convert_float(env, SINGLE, HALF, single as u64);
+    (env.rounding, env.flush_to_zero) = (mxcsr_rounding, flush_to_zero);
+    half as u16
 }
 
 /// The 32 VEX compare predicates beyond the legacy eight: `(ordered result, unordered result)`
@@ -423,14 +356,10 @@ impl Cpu {
             let (reg, rm) = (i.reg as usize, i.rm as usize);
             let sources = [self.xmm[reg], self.ymm_hi[reg]];
             let mut packed = 0u128;
-            let mut flags = 0;
             for k in 0..if wide { 8 } else { 4 } {
                 let single = (sources[k / 4] >> (32 * (k % 4))) as u32;
-                let (half, raised) = single_to_half(single, rounding);
-                packed |= (half as u128) << (16 * k);
-                flags |= raised;
+                packed |= (single_to_half(&mut env, single, rounding) as u128) << (16 * k);
             }
-            env.flags = flags;
             self.fp_commit(&env)?;
             if i.md == 3 {
                 self.set_vector(rm, packed, 0, false);

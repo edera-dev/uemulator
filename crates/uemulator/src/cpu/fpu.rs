@@ -40,6 +40,11 @@ const F64_FRACTION_BITS: u32 = 52;
 /// FCW layout: exception masks in bits 0-5, precision control in 8-9, rounding control in 10-11.
 /// The power-on/FINIT value is `FCW_RESET` in cpu/mod.rs.
 const FCW_EXCEPTION_MASKS: u16 = 0x3f;
+/// Reads as one whatever is loaded.
+const FCW_FIXED_BIT: u16 = 1 << 6;
+/// Bits 7 and 13 to 15 read as zero. The 80287's infinity control (bit 12) has no effect but is
+/// kept.
+const FCW_WRITABLE: u16 = 0x1f3f;
 
 /// FSW: exception flags in bits 0-5, stack fault 6, error summary 7, TOP in bits 11-13,
 /// condition codes C0 (8), C1 (9), C2 (10), C3 (14), busy 15.
@@ -73,7 +78,6 @@ const TAG_EMPTY: u16 = 3;
 /// The environment image is seven words (control, status, tag, then FIP, FCS/opcode, FDP, FDS).
 const ENV_FSW_INDEX: u64 = 1;
 const ENV_FTW_INDEX: u64 = 2;
-const ENV_POINTER_FIRST_INDEX: u64 = 3;
 const ENV_WORDS: u64 = 7;
 const EXT_REG_SIZE: u64 = 10;
 /// FXSAVE image (SDM layout, 512 bytes). FOP/FIP/FDP at 6..24 are not written.
@@ -255,6 +259,27 @@ fn compare_codes(ordering: Option<Ordering>) -> (bool, bool, bool) {
 /// The integer indefinite of a `bits`-wide integer: only the sign bit set.
 fn integer_indefinite(bits: u32) -> u64 {
     1 << (bits - 1)
+}
+
+/// What the control word becomes when `value` is loaded, by any of the instructions that do.
+fn loaded_control_word(value: u16) -> u16 {
+    value & FCW_WRITABLE | FCW_FIXED_BIT
+}
+
+/// The opcode byte and ModRM.reg `i` acts as. Every CPU since the 8087 decodes these undocumented
+/// register forms as another one (fcom2, fcomp3, fcomp5, fxch4, fxch7, fstp1, fstp8, fstp9).
+fn canonical_x87(i: &Insn) -> (u8, u8) {
+    let (op, group) = ((i.op & 0xff) as u8, i.reg & 7);
+    if i.md != 3 {
+        return (op, group);
+    }
+    match (op, group) {
+        (0xdc, 2 | 3) => (0xd8, group),
+        (0xde, 2) => (0xd8, 3),
+        (0xdd | 0xdf, 1) => (0xd9, 1),
+        (0xd9, 3) | (0xdf, 2 | 3) => (0xdd, 3),
+        _ => (op, group),
+    }
 }
 
 impl Cpu {
@@ -681,12 +706,11 @@ impl Cpu {
     /// byte or ModRM.reg; memory forms by opcode and ModRM.reg.
     pub fn x87(&mut self, i: &Insn, next: u64) -> ExecResult<()> {
         self.fpu_check()?;
-        let op = (i.op & 0xff) as u8;
-        let r = i.reg & 7;
+        let (op, r) = canonical_x87(i);
         let sti = (i.rm & 7) as usize;
         // fnclex, fninit, fnstsw ax, fnstenv, fnstcw, fnsave and fnstsw m16 do not wait.
         let waits = if i.md == 3 {
-            !matches!((op, i.modrm), (0xdb, 0xe2 | 0xe3) | (0xdf, 0xe0))
+            !matches!((op, i.modrm), (0xdb, 0xe0..=0xe4) | (0xdf, 0xe0))
         } else {
             !matches!((op, r), (0xd9, 6 | 7) | (0xdd, 6 | 7))
         };
@@ -732,8 +756,9 @@ impl Cpu {
                     let source = self.st_operand(env, sti);
                     self.x87_load(env, |_| source.unwrap_or(Extended::INDEFINITE));
                 }
-                // fxch: an empty side is read as the indefinite (the masked response)
-                0xc8..=0xcf => {
+                // fxch (by group: its aliases have another ModRM): an empty side is read as the
+                // indefinite (the masked response)
+                _ if r == 1 => {
                     let a = self.st_operand(env, 0).unwrap_or(Extended::INDEFINITE);
                     let b = self.st_operand(env, sti).unwrap_or(Extended::INDEFINITE);
                     if env.proceeds() {
@@ -911,6 +936,8 @@ impl Cpu {
                     self.ftw = 0;
                     return Ok(());
                 }
+                // fneni, fndisi and fnsetpm, of the 8087 and 80287: no operation
+                0xe0 | 0xe1 | 0xe4 => return Ok(()),
                 // fucomi (e8-ef), fcomi (f0-f7)
                 0xe8..=0xf7 => self.x87_compare_eflags(env, sti, i.modrm < 0xf0, 0),
                 _ => return Err(self.unimplemented_opcode(i)),
@@ -918,9 +945,6 @@ impl Cpu {
             // st(i) = st(i) op st0. The sub/subr and div/divr encodings are swapped relative
             // to d8, which is what flipping bit 0 of reg 4-7 undoes.
             0xdc => {
-                if r == 2 || r == 3 {
-                    return Err(self.unimplemented_opcode(i));
-                }
                 let a = self.st_operand(env, sti);
                 let b = self.st_operand(env, 0);
                 let reg = if r >= 4 { r ^ 1 } else { r };
@@ -934,6 +958,15 @@ impl Cpu {
                 }
                 // fst/fstp st(i)
                 2 | 3 => {
+                    // The d9 d8+i alias (fstpnce) differs in one way: an empty st(0) is no
+                    // stack underflow, the tag is copied and the pop happens.
+                    let physical = self.top();
+                    if i.op == 0xd9 && self.ftw & 1 << physical == 0 {
+                        self.ftw &= !(1 << ((physical + sti) & STACK_MASK));
+                        self.fpop();
+                        self.fsw &= !FSW_C1;
+                        return Ok(());
+                    }
                     let value = self.st_operand(env, 0).unwrap_or(Extended::INDEFINITE);
                     if env.proceeds() {
                         self.set_st(sti, value);
@@ -1084,7 +1117,7 @@ impl Cpu {
                 // fldcw: a newly unmasked pending exception sets ES, and #MF comes at the next
                 // waiting instruction
                 5 => {
-                    self.fcw = self.read(a, 2)? as u16;
+                    self.fcw = loaded_control_word(self.read(a, 2)? as u16);
                     self.update_error_summary();
                     return Ok(());
                 }
@@ -1150,6 +1183,7 @@ impl Cpu {
             _ => match r {
                 4 => {
                     let mut bcd = [0u8; BCD_BYTES];
+                    self.probe(a, BCD_BYTES as u64, mem::AccessKind::Read)?;
                     for (offset, byte) in bcd.iter_mut().enumerate() {
                         *byte = self.read(a.wrapping_add(offset as u64), 1)? as u8;
                     }
@@ -1161,6 +1195,7 @@ impl Cpu {
                         None => BCD_INDEFINITE,
                     };
                     if env.proceeds() {
+                        self.probe(a, BCD_BYTES as u64, mem::AccessKind::Write)?;
                         for (offset, byte) in bcd.iter().enumerate() {
                             self.write(a.wrapping_add(offset as u64), 1, *byte as u64)?;
                         }
@@ -1208,15 +1243,29 @@ impl Cpu {
 
     /// The environment image: control, status and tag words, then the four pointer words, each
     /// `word` bytes wide (4 normally, 2 for the 16-bit operand-size format). The pointers are
-    /// always zero.
+    /// always zero, and the reserved upper halves of the 32-bit format's words are ones.
     fn fnstenv(&mut self, a: u64, word: u8) -> ExecResult<()> {
+        const RESERVED_HALF: u64 = 0xffff_0000;
         let step = word as u64;
-        self.write(a, word, self.fcw as u64)?;
-        self.write(a.wrapping_add(ENV_FSW_INDEX * step), word, self.fsw as u64)?;
-        let tag_word = self.full_tag();
-        self.write(a.wrapping_add(ENV_FTW_INDEX * step), word, tag_word as u64)?;
-        for index in ENV_POINTER_FIRST_INDEX..ENV_WORDS {
-            self.write(a.wrapping_add(index * step), word, 0)?;
+        self.probe(a, ENV_WORDS * step, mem::AccessKind::Write)?;
+        // The last word holds the data pointer's selector in protected mode but more of its
+        // offset in real and virtual-8086 mode, with zeros above it.
+        let last_reserved = if self.cr0 & CR0_PE != 0 && self.eflags & VM == 0 {
+            RESERVED_HALF
+        } else {
+            0
+        };
+        let words = [
+            RESERVED_HALF | self.fcw as u64,
+            RESERVED_HALF | self.fsw as u64,
+            RESERVED_HALF | self.full_tag() as u64,
+            0,
+            0,
+            0,
+            last_reserved,
+        ];
+        for (index, value) in words.into_iter().enumerate() {
+            self.write(a.wrapping_add(index as u64 * step), word, value)?;
         }
         // fnstenv masks all exceptions after saving the environment, so nothing is pending any
         // more (the image keeps ES; loading it back makes the exception pending again).
@@ -1228,12 +1277,13 @@ impl Cpu {
     /// Only a 2-bit "empty or not" distinction survives into `ftw`.
     fn fldenv(&mut self, a: u64, word: u8) -> ExecResult<()> {
         let step = word as u64;
+        self.probe(a, ENV_WORDS * step, mem::AccessKind::Read)?;
         // Read whole first: a new status word with an unmasked exception would turn the restart
         // after a page fault in the rest of the image into #MF.
         let fcw = self.read(a, 2)? as u16;
         let fsw = self.read(a.wrapping_add(ENV_FSW_INDEX * step), 2)? as u16;
         let tag_word = self.read(a.wrapping_add(ENV_FTW_INDEX * step), 2)? as u16;
-        self.fcw = fcw;
+        self.fcw = loaded_control_word(fcw);
         self.fsw = fsw;
         self.ftw = (0..STACK_DEPTH)
             .filter(|physical| (tag_word >> (2 * physical)) & 3 != TAG_EMPTY)
@@ -1248,9 +1298,8 @@ impl Cpu {
         let registers = a.wrapping_add(ENV_WORDS * word as u64);
         // `fnstenv` masks the exceptions, so a fault on the registers after it would have the
         // restarted instruction save the changed control word.
-        self.translate(a, mem::AccessKind::Write, false)?;
-        let last = registers.wrapping_add(STACK_DEPTH as u64 * EXT_REG_SIZE - 1);
-        self.translate(last, mem::AccessKind::Write, false)?;
+        let bytes = registers.wrapping_sub(a) + STACK_DEPTH as u64 * EXT_REG_SIZE;
+        self.probe(a, bytes, mem::AccessKind::Write)?;
         self.fnstenv(a, word)?;
         for stack_pos in 0..STACK_DEPTH {
             let raw = self.st_raw(stack_pos);
@@ -1269,6 +1318,8 @@ impl Cpu {
     fn frstor(&mut self, a: u64, word: u8) -> ExecResult<()> {
         let registers = a.wrapping_add(ENV_WORDS * word as u64);
         let mut image = [[0u8; EXT_REG_SIZE as usize]; STACK_DEPTH];
+        let bytes = registers.wrapping_sub(a) + STACK_DEPTH as u64 * EXT_REG_SIZE;
+        self.probe(a, bytes, mem::AccessKind::Read)?;
         for (stack_pos, raw) in image.iter_mut().enumerate() {
             for (offset, byte) in raw.iter_mut().enumerate() {
                 let at = stack_pos as u64 * EXT_REG_SIZE + offset as u64;
@@ -1301,9 +1352,8 @@ impl Cpu {
         let fast = self.fast_fxsave();
         self.save_legacy_region(a, true, !fast)?;
         if fast {
-            // The region is probed whole, so these cannot fault part way.
-            self.write(a + FXSAVE_MXCSR_OFFSET, 4, self.mxcsr as u64)?;
-            self.write(a + FXSAVE_MXCSR_MASK_OFFSET, 4, MXCSR_VALID_BITS as u64)?;
+            // The region is probed whole, so this cannot fault part way.
+            self.save_mxcsr(a)?;
         }
         Ok(())
     }
@@ -1329,7 +1379,9 @@ impl Cpu {
         if x87 {
             self.write(a, 2, self.fcw as u64)?;
             self.write(a + FXSAVE_FSW_OFFSET, 2, self.fsw as u64)?;
-            self.write(a + FXSAVE_FTW_OFFSET, 1, self.ftw as u64 & 0xff)?;
+            // The byte after the abridged tag word is reserved, and written as zero, like the six
+            // bytes that pad each register to 16.
+            self.write(a + FXSAVE_FTW_OFFSET, 2, self.ftw as u64 & 0xff)?;
             for stack_pos in 0..STACK_DEPTH {
                 let raw = self.st_raw(stack_pos);
                 for (offset, byte) in raw.iter().enumerate() {
@@ -1337,12 +1389,15 @@ impl Cpu {
                         a + FXSAVE_ST_OFFSET + stack_pos as u64 * FXSAVE_ST_STRIDE + offset as u64;
                     self.write(at, 1, *byte as u64)?;
                 }
+                let padding =
+                    a + FXSAVE_ST_OFFSET + stack_pos as u64 * FXSAVE_ST_STRIDE + EXT_REG_SIZE;
+                self.write(padding, 2, 0)?;
+                self.write(padding + 2, 4, 0)?;
             }
         }
         if sse {
-            self.write(a + FXSAVE_MXCSR_OFFSET, 4, self.mxcsr as u64)?;
-            self.write(a + FXSAVE_MXCSR_MASK_OFFSET, 4, MXCSR_VALID_BITS as u64)?;
-            for k in 0..self.xmm.len() {
+            self.save_mxcsr(a)?;
+            for k in 0..self.state_image_registers() {
                 self.write128(
                     a + FXSAVE_XMM_OFFSET + k as u64 * FXSAVE_XMM_STRIDE,
                     self.xmm[k],
@@ -1350,6 +1405,17 @@ impl Cpu {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn save_mxcsr(&mut self, a: u64) -> ExecResult<()> {
+        self.write(a + FXSAVE_MXCSR_OFFSET, 4, self.mxcsr as u64)?;
+        self.write(a + FXSAVE_MXCSR_MASK_OFFSET, 4, MXCSR_VALID_BITS as u64)
+    }
+
+    /// How many vector registers fxsave, xsave and their restores move: outside 64-bit mode they
+    /// touch neither registers 8-15 nor their place in the image (SDM vol. 1 13.4).
+    pub(super) fn state_image_registers(&self) -> usize {
+        if self.is_long64() { 16 } else { 8 }
     }
 
     /// Reads and validates the whole image before changing any register, so a fault or a
@@ -1361,30 +1427,30 @@ impl Cpu {
         self.fpu_check()?;
         self.check_fxsave_alignment(a)?;
         let sse = if self.fast_fxsave() {
-            LegacyRestore::MxcsrOnly
+            LegacyRestore::Skip
         } else {
             LegacyRestore::Load
         };
-        self.restore_legacy_region(a, LegacyRestore::Load, sse)
+        self.restore_legacy_region(a, LegacyRestore::Load, sse, LegacyRestore::Load)
     }
 
     /// The load half shared by fxrstor and xrstor. `Init` puts a component in its reset state
     /// (what xrstor does when the header's XSTATE_BV bit is clear) without reading its bytes.
-    /// MXCSR is read whenever the SSE component is not skipped, as the SDM specifies for xrstor,
-    /// and validated before anything is committed.
+    /// `sse` is the XMM registers; MXCSR has a rule of its own, and is validated before anything is
+    /// committed.
     pub(super) fn restore_legacy_region(
         &mut self,
         a: u64,
         x87: LegacyRestore,
         sse: LegacyRestore,
+        mxcsr: LegacyRestore,
     ) -> ExecResult<()> {
         let mut fcw = self.fcw;
         let mut fsw = self.fsw;
         let mut ftw = self.ftw;
         let mut st = self.st;
         match x87 {
-            // MxcsrOnly only describes the SSE component
-            LegacyRestore::Skip | LegacyRestore::MxcsrOnly => {}
+            LegacyRestore::Skip => {}
             LegacyRestore::Init => {
                 fcw = FCW_RESET;
                 fsw = 0;
@@ -1410,26 +1476,29 @@ impl Cpu {
                 }
             }
         }
-        let mut mxcsr = self.mxcsr;
+        let mxcsr = match mxcsr {
+            LegacyRestore::Skip => self.mxcsr,
+            LegacyRestore::Init => MXCSR_RESET,
+            LegacyRestore::Load => self.read(a + FXSAVE_MXCSR_OFFSET, 4)? as u32,
+        };
+        if mxcsr & !MXCSR_VALID_BITS != 0 {
+            return Err(Exception::general_protection(0));
+        }
         let mut xmm = self.xmm;
         if sse != LegacyRestore::Skip {
-            mxcsr = self.read(a + FXSAVE_MXCSR_OFFSET, 4)? as u32;
-            for (k, register) in xmm.iter_mut().enumerate() {
+            let registers = self.state_image_registers();
+            for (k, register) in xmm.iter_mut().take(registers).enumerate() {
                 *register = match sse {
                     LegacyRestore::Load => {
                         self.read128(a + FXSAVE_XMM_OFFSET + k as u64 * FXSAVE_XMM_STRIDE)?
                     }
-                    LegacyRestore::MxcsrOnly => *register,
                     _ => 0,
                 };
-            }
-            if mxcsr & !MXCSR_VALID_BITS != 0 {
-                return Err(Exception::general_protection(0));
             }
         }
         self.st = st;
         self.xmm = xmm;
-        self.fcw = fcw;
+        self.fcw = loaded_control_word(fcw);
         self.fsw = fsw;
         self.ftw = ftw;
         self.mxcsr = mxcsr;
@@ -1445,8 +1514,6 @@ pub(super) enum LegacyRestore {
     Skip,
     Init,
     Load,
-    /// The SSE component of a fast fxrstor: MXCSR only, the XMM registers keep their values.
-    MxcsrOnly,
 }
 
 #[cfg(test)]
@@ -2575,14 +2642,12 @@ mod fpu_tests {
         }
 
         #[test]
-        fn dd_and_df_slash_1_register_encodings_stay_invalid() {
-            // fld1, then DD C8 and DF C8. fisttp has no register form; hardware treats these as
-            // undocumented FXCH aliases, which this emulator does not implement (it raises #UD), and
-            // this pins that rather than architectural behavior.
+        fn dd_and_df_slash_1_register_encodings_are_fxch() {
+            // fldz; fld1, then DD C9 or DF C9 (st(1)): fisttp has no register form.
             for opcode in [0xdd, 0xdf] {
-                let code = program(&[&[0xd9, 0xe8], &[opcode, 0xc8]]);
-                let (_, stop) = run_with(&code, |_| {});
-                assert_eq!(stop, invalid_opcode(), "{opcode:#x}");
+                let code = program(&[&[0xd9, 0xee, 0xd9, 0xe8], &[opcode, 0xc9]]);
+                let h = run_ok(&code, |_| {});
+                assert_eq!((st_raw(&h, 0), st_raw(&h, 1)), (EXT_ZERO, EXT_ONE));
             }
         }
 
@@ -4075,14 +4140,21 @@ mod fpu_tests {
         }
 
         #[test]
-        fn fldcw_then_fnstcw_round_trips_any_value() {
-            for value in [0x037fu16, 0x027f, 0x0f7f, 0x1234, 0x0000, 0xffff] {
+        fn fldcw_keeps_the_bits_that_exist_and_sets_bit_6() {
+            for (value, kept) in [
+                (0x037fu16, 0x037fu16),
+                (0x027f, 0x027f),
+                (0x0f7f, 0x0f7f),
+                (0x1234, 0x1274),
+                (0x0000, 0x0040),
+                (0xffff, 0x1f7f),
+            ] {
                 // fldcw [rsi]; fnstcw [rdi]
                 let h = run_ok(&program(&[&[0xd9, 0x2e, 0xd9, 0x3f]]), |h| {
                     h.write(DATA, &value.to_le_bytes())
                 });
-                assert_eq!(h.read(OUT, 2), value.to_le_bytes());
-                assert_eq!(h.cpu.fcw, value);
+                assert_eq!(h.read(OUT, 2), kept.to_le_bytes());
+                assert_eq!(h.cpu.fcw, kept);
             }
         }
 
@@ -4221,8 +4293,8 @@ mod fpu_tests {
             );
             assert_eq!(h.read(OUT + 8, 2), 0x1fffu16.to_le_bytes(), "tag word");
             assert_eq!(
-                h.read(OUT + 12, 16),
-                [0; 16],
+                h.read(OUT + 12, 14),
+                [0; 14],
                 "instruction and data pointers are not tracked"
             );
             assert_eq!(
@@ -4230,6 +4302,9 @@ mod fpu_tests {
                 [0xaa; 12],
                 "exactly 28 bytes are written"
             );
+            for upper_half in [OUT + 2, OUT + 6, OUT + 10, OUT + 26] {
+                assert_eq!(h.read(upper_half, 2), [0xff; 2], "reserved words are ones");
+            }
         }
 
         #[test]
@@ -4330,13 +4405,13 @@ mod fpu_tests {
             let h = run_ok(
                 &program(&[&[0xd9, 0x2e, 0xd9, 0xe8, 0xd9, 0xe8, 0xdd, 0x37]]),
                 |h| {
-                    h.write(DATA, &0x0c00u16.to_le_bytes());
+                    h.write(DATA, &0x0c40u16.to_le_bytes());
                 },
             );
             assert_eq!((h.cpu.fcw, h.cpu.fsw, h.cpu.ftw), (0x037f, 0, 0));
             assert_eq!(
                 h.read(OUT, 2),
-                0x0c00u16.to_le_bytes(),
+                0x0c40u16.to_le_bytes(),
                 "the image has the old control word"
             );
         }

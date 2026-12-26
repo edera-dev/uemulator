@@ -7730,7 +7730,14 @@ impl<'a> Gen<'a> {
                 self.read_control_register(&insn, insn_index, rip)
             }
             // vzeroupper / vzeroall: bits 511:128 (vzeroall: all) of zmm0-15 cleared
-            VZERO if insn.vex && insn.rep == 0 && !insn.p66 && insn.vex_v == 0 => {
+            // Elsewhere only registers 0-7 are cleared, which the interpreter does.
+            VZERO
+                if insn.vex
+                    && insn.rep == 0
+                    && !insn.p66
+                    && insn.vex_v == 0
+                    && insn.mode == CodeMode::Long64 =>
+            {
                 let (_, resume) = self.evex_entry(VectorGate::Avx, insn_index, rip);
                 let from = if insn.vex_l { 0 } else { 1 };
                 for register in 0..VZERO_REGISTERS {

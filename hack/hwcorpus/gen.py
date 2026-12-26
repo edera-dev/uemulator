@@ -20,33 +20,47 @@ from hwcorpus import (Case, assemble, run_on_host, write_corpus, write_tests, ca
 import categories_int
 import categories_vec
 import categories_misc
+import categories_user
+import opcode_map
 import programs
+import sweep
 
 CATEGORIES = {}
 for module in (categories_int, categories_vec, categories_misc, programs):
     CATEGORIES.update(module.CATEGORIES)
+# Categories with a test per instruction form rather than per case.
+GROUPED = {**categories_user.CATEGORIES, **sweep.CATEGORIES}
+CATEGORIES.update(GROUPED)
+# Not a category: the map of which encodings exist (opcode_map.py).
+OPCODE_MAP = "opcode_map"
 
 
 def main():
     arguments = sys.argv[1:]
     tests_only = "--tests-only" in arguments
-    wanted = [a for a in arguments if a != "--tests-only"] or list(CATEGORIES)
+    wanted = [a for a in arguments if a != "--tests-only"] or [*CATEGORIES, OPCODE_MAP]
     for name in wanted:
+        if name == OPCODE_MAP:
+            if not tests_only:
+                opcode_map.write()
+            continue
         doc, generate = CATEGORIES[name]
         if tests_only:
-            write_tests(name, case_names(name), doc)
+            write_tests(name, case_names(name), doc, name in GROUPED)
             continue
         cases, blobs = generate()
         unique_names(cases)
         assemble(cases)
         run_on_host(cases, blobs)
+        if name in sweep.CATEGORIES:
+            cases = [case for case in cases if not sweep.up_to_the_processor(case)]
         stops = {}
         for case in cases:
             kind = case.expected[0]
             stops[kind] = stops.get(kind, 0) + 1
             if kind == 2:
                 sys.exit(f"{case.name} timed out on the host: {case.asm}")
-        write_corpus(name, cases, blobs, doc)
+        write_corpus(name, cases, blobs, doc, name in GROUPED)
         print(f"{name}: {len(cases)} cases (halted {stops.get(0, 0)}, faulted {stops.get(1, 0)})")
 
 
