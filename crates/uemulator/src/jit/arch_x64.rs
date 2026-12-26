@@ -41,7 +41,15 @@ pub(crate) struct Prologue {
     pub arm_float: u64,
     /// See `displaced_probe`, by whether the access stores.
     pub displaced_probe: [u64; 2],
+    /// `Addrs::opmask_expansion`; what says that this is the direct tier's.
+    opmask_expansion: Option<u64>,
 }
+
+#[cfg(host_mmu)]
+pub(crate) use super::host_mmu::HOST_BIAS;
+/// Without the VM there is no direct code to use it.
+#[cfg(not(host_mmu))]
+pub(crate) const HOST_BIAS: u64 = 0;
 
 /// Pushed in this order and popped in reverse. This is the Win64 callee-saved set (RSI/RDI are
 /// callee-saved there and blocks write both); on System V the extra saves are harmless.
@@ -52,6 +60,13 @@ const SAVED_REGS: [u8; 8] = [RBX, RBP, RSI, RDI, R12, R13, R14, R15];
 /// `emit_x64`), then jumps to `code`. Blocks never return themselves; they jump to `exit_ok` or
 /// `exit_fail` below.
 pub(crate) fn prologue(base: u64) -> Prologue {
+    prologue_for(base, false)
+}
+
+/// The stubs for soft blocks, or for `direct` ones. Those run in the VM with `CPU`, `TLB_BASE`, rsp
+/// and the trampoline's arguments biased (`host_mmu::biased`), and reach Rust through the monitor's
+/// doorbell, which wants every argument but the first as the host has it.
+fn prologue_for(base: u64, direct: bool) -> Prologue {
     let mut a = Asm::new(base);
     for r in SAVED_REGS {
         a.push(r);
@@ -72,7 +87,13 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     a.mov_rr(CPU, ARGS[0], true);
     a.st(mem(RSP, JUMP_CACHE_SLOT), ARGS[2], 8);
     a.st(mem(RSP, VALID_SLOT), ARGS[3], 8);
-    a.ld(TLB_BASE, mem(CPU, offset_of!(Cpu, tlb_active_base) as i32));
+    let active_base = mem(CPU, offset_of!(Cpu, tlb_active_base) as i32);
+    if direct {
+        a.mov_imm(TLB_BASE, HOST_BIAS);
+        a.alu_rm(XOR, TLB_BASE, active_base);
+    } else {
+        a.ld(TLB_BASE, active_base);
+    }
     // The run loop enters at `Cpu::rip`, so that is the page the block runs from. rax is neither
     // an argument register nor needed by the block.
     a.ld(RAX, mem(CPU, offset_of!(Cpu, rip) as i32));
@@ -116,14 +137,24 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     }
     a.ret();
     let chain = chain_stub(&mut a, exit_ok);
-    let pinned_call = pinned_call(&mut a);
-    let pure_call = pure_call(&mut a);
+    let pinned_call = pinned_call(&mut a, direct);
+    let pure_call = pure_call(&mut a, direct);
     let flags = flags_stub(&mut a);
     let arm_float = arm_float_stub(&mut a);
     let displaced_probe = [false, true].map(|stores| displaced_probe(&mut a, stores));
     a.finish();
+    let opmask_expansion = direct.then(|| {
+        while !a.here().is_multiple_of(size_of::<u64>() as u64) {
+            a.code.push(INT3);
+        }
+        let table = a.here();
+        let entries = helpers::OPMASK_EXPANSION.as_flattened().iter();
+        a.code.extend(entries.flat_map(|entry| entry.to_le_bytes()));
+        table
+    });
     Prologue {
         code: a.code,
+        // The stubs touch no guest memory.
         #[cfg(host_mmu)]
         fault_sites: Vec::new(),
         exit_ok,
@@ -134,7 +165,19 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         flags,
         arm_float,
         displaced_probe,
+        opmask_expansion,
     }
+}
+
+/// Calls the Rust function in rax with its arguments in `ARGS`.
+fn call_rust(a: &mut Asm, direct: bool) {
+    #[cfg(host_mmu)]
+    if direct {
+        super::host_mmu::emit_call(a);
+        return;
+    }
+    debug_assert!(!direct);
+    a.call_reg(RAX);
 }
 
 /// The lookup of `Gen::tlb_entry` in the slot's displaced entry (`TLB_DISPLACED_OFFSET`), for a
@@ -365,7 +408,7 @@ const STUB_CALL_FRAME: i32 = 40;
 /// the helper made of the guest's MXCSR, so the generator arms once per block. Unless the helper
 /// left MXCSR such that the block must not go on (`Cpu::float_code_tag`), in which case it does
 /// not: `helper_exec` said so in its status.
-fn pinned_call(a: &mut Asm) -> u64 {
+fn pinned_call(a: &mut Asm, direct: bool) -> u64 {
     const ENABLED: u8 = RCX;
     let start = a.here();
     let (armed, done) = (a.label(), a.label());
@@ -375,7 +418,7 @@ fn pinned_call(a: &mut Asm) -> u64 {
     a.alu_ri(SUB, RSP, STUB_CALL_FRAME, true);
     a.cmp_m8_imm(mem(CPU, HOST_FLOAT_ARMED), 0);
     a.jcc(NE, armed);
-    a.call_reg(RAX);
+    call_rust(a, direct);
     a.bind(done);
     a.alu_ri(ADD, RSP, STUB_CALL_FRAME, true);
     load_icount(a, RETURN_ADDRESS_BYTES);
@@ -383,7 +426,7 @@ fn pinned_call(a: &mut Asm) -> u64 {
     a.ret();
     a.bind(armed);
     disarm_float(a);
-    a.call_reg(RAX);
+    call_rust(a, direct);
     a.ld_ext(ENABLED, mem(CPU, MXCSR), 4, false);
     a.alu_ri(AND, ENABLED, MXCSR_GUARDED_BITS as i32, false);
     a.alu_ri(CMP, ENABLED, MXCSR_HOST_FLOAT as i32, false);
@@ -396,7 +439,7 @@ fn pinned_call(a: &mut Asm) -> u64 {
 /// `pinned_call` for a helper that neither reads nor writes guest registers: only the pinned ones
 /// a callee may clobber are kept, in the same slots. rdi counts as one on Win64 too, where it is
 /// callee-saved, for the sake of one stub.
-fn pure_call(a: &mut Asm) -> u64 {
+fn pure_call(a: &mut Asm, direct: bool) -> u64 {
     const CALLEE_SAVED: [u8; 4] = [R12, R13, R14, R15];
     let clobbered = || {
         PINNED
@@ -409,7 +452,7 @@ fn pure_call(a: &mut Asm) -> u64 {
     }
     a.mov_rr(ARGS[0], CPU, true);
     a.alu_ri(SUB, RSP, STUB_CALL_FRAME, true);
-    a.call_reg(RAX);
+    call_rust(a, direct);
     a.alu_ri(ADD, RSP, STUB_CALL_FRAME, true);
     for (guest, host) in clobbered() {
         a.ld(host, gpr_slot(guest));
@@ -600,7 +643,7 @@ fn count_transition(a: &mut Asm, kind: Transition) {
 /// for `HostMmu::run` first, then stubs of its own.
 #[cfg(host_mmu)]
 pub(crate) fn direct_prologue(base: u64) -> Prologue {
-    prologue(base)
+    prologue_for(base, true)
 }
 
 /// `addrs` for a `direct_prologue`: what makes `compile_block` generate direct code.
@@ -632,6 +675,8 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
         flags: prologue.flags,
         arm_float: prologue.arm_float,
         displaced_probe: prologue.displaced_probe,
+        direct: prologue.opmask_expansion.is_some(),
+        opmask_expansion: prologue.opmask_expansion,
     }
 }
 
@@ -695,7 +740,8 @@ pub(crate) fn compile_block(
     generator.shadow_stack = shadow_stack;
     generator.resolve = resolve;
     #[cfg(jit_profile)]
-    {
+    if !addrs.direct {
+        // It counts in host memory the VM does not map.
         generator.a.recorder.profile = Some(super::profile::BlockProfile::for_block(insns, rips));
     }
     generator.compile(rips, end_rip);
@@ -712,10 +758,24 @@ pub(crate) fn compile_block(
         flag_records_skipped: generator.flag_records_skipped,
         relocs: core::mem::take(&mut generator.a.relocs),
         #[cfg(host_mmu)]
-        fault_sites: Vec::new(),
+        fault_sites: fault_sites(&generator.a),
     };
     *scratch = generator.into_scratch();
     compiled
+}
+
+/// `CompiledBlock::fault_sites` of a finished block. Code is emitted front to back, so they
+/// increase.
+#[cfg(host_mmu)]
+fn fault_sites(a: &Asm) -> Vec<super::host_mmu::FaultSite> {
+    let sites = a.faults.iter().map(|fault| super::host_mmu::FaultSite {
+        start: fault.start as u32,
+        end: fault.end as u32,
+        recovery: a
+            .label_offset(fault.recovery)
+            .expect("bound by `emit_slows`"),
+    });
+    sites.collect()
 }
 
 /// `Recorder::finish`'s `measure`. The guest decoder reads the host's instructions as well.
