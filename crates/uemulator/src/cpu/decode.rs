@@ -803,7 +803,10 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
                 i.disp = r.int(2)?;
             }
             match i.md {
-                MODRM_MOD_DISP8 => i.disp = r.int(1)?,
+                MODRM_MOD_DISP8 => {
+                    i.disp = r.int(1)?;
+                    i.evex_disp8 = i.evex;
+                }
                 MODRM_MOD_DISP32 => i.disp = r.int(2)?,
                 _ => {}
             }

@@ -871,6 +871,11 @@ pub(crate) struct Cpu {
     /// the start of every instruction there.
     #[snapshot(skip)]
     pub pending_operand: core::cell::Cell<Option<(u8, u64)>>,
+    /// Whether every guest access is to be checked against the segment of `pending_operand`
+    /// (`Cpu::check_within_segment`): set while an instruction runs outside 64-bit mode that knows
+    /// nothing of segments, the x87 and vector ones.
+    #[snapshot(skip)]
+    pub checks_segment: bool,
     pub mxcsr: u32,
     pub fcw: u16,
     /// TOP is in bits 11-13.
@@ -1403,6 +1408,7 @@ impl Cpu {
             sha256_next_rounds: 0,
             fp_lane_flags: None,
             pending_operand: core::cell::Cell::new(None),
+            checks_segment: false,
             mxcsr: MXCSR_RESET,
             fcw: FCW_RESET,
             fsw: 0,
