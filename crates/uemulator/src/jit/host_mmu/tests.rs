@@ -230,7 +230,7 @@ mod x64 {
             let Ok(Ring::Fault(fault)) = vm.next_ring() else {
                 panic!("no fault");
             };
-            let expected = super::Fault {
+            let expected = Fault {
                 pc: access,
                 address: None,
                 write: false,
