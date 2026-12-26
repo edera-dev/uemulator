@@ -1058,8 +1058,9 @@ impl Cpu {
         Ok(raw)
     }
 
-    /// `read_extended` for a store.
+    /// `read_extended` for a store. A fault leaves memory untouched.
     fn write_extended(&mut self, address: u64, raw: [u8; 10]) -> ExecResult<()> {
+        self.probe_store(address, raw.len() as u64)?;
         if address.is_multiple_of(EXTENDED_ALIGNMENT) {
             let Extended {
                 sign_exponent,
@@ -4470,6 +4471,24 @@ mod fpu_tests {
                 assert_eq!(stop, page_fault_not_present_read());
                 assert_eq!(h.cpu.rip, CODE_BASE);
                 assert_eq!(h.cpu.fcw, 0x037f, "nothing was loaded");
+            }
+        }
+
+        #[test]
+        fn an_extended_store_into_an_unmapped_page_writes_nothing_before_it() {
+            const BEFORE: u64 = UNMAPPED_REGION - 8;
+            const MARK: u64 = 0x5a5a_5a5a_5a5a_5a5a;
+            // fld1; fstp tbyte ptr [rdi]
+            let code = program(&[&[0xd9, 0xe8], &[0xdb, 0x3f]]);
+            for overlap in [3, 8] {
+                let (h, stop) = run_with(&code, |h| {
+                    unmap_region(h, UNMAPPED_REGION);
+                    h.write_u64(BEFORE, MARK);
+                    h.cpu.gpr[RDI] = UNMAPPED_REGION - overlap;
+                });
+                assert_eq!(stop, fault(VECTOR_PAGE_FAULT, Some(2)));
+                assert_eq!(h.cpu.cr2, UNMAPPED_REGION);
+                assert_eq!(h.read_u64(BEFORE), MARK);
             }
         }
 

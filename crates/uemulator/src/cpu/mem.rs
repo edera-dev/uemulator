@@ -2180,6 +2180,18 @@ impl Cpu {
         Ok(low as u128 | ((high as u128) << 64))
     }
 
+    /// Raises the fault that a store of `length` bytes, at most a page, would, for a store made of
+    /// several that must not start if a later one faults. CR2 is where hardware puts it: the first
+    /// byte of the access in the page that refuses it.
+    pub(super) fn probe_store(&mut self, linear: u64, length: u64) -> ExecResult<()> {
+        self.translate(linear, AccessKind::Write, false)?;
+        let last_page = linear.wrapping_add(length - 1) & !PAGE_OFFSET_MASK;
+        if last_page != linear & !PAGE_OFFSET_MASK {
+            self.translate(last_page, AccessKind::Write, false)?;
+        }
+        Ok(())
+    }
+
     pub fn write128(&mut self, linear: u64, v: u128) -> ExecResult<()> {
         // Probe both pages first: the stores below must not start if the second one faults.
         // The probe uses the page base, like a straddling `write`, so CR2 agrees.
@@ -2228,7 +2240,7 @@ impl Cpu {
         let rip = self.fetch_linear()?;
         let mode = self.code_mode();
         let pa = self.translate(rip, AccessKind::Exec, false)?;
-        let slot = (pa ^ (pa >> 16)) as usize & (DECODE_CACHE_ENTRIES - 1);
+        let slot = (pa ^ (pa >> 16)) as usize & (self.decode_cache.len() - 1);
         let cached = &self.decode_cache[slot];
         if cached.gpa == pa && cached.generation == self.decode_cache_generation {
             let insn = cached.insn;

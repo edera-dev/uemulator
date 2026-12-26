@@ -14,6 +14,13 @@ mod run;
 mod term;
 #[cfg(test)]
 mod test_support;
+#[cfg(unix)]
+mod user_files;
+mod user_host;
+mod user_program;
+mod user_program_check;
+#[cfg(unix)]
+mod user_sockets;
 mod usernet;
 
 use std::io::IsTerminal;
@@ -91,6 +98,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: DiskCmd,
     },
+    /// Run an x86-64 Linux program on this host, with no kernel and no machine
+    ///
+    /// Exits with the program's status, or 128 plus the number of the signal that ended it.
+    #[command(name = "run")]
+    Program(user_program::ProgramArgs),
 }
 
 /// udisk images are sparse and can be copy-on-write overlays over a base image, which may be
@@ -392,7 +404,7 @@ impl Cmd {
                     | AdvancedCmd::BootFirmware { hardware, .. }
                     | AdvancedCmd::BootUefi { hardware, .. },
             } => Some(hardware),
-            Cmd::Quick { .. } | Cmd::Disk { .. } => None,
+            Cmd::Quick { .. } | Cmd::Disk { .. } | Cmd::Program(_) => None,
         }
     }
 }
@@ -1145,6 +1157,7 @@ fn execute(cli: Cli) -> Result<Option<ExitReason>, String> {
         Cmd::Quick { cmd } => quick_command(cmd),
         Cmd::Advanced { cmd } => advanced_command(cmd).map(Some),
         Cmd::Disk { cmd } => disk_command(cmd).map(|()| None),
+        Cmd::Program(_) => unreachable!("main runs it: its status is the exit code"),
     }
 }
 
@@ -1244,14 +1257,49 @@ where
     Ok(cli)
 }
 
+/// `uemulator run` alone. Scripts start many programs, and describing the other subcommands to
+/// clap takes half a millisecond.
+#[derive(Parser)]
+#[command(name = "uemulator")]
+struct RunCli {
+    #[command(subcommand)]
+    cmd: RunCmd,
+}
+
+#[derive(Subcommand)]
+enum RunCmd {
+    #[command(name = "run")]
+    Program(user_program::ProgramArgs),
+}
+
 fn main() -> ExitCode {
-    let cli = match parse_cli(std::env::args_os()) {
+    // Anything but a well-formed `run` goes the long way, for its messages and its help.
+    let program = std::env::args_os()
+        .nth(1)
+        .filter(|command| command == "run")
+        .and_then(|_| RunCli::try_parse().ok())
+        .map(|cli| match cli.cmd {
+            RunCmd::Program(program) => Cli {
+                cmd: Cmd::Program(program),
+            },
+        });
+    let parsed = program.map_or_else(|| parse_cli(std::env::args_os()), Ok);
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(error) => {
             let _ = error.print();
             return ExitCode::from(usage_exit_code(&error) as u8);
         }
     };
+    if let Cmd::Program(program) = cli.cmd {
+        return match user_program::run(program) {
+            Ok(status) => ExitCode::from(status),
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::from(EXIT_ERROR as u8)
+            }
+        };
+    }
     match execute(cli) {
         Ok(Some(reason)) => ExitCode::from(exit_code(&reason) as u8),
         Ok(None) => ExitCode::from(EXIT_SUCCESS as u8),
@@ -1602,6 +1650,15 @@ mod tests {
     }
 
     #[test]
+    fn options_after_the_program_are_the_programs() {
+        let cli = Cli::try_parse_from(["uemulator", "run", "ls", "-h", "--debug"]).unwrap();
+        let Cmd::Program(args) = cli.cmd else {
+            panic!("`run` is the program command");
+        };
+        assert_eq!(args.command, ["ls", "-h", "--debug"]);
+    }
+
+    #[test]
     fn missing_or_unknown_subcommands_are_errors() {
         assert_eq!(
             error_kind(&[]),
@@ -1615,7 +1672,8 @@ mod tests {
             error_kind(&["advanced"]),
             ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
         );
-        assert_eq!(error_kind(&["run"]), ErrorKind::InvalidSubcommand);
+        assert_eq!(error_kind(&["run"]), ErrorKind::MissingRequiredArgument);
+        assert_eq!(error_kind(&["start"]), ErrorKind::InvalidSubcommand);
         assert_eq!(
             error_kind(&["advanced", "run"]),
             ErrorKind::InvalidSubcommand

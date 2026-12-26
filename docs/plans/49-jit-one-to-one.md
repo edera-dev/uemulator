@@ -137,7 +137,7 @@ Prior art (read as papers, code and FEX's instruction-count tests; Rosetta 2, FE
 - User-mode translators reach 1.2 to 1.7 host instructions per guest instruction. No system-mode one with a soft TLB is near that: QEMU's published figure is 17, Captive's 10 with the host MMU. The memory access is the difference, not the arithmetic.
 - With about a third of guest instructions touching memory, a seven-instruction probe alone adds about 2.3 per guest instruction. Below about 3:1 needs the host MMU.
 - `FEAT_AFP` (FPCR.NEP, AH, FIZ) makes scalar SSE one host instruction, if FPSR's cumulative flags are read only where the guest can see MXCSR.
-- Apple's PF and AF bits in NZCV cannot be enabled from macOS. The deferred record is already the right answer for them.
+- Apple's PF and AF bits in NZCV cannot be enabled from macOS. The deferred record is already the right answer for them. (Since macOS 26 an entitled process reportedly can, with TSO: `52-user-mode.md`, "The macOS entitlement". Not tried here.)
 - Inside a Hypervisor.framework VM the JIT would own 4 KiB stage-1 page tables and could turn on hardware TSO, which removes both reasons `47-host-mmu.md` gave against the host MMU on a Mac. Nobody is known to have built that; what it costs has to be measured on a standalone prototype first.
 
 ## Workstreams

@@ -39,6 +39,7 @@ mod sync;
 mod sys;
 #[cfg(test)]
 mod testkit;
+mod user;
 mod wisp;
 
 pub use boot::{BootMode, BootState};
@@ -88,6 +89,16 @@ pub use snapshot::{FileSnapshotSink, FileSnapshotSource};
 pub use snapshot::{
     MemorySnapshot, SnapshotError, SnapshotId, SnapshotInfo, SnapshotSink, SnapshotSource,
 };
+pub use user::{
+    ClockKind, DirectoryEntry, Errno, FileAccess, FileAllocation, FileKind, FilesystemStatistics,
+    HostFile, HostToken, Identity, Metadata, OpenOptions, PollEvents, PollRequest, RenameMode,
+    SeekOrigin, UserConfig, UserExit, UserHost, run_user_program,
+};
+pub use user::{
+    HostSocket, InterfaceAddress, NetworkInterface, ReceiveFlags, Received, SendFlags,
+    SocketAddress, SocketFamily, SocketKind, SocketOption,
+};
+pub use user::{Terminal, TerminalChange, Termios, WindowSize, termios};
 pub use wisp::{WispClient, WispState, WispStatus};
 
 #[cfg(test)]
