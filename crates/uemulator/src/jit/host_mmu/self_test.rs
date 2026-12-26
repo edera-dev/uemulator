@@ -4,7 +4,7 @@
 
 use super::{
     Fault, GUEST_LINEAR_LIMIT, HostMmu, Memory, PAGE_BYTES, Platform, Probes, Region, Reservation,
-    Ring, Unavailable, biased, platform, rounded_out,
+    Ring, Unavailable, biased, map_granule, rounded_out,
 };
 
 const FIRST: u64 = 0x1111_2222_3333_4444;
@@ -60,7 +60,7 @@ pub(super) fn run(mmu: &mut HostMmu, probes: &Probes) -> Result<(), Unavailable>
         writable: true,
         executable: false,
     };
-    let place = Reservation::for_region(rounded_out(&[piece], platform::Platform::MAP_GRANULE)[0])?;
+    let place = Reservation::for_region(rounded_out(&[piece], map_granule())[0])?;
     mmu.platform.map(&place.region)?;
     let result = checks(mmu, probes, &memory, place.region.physical)
         .map_err(|why| Unavailable(format!("the VM fails its self-test: {why}")));

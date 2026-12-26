@@ -15,6 +15,11 @@ impl super::Platform for Platform {
     #[cfg(target_arch = "aarch64")]
     const DOORBELL: super::monitor::Doorbell = super::monitor::Doorbell::Store(0);
 
+    fn map_granule() -> u64 {
+        // SAFETY: takes a number and touches no memory.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
+    }
+
     fn physical_bits() -> Result<u32, Unavailable> {
         Err(Unavailable("not implemented".into()))
     }
