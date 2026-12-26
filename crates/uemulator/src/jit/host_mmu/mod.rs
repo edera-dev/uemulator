@@ -30,8 +30,8 @@ use whp as platform;
 
 pub(crate) use monitor::{VcpuState, emit_call};
 pub(crate) use policy::{MachineStatus, Policy};
+use tables::PAGE_BYTES;
 pub(crate) use tables::Tables;
-use tables::{PAGE_BYTES, Rights};
 
 use crate::cpu::Cpu;
 
