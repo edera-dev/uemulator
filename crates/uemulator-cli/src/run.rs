@@ -10,8 +10,8 @@ use uemulator::{
 };
 
 use crate::args::{
-    ConsoleArg, DEFAULT_VIEWER_ADDRESS, DisplayArg, NetLink, NetModel, RuntimeArgs, Settings,
-    SmpArg,
+    ConsoleArg, DEFAULT_VIEWER_ADDRESS, DisplayArg, HostMmuArg, NetLink, NetModel, RuntimeArgs,
+    Settings, SmpArg,
 };
 use crate::checkpoints::{self, MachineFiles};
 use crate::console_writer::ConsoleWriter;
@@ -675,6 +675,15 @@ fn bind_viewer(runtime: &RuntimeArgs) -> Result<WebViewer, String> {
     }
 }
 
+/// What to say when `--host-mmu on` was asked for (or saved) and the machine runs without it.
+/// `auto` promises nothing, so there it is only in `--debug`'s log.
+fn host_mmu_warning(mode: HostMmuArg, unavailable: Option<String>) -> Option<String> {
+    let reason = unavailable.filter(|_| mode == HostMmuArg::On)?;
+    Some(format!(
+        "warning: --host-mmu on has no effect, the machine runs as with off: {reason}"
+    ))
+}
+
 fn run_config(
     cfg: MachineConfig,
     settings: &Settings,
@@ -702,6 +711,11 @@ fn run_config(
         cfg
     };
     let mut machine = EmulatedMachine::new(cfg).map_err(|e| e.to_string())?;
+    let host_mmu = settings.host_mmu.unwrap_or_default();
+    if let Some(warning) = host_mmu_warning(host_mmu, machine.host_mmu_unavailable()) {
+        // Before raw mode, so a plain newline ends the line.
+        eprintln!("{warning}");
+    }
     if let (Some(host), Some(display)) = (&mut gpu, machine.display()) {
         host.present_to(display);
     }
@@ -948,6 +962,20 @@ pub(crate) fn write_test_checkpoint(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_host_mmu_on_warns_that_there_is_none() {
+        use super::host_mmu_warning;
+        use crate::args::HostMmuArg;
+        let reason = || Some("no /dev/kvm".to_string());
+        assert_eq!(
+            host_mmu_warning(HostMmuArg::On, reason()).as_deref(),
+            Some("warning: --host-mmu on has no effect, the machine runs as with off: no /dev/kvm")
+        );
+        assert_eq!(host_mmu_warning(HostMmuArg::On, None), None);
+        assert_eq!(host_mmu_warning(HostMmuArg::Auto, reason()), None);
+        assert_eq!(host_mmu_warning(HostMmuArg::Off, reason()), None);
+    }
+
     #[test]
     fn the_persistent_jit_cache_is_the_machines_unless_turned_off_or_replaced() {
         use crate::args::{RuntimeArgs, Settings};
