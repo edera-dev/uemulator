@@ -267,15 +267,14 @@ impl Kernel {
         loop {
             match self.memory.cpu.run_quantum() {
                 Ok(()) => return Turn::Preempted,
+                Err(Exception::HostedSystemCall) => {
+                    if let Some(turn) = self.system_call(task) {
+                        return turn;
+                    }
+                }
                 Err(Exception::Fault {
                     vector, error_code, ..
                 }) => {
-                    if vector == VECTOR_INVALID_OPCODE && self.at_syscall(task) {
-                        match self.system_call(task) {
-                            Some(turn) => return turn,
-                            None => continue,
-                        }
-                    }
                     if let Err(signal) = self.resolve_fault(task, vector, error_code) {
                         self.kill_by_fault(task, signal);
                         return Turn::Exited;
@@ -297,16 +296,8 @@ impl Kernel {
         }
     }
 
-    /// Whether the #UD is the `syscall` instruction, which raises one because EFER.SCE is clear
-    /// (`Cpu::enter_hosted_user_mode`). `rip` is still on it, so a call that has to sleep is
-    /// restarted by leaving `rip` alone.
-    fn at_syscall(&mut self, task: &Task) -> bool {
-        let mut bytes = [0; SYSCALL_INSTRUCTION.len()];
-        let rip = self.memory.cpu.rip;
-        self.read(task, rip, &mut bytes).is_ok() && bytes == SYSCALL_INSTRUCTION
-    }
-
-    /// `None`: the task goes on.
+    /// `rip` is on the instruction until the call is done, so one that has to sleep is restarted by
+    /// leaving `rip` alone. `None`: the task goes on.
     fn system_call(&mut self, task: &mut Task) -> Option<Turn> {
         let gpr = &self.memory.cpu.gpr;
         let number = gpr[RAX];

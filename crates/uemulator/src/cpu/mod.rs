@@ -1078,6 +1078,9 @@ pub(crate) struct Cpu {
     /// The `code_mark_epoch` this vCPU's TLB is up to date with.
     #[snapshot(skip)]
     pub code_mark_seen: u64,
+    /// The host is the kernel (`hosted.rs`): `syscall` stops the run loop.
+    #[snapshot(skip)]
+    pub hosted: bool,
     /// Guest memory accesses use x86 ordering and atomic page-table updates (`atomic.rs`): set
     /// when this vCPU runs on its own host thread beside others.
     #[snapshot(skip)]
@@ -1509,6 +1512,7 @@ impl Cpu {
             mwait_watch: None,
             code_mark_epoch: 0,
             code_mark_seen: 0,
+            hosted: false,
         };
         cpu.ram_base = cpu.ram.as_ptr() as u64;
         cpu.set_cpl(0);
@@ -1903,6 +1907,10 @@ impl Cpu {
             }
             Err(Exception::AtomicRetry) => Some(ExitReason::Internal(
                 "a locked instruction escaped its retry loop".into(),
+            )),
+            // `user::kernel` has its own run loop.
+            Err(Exception::HostedSystemCall) => Some(ExitReason::Internal(
+                "a hosted system call outside user mode".into(),
             )),
         }
     }

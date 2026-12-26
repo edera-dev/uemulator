@@ -94,6 +94,8 @@ pub(crate) enum Exception {
     /// the other vCPUs stopped. `Cpu::exec` catches it, puts the registers back and runs the
     /// instruction again; it never reaches the run loop.
     AtomicRetry,
+    /// `syscall` on a CPU whose kernel is the host (`Cpu::enter_hosted_user_mode`), with RIP on it.
+    HostedSystemCall,
 }
 
 impl Exception {
@@ -288,6 +290,7 @@ impl Cpu {
                 }
                 Err(Exception::Exit(reason)) => return Some(reason),
                 Err(Exception::AtomicRetry) => unreachable!("exec retries locked instructions"),
+                Err(Exception::HostedSystemCall) => unreachable!("a delivery runs no instruction"),
                 Err(Exception::Vmexit {
                     code,
                     info1,

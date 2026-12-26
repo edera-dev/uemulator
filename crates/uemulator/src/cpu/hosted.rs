@@ -4,7 +4,7 @@
 use super::decode::Insn;
 
 use super::sys::{CR4_FSGSBASE, CR4_OSFXSR, CR4_OSXMMEXCPT, CR4_OSXSAVE};
-use super::{Cpu, ExecResult, PAGE_SHIFT};
+use super::{Cpu, Exception, ExecResult, PAGE_SHIFT};
 
 const EFER_SCE: u64 = 1 << 0;
 const EFER_NXE: u64 = 1 << 11;
@@ -13,10 +13,11 @@ const STAR_LINUX: u64 = (0x23 << 48) | (0x10 << 32);
 /// x87, SSE, AVX and the three AVX-512 components.
 const XCR0_LINUX: u64 = 0xe7;
 const OPERAND_SIZE_64: u8 = 8;
+const SYSCALL_INSTRUCTION_BYTES: u64 = 2;
 
 impl Cpu {
     /// Leaves the CPU at CPL 3 in 64-bit mode with the features a Linux kernel would have turned
-    /// on. EFER.SCE stays clear, so `syscall` is a #UD with RIP still at it.
+    /// on. EFER.SCE stays clear, which sends `syscall` to `hosted_system_call`.
     pub(crate) fn enter_hosted_user_mode(&mut self) {
         self.cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_FSGSBASE | CR4_OSXSAVE;
         self.xcr0 = XCR0_LINUX;
@@ -30,7 +31,15 @@ impl Cpu {
         let entered = self.do_sysret(&sysretq);
         debug_assert!(entered.is_ok());
         self.efer &= !EFER_SCE;
+        self.hosted = true;
         self.flush_tlb();
+    }
+
+    /// Leaves RIP on the `syscall`, so that a call can be run again. Prefixes, which do nothing,
+    /// are skipped: whoever finishes the call adds the length of the bare instruction.
+    pub(super) fn hosted_system_call(&mut self, next: u64) -> Exception {
+        self.rip = next.wrapping_sub(SYSCALL_INSTRUCTION_BYTES);
+        Exception::HostedSystemCall
     }
 
     /// Makes the page table in physical page `root` the current one.
