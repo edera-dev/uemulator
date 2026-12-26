@@ -929,7 +929,8 @@ impl Jit {
 
     /// Leaves code to the interpreter the first `times` times it is entered. Compiling a block
     /// costs as much as interpreting it some ten times, and most of what a short program runs, it
-    /// runs once.
+    /// runs once. For programs at CPL 3 only: `Cpu::interpret_straight_line` does not stop after an
+    /// instruction that halts or lets an interrupt in.
     pub fn interpret_first(&mut self, times: u8) {
         self.cold = (times > 0).then(|| ColdCounts {
             threshold: times,
@@ -1993,8 +1994,11 @@ mod tests {
 
     #[test]
     fn cold_code_is_interpreted_as_often_as_asked_and_then_compiled() {
+        // add rax, rcx; jmp 1f; nop; 1: hlt
+        const ADD_THEN_JMP_OVER_NOP: [u8; 7] = [0x48, 0x01, 0xc8, 0xeb, 0x01, 0x90, 0xf4];
+        const HLT_OFFSET: u64 = 6;
         let _guard = serialize_jit_tests();
-        let mut cpu = cpu_running(&ADD_THEN_JMP_NEXT);
+        let mut cpu = cpu_running(&ADD_THEN_JMP_OVER_NOP);
         let mut jit = new_jit();
         jit.interpret_first(2);
         cpu.jit = Some(Box::new(jit));
@@ -2011,7 +2015,7 @@ mod tests {
             assert_eq!(cpu.gpr[0], 7);
             translated.push(cpu.jit.as_ref().unwrap().stats().translated);
             if translated.last() == Some(&0) {
-                assert_eq!(cpu.rip, CODE_BASE + 5);
+                assert_eq!(cpu.rip, CODE_BASE + HLT_OFFSET);
                 assert_eq!(cpu.icount, icount + 2);
             }
         }
