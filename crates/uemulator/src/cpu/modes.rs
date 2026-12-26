@@ -56,6 +56,7 @@ const GUARDED_FLOAT_CODE_TAG: u64 = 1 << 60;
 /// With the same constraints: a direct block, which only runs in the host MMU's VM
 /// (`jit/host_mmu/`).
 #[cfg(host_mmu)]
+#[allow(dead_code)] // until direct blocks exist (plan 53)
 pub(crate) const HOST_MMU_CODE_TAG: u64 = 1 << 59;
 /// What of MXCSR decides that: the six exception masks and AMD's MM (bit 17), which `ldmxcsr`
 /// faults on where the host is Intel's. Blocks without the tag run with `MXCSR_HOST_FLOAT` in

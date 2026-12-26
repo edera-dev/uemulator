@@ -68,14 +68,25 @@ pub enum JitMode {
 /// (`docs/plans/53-host-mmu-vm.md`). Needs the `host-mmu` feature, a JIT, and a hypervisor this
 /// process may use: KVM, Hypervisor.framework or the Windows Hypervisor Platform. Without one the
 /// machine says why in its log and runs as with `Off`; what the guest sees is the same either way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostMmuMode {
     /// For the code that gains from it, by measurement as the guest runs.
-    #[default]
     Auto,
     Off,
     /// For all code that can run this way, however slow that makes it: tests and measurements.
     On,
+}
+
+impl Default for HostMmuMode {
+    /// `Off` on Apple silicon, where a mistake in what is mapped into the VM (executable memory)
+    /// is reported to panic the whole Mac and the backend has yet to run on one; `Auto` elsewhere.
+    fn default() -> Self {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Self::Off
+        } else {
+            Self::Auto
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -323,7 +334,7 @@ impl Default for MachineConfig {
             tpm: false,
             secure_boot: false,
             jit: JitMode::Auto,
-            host_mmu: HostMmuMode::Auto,
+            host_mmu: HostMmuMode::default(),
             clock: ClockMode::Realtime,
             smp: SmpMode::Auto,
             thread_spawner: None,
@@ -657,7 +668,7 @@ impl MachineConfig {
         self
     }
 
-    /// See `HostMmuMode`; `Auto` by default.
+    /// See `HostMmuMode`, whose `Default` is the default here.
     pub fn host_mmu(mut self, mode: HostMmuMode) -> Self {
         self.host_mmu = mode;
         self

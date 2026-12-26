@@ -59,7 +59,9 @@ mod blocks;
     )
 ))]
 mod helpers;
+// Only the interfaces so far: the allowance goes when the generators use them (plan 53).
 #[cfg(host_mmu)]
+#[allow(dead_code, unused_imports)]
 pub(crate) mod host_mmu;
 #[cfg(all(
     feature = "jit",

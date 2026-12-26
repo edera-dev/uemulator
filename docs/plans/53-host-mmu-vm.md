@@ -7,7 +7,7 @@ A guest load or store in generated code is one host load or store at the guest's
 ## Switches
 
 - Cargo feature `host-mmu` of `uemulator`, on by default, needs `jit`. `build.rs` turns it into `cfg(host_mmu)` where there is a backend: Linux, macOS and Windows on x86_64 and aarch64.
-- `MachineConfig::host_mmu(HostMmuMode)`: `Auto` (the default; used where the hypervisor is there, and for the code that gains from it), `On` (all code that can run this way does; for tests and measurements) and `Off`. The CLI has `--host-mmu auto|on|off`, saved in `machine.toml` as `host_mmu`.
+- `MachineConfig::host_mmu(HostMmuMode)`: `Auto` (the default except on Apple silicon, where it is `Off` until the backend has run on a real Mac: executable memory mapped into a VM is reported to panic the whole machine; used where the hypervisor is there, and for the code that gains from it), `On` (all code that can run this way does; for tests and measurements) and `Off`. The CLI has `--host-mmu auto|on|off`, saved in `machine.toml` as `host_mmu`.
 - A host without a usable hypervisor (no `/dev/kvm` or no permission, no entitlement on macOS, no Windows Hypervisor Platform) is not an error: the machine logs why once and runs on the soft TLB as before.
 
 ## Two tiers
