@@ -538,6 +538,7 @@ impl Cpu {
     fn locked_load(&mut self, linear: u64, size: u8) -> ExecResult<u64> {
         self.check_operand_extent(size, true)?;
         if self.debug.watch_accesses {
+            self.check_alignment(linear, size as u64)?;
             self.watch_access(linear, size as u64, true);
         }
         if (linear & PAGE_OFFSET_MASK) + size as u64 > PAGE_SIZE {
@@ -1351,8 +1352,9 @@ impl Cpu {
                 }
                 // cmps: flags of [rsi] - [rdi]
                 0xa6 | 0xa7 => {
-                    let a = self.read(src, size)?;
+                    // In this order on hardware: with both absent, CR2 is rdi's.
                     let b = self.read(dst, size)?;
+                    let a = self.read(src, size)?;
                     self.set_lazy_flags(
                         LazyFlagsOp::Sub,
                         size,
@@ -1725,7 +1727,7 @@ impl Cpu {
             // movsxd
             0x63 => {
                 let loc = self.modrm_location(i, next)?;
-                let v = self.load_operand(loc, 4, i)?;
+                let v = self.load_operand(loc, osz.min(4), i)?;
                 if osz == 8 {
                     self.gpr[i.reg as usize] = v as u32 as i32 as i64 as u64;
                 } else {
@@ -2021,8 +2023,12 @@ impl Cpu {
                     sp = sp.wrapping_sub(width);
                     self.write_stack(sp, size, frame_pointer)?;
                 }
+                // Nothing is stored there, but the new top of the stack must be writable (SDM
+                // vol. 2, ENTER: #PF).
+                let top = sp.wrapping_sub(i.imm as u64);
+                self.check_stack_store(top, size)?;
                 self.gpr[GPR_RBP] = frame_pointer;
-                self.gpr[GPR_RSP] = sp.wrapping_sub(i.imm as u64);
+                self.gpr[GPR_RSP] = top;
             }
             // leave: GPR_RSP is only committed after the load of GPR_RBP succeeded. With a 66
             // prefix it pops a word into BP and leaves the rest of RBP alone.

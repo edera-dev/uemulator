@@ -1131,6 +1131,14 @@ impl Cpu {
         self.mxcsr & MXCSR_MISALIGNED_MASK != 0
     }
 
+    /// maskmovq and maskmovdqu store bytes, but their alignment check is for 8 whichever of them
+    /// are selected.
+    fn check_masked_move_alignment(&self, i: &Insn) -> ExecResult<()> {
+        const CHECKED_ALIGNMENT: u64 = 8;
+        let linear = self.linear_address(i, self.gpr[GPR_RDI] & address_mask(i))?;
+        self.check_alignment(linear, CHECKED_ALIGNMENT)
+    }
+
     fn mmx_enter(&mut self) {
         self.fsw &= !FSW_TOP_MASK;
         self.ftw = ALL_X87_REGISTERS_VALID;
@@ -1160,6 +1168,12 @@ impl Cpu {
                 return Err(Exception::invalid_opcode());
             }
             self.fpu_check()?;
+        }
+        // An x87 exception an earlier instruction left pending is reported here as by a waiting
+        // x87 one, before the operand is read. cvtpi2ps and cvtpi2pd from memory touch no mm
+        // register and are not MMX in that respect.
+        if opcode != 0x2a || i.md == MODRM_MOD_REGISTER {
+            self.x87_pending_check()?;
         }
         let reg = i.reg;
         let rm = i.rm;
@@ -1269,6 +1283,7 @@ impl Cpu {
             0xf7 => {
                 let data = self.mm_get(reg);
                 let selector = self.mm_get(rm);
+                self.check_masked_move_alignment(i)?;
                 // A byte that cannot be stored faults before any is.
                 for k in 0..MMX_QWORD_BYTES as u64 {
                     if (selector >> (8 * k + 7)) & 1 != 0 {
@@ -1424,6 +1439,7 @@ impl Cpu {
                 return Err(Exception::invalid_opcode());
             }
             self.fpu_check()?;
+            self.x87_pending_check()?;
             self.ftw = 0;
             return Ok(true);
         }
@@ -1855,6 +1871,7 @@ impl Cpu {
             0xf7 => {
                 let data = dst;
                 let selector = self.xmm[rm_reg];
+                self.check_masked_move_alignment(i)?;
                 // A byte that cannot be stored faults before any is.
                 for k in 0..16u64 {
                     if (selector >> (8 * k + 7)) & 1 != 0 {

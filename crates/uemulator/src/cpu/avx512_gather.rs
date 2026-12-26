@@ -73,14 +73,17 @@ impl Cpu {
             if i.addr32 {
                 address &= 0xffff_ffff;
             }
-            let linear = self.linear_address(i, address)?;
-            let outcome = if is_gather {
-                self.read(linear, data_bytes as u8).map(|value| {
+            // The elements are exempt from alignment checks.
+            let outcome = self.unchecked_alignment(|cpu| {
+                let linear = cpu.linear_address(i, address)?;
+                if is_gather {
+                    let value = cpu.read(linear, data_bytes as u8)?;
                     set_element(&mut data, data_bytes, k, value);
-                })
-            } else {
-                self.write(linear, data_bytes as u8, element(&source, data_bytes, k))
-            };
+                    Ok(())
+                } else {
+                    cpu.write(linear, data_bytes as u8, element(&source, data_bytes, k))
+                }
+            });
             match outcome {
                 Ok(()) => {
                     mask &= !(1 << k);

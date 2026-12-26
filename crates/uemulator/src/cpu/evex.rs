@@ -290,6 +290,8 @@ fn crosses_elements(map: u16, opcode: u8, prefix: Prefix) -> bool {
         (1, 0x60..=0x63 | 0x67..=0x6d, P66) => true,
         // pshufb, packusdw, palignr
         (2, 0x00 | 0x2b, P66) | (3, 0x0f, P66) => true,
+        // vpmaddwd and vpmaddubsw stay within a result element, but are of class E4NF too
+        (1, 0xf5, P66) | (2, 0x04, P66) => true,
         _ => false,
     }
 }
@@ -470,6 +472,12 @@ impl Cpu {
         }
     }
 
+    /// What `RmShape::suppress` is for an operand whose element `k` only element `k` of the result
+    /// needs.
+    pub(in crate::cpu) fn fault_suppression(&self, i: &Insn) -> Option<u64> {
+        (i.evex_mask != 0).then(|| self.write_mask(i))
+    }
+
     /// Stores `result` into `dest`: elements whose mask bit is set take the new value, the others
     /// keep the old one (merging) or become zero (EVEX.z); everything above `bytes` is zeroed.
     pub(in crate::cpu) fn commit_masked(
@@ -542,8 +550,26 @@ impl Cpu {
     }
 
     /// Reads `bytes` bytes (at most 64) at `address` as a vector, element by element when some
-    /// elements are suppressed.
+    /// elements are suppressed. An operand shorter than 16 bytes is subject to alignment checks as
+    /// a whole, whatever the mask; longer ones and a masked scalar never are.
     pub(in crate::cpu) fn load_vector(
+        &mut self,
+        address: u64,
+        bytes: usize,
+        element_bytes: usize,
+        suppress: Option<u64>,
+    ) -> ExecResult<Vector> {
+        let masked_scalar = suppress.is_some() && bytes == element_bytes;
+        if bytes < LANE_BYTES && !masked_scalar {
+            self.check_alignment(address, bytes as u64)?;
+        }
+        self.unchecked_alignment(|cpu| {
+            cpu.load_unchecked_vector(address, bytes, element_bytes, suppress)
+        })
+    }
+
+    /// `load_vector` without alignment checks.
+    pub(in crate::cpu) fn load_unchecked_vector(
         &mut self,
         address: u64,
         bytes: usize,
@@ -606,17 +632,18 @@ impl Cpu {
         };
         let address = self.evex_address(i, next, scale)?;
         if broadcast {
-            let unmasked = match shape.suppress {
-                Some(mask) => mask != 0,
-                None => true,
-            };
-            let value = if unmasked {
+            let count = shape.bytes / shape.element;
+            // Mask bits beyond the vector select nothing.
+            let selected = shape
+                .suppress
+                .is_none_or(|mask| mask & (u64::MAX >> (u64::BITS as usize - count)) != 0);
+            let value = if selected {
                 self.read(address, shape.element as u8)?
             } else {
                 0
             };
             let mut out = [0u128; LANES];
-            for k in 0..shape.bytes / shape.element {
+            for k in 0..count {
                 set_element(&mut out, shape.element, k, value);
             }
             return Ok(out);
@@ -625,7 +652,8 @@ impl Cpu {
     }
 
     /// Writes `bytes` of `v` to `address`, only the elements whose mask bit is set. Every page
-    /// involved is probed first, so a fault leaves memory untouched.
+    /// involved is probed first, so a fault leaves memory untouched. There is no alignment check: a
+    /// caller whose operand has one makes it.
     pub(in crate::cpu) fn store_vector(
         &mut self,
         address: u64,
@@ -637,18 +665,18 @@ impl Cpu {
         for k in 0..bytes / element_bytes {
             if mask >> k & 1 == 1 {
                 let at = address.wrapping_add((k * element_bytes) as u64);
-                self.translate(at, mem::AccessKind::Write, false)?;
-                let last = at.wrapping_add(element_bytes as u64 - 1);
-                self.translate(last, mem::AccessKind::Write, false)?;
+                self.probe(at, element_bytes as u64, mem::AccessKind::Write)?;
             }
         }
-        for k in 0..bytes / element_bytes {
-            if mask >> k & 1 == 1 {
-                let at = address.wrapping_add((k * element_bytes) as u64);
-                self.write(at, element_bytes as u8, element(v, element_bytes, k))?;
+        self.unchecked_alignment(|cpu| {
+            for k in 0..bytes / element_bytes {
+                if mask >> k & 1 == 1 {
+                    let at = address.wrapping_add((k * element_bytes) as u64);
+                    cpu.write(at, element_bytes as u8, element(v, element_bytes, k))?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Runs the legacy 128-bit kernel for `i` on one lane. `old` is the kernel's destination
@@ -772,7 +800,7 @@ impl Cpu {
                     bytes: spec.element,
                     element: spec.element,
                     broadcast: false,
-                    suppress: None,
+                    suppress: self.fault_suppression(i),
                 }
             } else if spec.duplicates_qwords {
                 // The legacy kernel duplicates the low qword of each lane, so an m64 loaded into

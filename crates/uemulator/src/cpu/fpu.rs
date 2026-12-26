@@ -48,7 +48,7 @@ const FCW_WRITABLE: u16 = 0x1f3f;
 
 /// FSW: exception flags in bits 0-5, stack fault 6, error summary 7, TOP in bits 11-13,
 /// condition codes C0 (8), C1 (9), C2 (10), C3 (14), busy 15.
-const FSW_ERROR_SUMMARY: u16 = 1 << 7;
+pub(crate) const FSW_ERROR_SUMMARY: u16 = 1 << 7;
 /// The 8087's busy bit; since the 387 a copy of ES.
 const FSW_BUSY: u16 = 1 << 15;
 const FSW_TOP_SHIFT: u32 = 11;
@@ -226,7 +226,8 @@ const CONSTANTS: [Option<(i32, u128)>; 7] = [
     None,
 ];
 
-const EXTENDED_ALIGNMENT: u64 = 16;
+/// What an alignment check wants of an 80-bit real or packed BCD (SDM vol. 3, table 6-7).
+const EXTENDED_CHECKED_ALIGNMENT: u64 = 8;
 
 /// Width in bytes of the words of the fnstenv/fnsave image: 2 with a 16-bit operand size.
 fn env_word(i: &Insn) -> u8 {
@@ -279,6 +280,23 @@ fn canonical_x87(i: &Insn) -> (u8, u8) {
         (0xdd | 0xdf, 1) => (0xd9, 1),
         (0xd9, 3) | (0xdf, 2 | 3) => (0xdd, 3),
         _ => (op, group),
+    }
+}
+
+/// Whether `i` is an encoding the x87 opcodes leave undefined: #UD even with an exception pending.
+fn is_undefined_x87(i: &Insn) -> bool {
+    let (op, group) = canonical_x87(i);
+    if i.md != 3 {
+        return matches!((op, group), (0xd9, 1) | (0xdb, 4 | 6) | (0xdd, 5));
+    }
+    match op {
+        0xd9 => matches!(i.modrm, 0xd1..=0xd7 | 0xe2 | 0xe3 | 0xe6 | 0xe7 | 0xef),
+        0xda => i.modrm >= 0xe0 && i.modrm != 0xe9,
+        0xdb => matches!(i.modrm, 0xe5..=0xe7 | 0xf8..),
+        0xdd => group >= 6,
+        0xde => group == 3 && i.modrm != 0xd9,
+        0xdf => matches!(i.modrm, 0xe1..=0xe7 | 0xf8..),
+        _ => false,
     }
 }
 
@@ -714,8 +732,12 @@ impl Cpu {
         } else {
             !matches!((op, r), (0xd9, 6 | 7) | (0xdd, 6 | 7))
         };
-        if waits {
-            self.x87_pending_check()?;
+        if waits && let Err(pending) = self.x87_pending_check() {
+            return Err(if is_undefined_x87(i) {
+                self.unimplemented_opcode(i)
+            } else {
+                pending
+            });
         }
         let mut env = Env::new(self.fcw);
         if i.md == 3 {
@@ -1041,37 +1063,26 @@ impl Cpu {
         }
     }
 
-    /// The ten bytes of an m80 operand. Byte by byte an operand across two pages faults on the
-    /// right one and nothing is misaligned; one aligned to 16, as the ABI aligns long doubles,
-    /// can do neither, and takes two accesses.
+    /// The ten bytes of an m80 operand, in two accesses as on hardware: with the second one faulting,
+    /// a store has done the first.
     fn read_extended(&mut self, address: u64) -> ExecResult<[u8; 10]> {
+        self.check_alignment(address, EXTENDED_CHECKED_ALIGNMENT)?;
         let mut raw = [0u8; 10];
-        if address.is_multiple_of(EXTENDED_ALIGNMENT) {
-            raw[..8].copy_from_slice(&self.read(address, 8)?.to_le_bytes());
-            raw[8..]
-                .copy_from_slice(&(self.read(address.wrapping_add(8), 2)? as u16).to_le_bytes());
-        } else {
-            for (offset, byte) in raw.iter_mut().enumerate() {
-                *byte = self.read(address.wrapping_add(offset as u64), 1)? as u8;
-            }
-        }
+        raw[..8].copy_from_slice(&self.read(address, 8)?.to_le_bytes());
+        raw[8..].copy_from_slice(&(self.read(address.wrapping_add(8), 2)? as u16).to_le_bytes());
         Ok(raw)
     }
 
-    /// `read_extended` for a store.
     fn write_extended(&mut self, address: u64, raw: [u8; 10]) -> ExecResult<()> {
-        if address.is_multiple_of(EXTENDED_ALIGNMENT) {
-            let Extended {
-                sign_exponent,
-                significand,
-            } = Extended::from_bytes(raw);
-            self.write(address, 8, significand)?;
-            return self.write(address.wrapping_add(8), 2, sign_exponent as u64);
-        }
-        for (offset, byte) in raw.iter().enumerate() {
-            self.write(address.wrapping_add(offset as u64), 1, *byte as u64)?;
-        }
-        Ok(())
+        self.check_alignment(address, EXTENDED_CHECKED_ALIGNMENT)?;
+        let (significand, sign_exponent) = raw.split_at(8);
+        self.write(
+            address,
+            8,
+            u64::from_le_bytes(significand.try_into().unwrap()),
+        )?;
+        let sign_exponent = u16::from_le_bytes(sign_exponent.try_into().unwrap());
+        self.write(address.wrapping_add(8), 2, sign_exponent as u64)
     }
 
     fn x87_memory_form(
@@ -1182,11 +1193,7 @@ impl Cpu {
             // df: fild/fisttp/fist/fistp m16, fbld, fild m64, fbstp, fistp m64
             _ => match r {
                 4 => {
-                    let mut bcd = [0u8; BCD_BYTES];
-                    self.probe(a, BCD_BYTES as u64, mem::AccessKind::Read)?;
-                    for (offset, byte) in bcd.iter_mut().enumerate() {
-                        *byte = self.read(a.wrapping_add(offset as u64), 1)? as u8;
-                    }
+                    let bcd = self.read_extended(a)?;
                     self.x87_load(env, |_| Extended::from_bytes(bcd_to_ext(bcd)));
                 }
                 6 => {
@@ -1195,10 +1202,7 @@ impl Cpu {
                         None => BCD_INDEFINITE,
                     };
                     if env.proceeds() {
-                        self.probe(a, BCD_BYTES as u64, mem::AccessKind::Write)?;
-                        for (offset, byte) in bcd.iter().enumerate() {
-                            self.write(a.wrapping_add(offset as u64), 1, *byte as u64)?;
-                        }
+                        self.write_extended(a, bcd)?;
                         self.fpop();
                     }
                 }
@@ -1247,6 +1251,7 @@ impl Cpu {
     fn fnstenv(&mut self, a: u64, word: u8) -> ExecResult<()> {
         const RESERVED_HALF: u64 = 0xffff_0000;
         let step = word as u64;
+        self.check_alignment(a, step)?;
         self.probe(a, ENV_WORDS * step, mem::AccessKind::Write)?;
         // The last word holds the data pointer's selector in protected mode but more of its
         // offset in real and virtual-8086 mode, with zeros above it.
@@ -1277,6 +1282,7 @@ impl Cpu {
     /// Only a 2-bit "empty or not" distinction survives into `ftw`.
     fn fldenv(&mut self, a: u64, word: u8) -> ExecResult<()> {
         let step = word as u64;
+        self.check_alignment(a, step)?;
         self.probe(a, ENV_WORDS * step, mem::AccessKind::Read)?;
         // Read whole first: a new status word with an unmasked exception would turn the restart
         // after a page fault in the rest of the image into #MF.
@@ -1299,6 +1305,7 @@ impl Cpu {
         // `fnstenv` masks the exceptions, so a fault on the registers after it would have the
         // restarted instruction save the changed control word.
         let bytes = registers.wrapping_sub(a) + STACK_DEPTH as u64 * EXT_REG_SIZE;
+        self.check_alignment(a, word as u64)?;
         self.probe(a, bytes, mem::AccessKind::Write)?;
         self.fnstenv(a, word)?;
         for stack_pos in 0..STACK_DEPTH {
@@ -1319,6 +1326,7 @@ impl Cpu {
         let registers = a.wrapping_add(ENV_WORDS * word as u64);
         let mut image = [[0u8; EXT_REG_SIZE as usize]; STACK_DEPTH];
         let bytes = registers.wrapping_sub(a) + STACK_DEPTH as u64 * EXT_REG_SIZE;
+        self.check_alignment(a, word as u64)?;
         self.probe(a, bytes, mem::AccessKind::Read)?;
         for (stack_pos, raw) in image.iter_mut().enumerate() {
             for (offset, byte) in raw.iter_mut().enumerate() {
@@ -1426,6 +1434,8 @@ impl Cpu {
         }
         self.fpu_check()?;
         self.check_fxsave_alignment(a)?;
+        // All 512 bytes, though it has no use for the last 96.
+        self.probe(a, FXSAVE_AREA_SIZE, mem::AccessKind::Read)?;
         let sse = if self.fast_fxsave() {
             LegacyRestore::Skip
         } else {
@@ -3775,6 +3785,37 @@ mod fpu_tests {
                 h.cpu.fsw & (FSW_EXCEPTION_FLAGS | FSW_BUSY),
                 soft::EXCEPTION_ZERO_DIVIDE | ES_AND_BUSY
             );
+        }
+
+        /// `is_undefined_x87` against what the executors refuse.
+        #[test]
+        fn an_undefined_encoding_is_ud_even_with_an_exception_pending() {
+            for escape in 0xd8..=0xdf {
+                for modrm in 0..=0xff {
+                    // Memory forms go through [rsi].
+                    let modrm: u8 = if modrm < 0xc0 {
+                        modrm & 0x38 | 6
+                    } else {
+                        modrm
+                    };
+                    let code = program(&[&[escape, modrm]]);
+                    let undefined = fault(VECTOR_INVALID_OPCODE, None);
+                    let setup = |h: &mut Harness, fsw: u16| {
+                        native_errors(h, ZE_UNMASKED);
+                        h.cpu.fsw = fsw;
+                        h.cpu.gpr[RSI] = DATA;
+                    };
+                    let (_, alone) = run_with(&code, |h| setup(h, 0));
+                    let (_, pending) = run_with(&code, |h| {
+                        setup(h, soft::EXCEPTION_ZERO_DIVIDE | FSW_ERROR_SUMMARY)
+                    });
+                    assert_eq!(
+                        alone == undefined,
+                        pending == undefined,
+                        "{escape:#x} {modrm:#x}: {alone:?}, pending {pending:?}"
+                    );
+                }
+            }
         }
 
         #[test]

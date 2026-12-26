@@ -25,6 +25,8 @@ pub(crate) mod exception;
 pub(crate) mod exec;
 pub(crate) mod flags;
 mod fpu;
+#[cfg(feature = "jit")]
+pub(crate) use fpu::FSW_ERROR_SUMMARY;
 pub(crate) mod gdb;
 #[cfg(test)]
 pub(crate) mod hwcorpus;
@@ -223,6 +225,8 @@ pub(crate) const CR0_ET: u64 = 1 << 4;
 pub(crate) const CR0_NE: u64 = 1 << 5;
 /// Supervisor writes honor read-only PTEs (consulted by the page walk).
 pub(crate) const CR0_WP: u64 = 1 << 16;
+/// Lets RFLAGS.AC turn on alignment checks in ring 3.
+pub(crate) const CR0_AM: u64 = 1 << 18;
 pub(crate) const CR0_PG: u64 = 1 << 31;
 pub(crate) const CR4_PAE: u64 = 1 << 5;
 pub(crate) const EFER_LME: u64 = 1 << 8;
@@ -1605,7 +1609,7 @@ impl Cpu {
     /// Whether the next step runs a JIT block: code in a mode the JIT compiles (`jit_mode`) with a
     /// JIT, unless a performance
     /// counter or the branch record has to see every instruction (`pmu.rs`) or something may
-    /// raise a #DB (`debug.rs`). Shadow stacks do not matter: generated near calls and returns
+    /// raise a #DB or #AC (`debug.rs`). Shadow stacks do not matter: generated near calls and returns
     /// use them when `shadow_stack_on` says so. The one predicate for interpreter or JIT:
     /// `dispatch_step` and `--verify` decide by it.
     pub(crate) fn uses_jit(&self) -> bool {

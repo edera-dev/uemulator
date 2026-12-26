@@ -93,7 +93,7 @@ use crate::cpu::flags::{
 };
 use crate::cpu::sys::{CR8_MASK, CR8_TPR_SHIFT};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
-use crate::cpu::{CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE};
+use crate::cpu::{CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, FSW_ERROR_SUMMARY};
 use crate::cpu::{
     Cpu, EFLAGS_ALWAYS_LOADABLE, SEG_GS, SEG_PRESENT, Seg, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET,
     TLB_TAG_READ_ONLY, TLB_TAG_SHADOW_STACK, TlbEntry,
@@ -3705,13 +3705,24 @@ impl<'a> Gen<'a> {
                 self.asm.cbnz(SCRATCH_A, fallback, true);
                 resume
             });
+        // cmps reads [edi] before [esi], as the interpreter does.
+        if compares.contains(&op) {
+            self.load_gpr(ADDRESS, RDI);
+            if !wide {
+                self.asm.uxtw(ADDRESS, ADDRESS);
+            }
+            self.mem_load(VALUE, size, false, insn_index, rip);
+            self.asm.mov(0, VALUE);
+        }
         if reads_source {
             self.load_gpr(ADDRESS, RSI);
             if !wide {
                 self.asm.uxtw(ADDRESS, ADDRESS);
                 self.legacy_segment(insn, ADDRESS);
             }
-            self.mem_load(VALUE, size, false, insn_index, rip);
+            // The second load of a cmps keeps x0.
+            let target = if compares.contains(&op) { 1 } else { VALUE };
+            self.mem_load(target, size, false, insn_index, rip);
         }
         let mut stored = false;
         if moves.contains(&op) || stores.contains(&op) {
@@ -3727,17 +3738,19 @@ impl<'a> Gen<'a> {
         } else if loads.contains(&op) {
             self.write_reg(0, false, size, VALUE);
         } else {
-            // cmps: [esi] - [edi]; scas: accumulator - [edi]. The second load keeps x0.
+            // cmps: [esi] - [edi]; scas: accumulator - [edi]
             if compares.contains(&op) {
-                self.asm.mov(0, VALUE);
+                self.asm.mov(SCRATCH_A, 0);
+                self.asm.mov(0, 1);
+                self.asm.mov(1, SCRATCH_A);
             } else {
                 self.read_reg(0, 0, false);
+                self.load_gpr(ADDRESS, RDI);
+                if !wide {
+                    self.asm.uxtw(ADDRESS, ADDRESS);
+                }
+                self.mem_load(1, size, false, insn_index, rip);
             }
-            self.load_gpr(ADDRESS, RDI);
-            if !wide {
-                self.asm.uxtw(ADDRESS, ADDRESS);
-            }
-            self.mem_load(1, size, false, insn_index, rip);
             self.compare_x0_x1(size);
         }
         // step = size - 2 * size * DF; flags-neutral, so a cmps/scas result stays live.
@@ -12209,6 +12222,11 @@ impl<'a> Gen<'a> {
                 self.and_constant(SCRATCH_A, SCRATCH_A, CR0_EM | CR0_TS);
                 self.asm.cbnz(SCRATCH_A, entry, true);
             }
+            // A pending x87 exception is #MF. Not once a block: x87 instructions of the same block
+            // can leave one.
+            self.load_cpu_field(SCRATCH_A, FSW_OFFSET, 2);
+            self.and_constant(SCRATCH_A, SCRATCH_A, FSW_ERROR_SUMMARY as u64);
+            self.asm.cbnz(SCRATCH_A, entry, true);
             return (entry, resume);
         }
         let (gated, state) = match gate {

@@ -1903,6 +1903,9 @@ impl Cpu {
     /// anywhere, so a straddling access translates and reads each page separately.
     fn mem_read(&mut self, linear: u64, size: u8, supervisor: bool) -> ExecResult<u64> {
         if self.debug.watch_accesses {
+            if !supervisor {
+                self.check_alignment(linear, size as u64)?;
+            }
             self.watch_access(linear, size as u64, false);
         }
         let user = self.cpl == USER_CPL && !supervisor;
@@ -1949,6 +1952,9 @@ impl Cpu {
     /// writing either, so a fault on the second page leaves memory untouched.
     fn mem_write(&mut self, linear: u64, size: u8, val: u64, supervisor: bool) -> ExecResult<()> {
         if self.debug.watch_accesses {
+            if !supervisor {
+                self.check_alignment(linear, size as u64)?;
+            }
             self.watch_access(linear, size as u64, true);
         }
         let user = self.cpl == USER_CPL && !supervisor;
@@ -2175,9 +2181,11 @@ impl Cpu {
                 return Ok(unsafe { atomic::load_u128(source.as_ptr()) });
             }
         }
-        let low = self.read(linear, 8)?;
-        let high = self.read(linear.wrapping_add(8), 8)?;
-        Ok(low as u128 | ((high as u128) << 64))
+        self.unchecked_alignment(|cpu| {
+            let low = cpu.read(linear, 8)?;
+            let high = cpu.read(linear.wrapping_add(8), 8)?;
+            Ok(low as u128 | ((high as u128) << 64))
+        })
     }
 
     pub fn write128(&mut self, linear: u64, v: u128) -> ExecResult<()> {
@@ -2203,8 +2211,10 @@ impl Cpu {
         if last_page != linear & !PAGE_OFFSET_MASK {
             self.translate(last_page, AccessKind::Write, false)?;
         }
-        self.write(linear, 8, v as u64)?;
-        self.write(linear.wrapping_add(8), 8, (v >> 64) as u64)
+        self.unchecked_alignment(|cpu| {
+            cpu.write(linear, 8, v as u64)?;
+            cpu.write(linear.wrapping_add(8), 8, (v >> 64) as u64)
+        })
     }
 
     /// Decodes the instruction at `rip`, through the decode cache. Marks the page(s) it was

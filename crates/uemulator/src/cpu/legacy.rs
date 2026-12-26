@@ -367,13 +367,15 @@ impl Cpu {
                 };
                 let width = osz as u64;
                 let lower = self.read(address, osz)?;
-                let upper = self.read(address.wrapping_add(width), osz)?;
                 let index = self.read_gpr(i.reg, osz, true);
                 let signed = |value: u64| match osz {
                     2 => value as u16 as i16 as i64,
                     _ => value as u32 as i32 as i64,
                 };
-                if signed(index) < signed(lower) || signed(index) > signed(upper) {
+                // The upper bound is not read for an index below the lower one.
+                if signed(index) < signed(lower)
+                    || signed(index) > signed(self.read(address.wrapping_add(width), osz)?)
+                {
                     return Err(Exception::fault(VECTOR_BOUND_RANGE, None));
                 }
             }
@@ -557,8 +559,12 @@ impl Cpu {
             let linear = self.stack_linear(sp, size, true)?;
             self.write_stack(linear, size, frame_pointer)?;
         }
+        // As in 64-bit mode: nothing is stored there, but the new top must be writable.
+        let top = sp.wrapping_sub(i.imm as u64 & WORD_MASK) & stack_mask;
+        let linear = self.stack_linear(top, size, true)?;
+        self.check_stack_store(linear, size)?;
         self.write_gpr(GPR_RBP as u8, size, true, frame_pointer);
-        self.set_stack_pointer(sp.wrapping_sub(i.imm as u64 & WORD_MASK) & stack_mask);
+        self.set_stack_pointer(top);
         Ok(())
     }
 
@@ -673,8 +679,9 @@ impl Cpu {
                 0xa6 | 0xa7 => {
                     let from = self.segment_access(source_segment, source, size, false)?;
                     let to = self.segment_access(SEG_ES, destination, size, false)?;
-                    let a = self.read(from, size)?;
+                    // In the order of the 64-bit `cmps`.
                     let b = self.read(to, size)?;
+                    let a = self.read(from, size)?;
                     self.set_lazy_flags(
                         LazyFlagsOp::Sub,
                         size,
