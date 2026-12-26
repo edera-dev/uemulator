@@ -300,14 +300,16 @@ mod machine {
 use machine::{DOORBELL_LENGTH, canceled, doorbell, memory, state};
 
 fn platform(exits: Vec<arch::ExitContext>) -> Platform {
-    let platform = Platform::with_api(FAKE, &state()).expect("the fake refuses nothing");
-    let fake = told(&platform);
+    let mut platform = Platform::with_api(FAKE, &state()).expect("the fake refuses nothing");
+    let fake = told(&mut platform);
     fake.exits = exits.into();
     fake.register_calls.clear();
     platform
 }
 
-fn told(platform: &Platform) -> &mut Fake {
+fn told(platform: &mut Platform) -> &mut Fake {
+    // SAFETY: the handle is a leaked `Fake`'s address, which nothing else uses until the next call
+    // of the platform.
     unsafe { fake(platform.partition.handle) }
 }
 
@@ -331,8 +333,8 @@ fn memory_of_region() -> Vec<u8> {
 
 #[test]
 fn a_new_processor_starts_in_the_given_state() {
-    let platform = Platform::with_api(FAKE, &state()).expect("the fake refuses nothing");
-    let fake = told(&platform);
+    let mut platform = Platform::with_api(FAKE, &state()).expect("the fake refuses nothing");
+    let fake = told(&mut platform);
     assert!(fake.set_up);
     assert_eq!(fake.properties[0], (0x1fff, vec![1, 0, 0, 0]));
     let program_counter = fake
@@ -353,13 +355,13 @@ fn a_run_ends_at_the_doorbell_and_goes_on_after_it() {
     let mut platform = platform(vec![doorbell(pc), canceled(), canceled(), doorbell(START)]);
     for pc in [pc, START] {
         assert_eq!(platform.run(), Ok(()));
-        let last = told(&platform).registers.last().copied();
+        let last = told(&mut platform).registers.last().copied();
         assert_eq!(
             last,
             Some((arch::PROGRAM_COUNTER, [pc + DOORBELL_LENGTH, 0]))
         );
     }
-    assert_eq!(told(&platform).register_calls, [1, 1]);
+    assert_eq!(told(&mut platform).register_calls, [1, 1]);
 }
 
 #[test]
@@ -386,14 +388,14 @@ fn regions_are_mapped_with_their_rights() {
     platform.map(&code).unwrap();
     let length = 2 * PAGE_SIZE;
     assert_eq!(
-        told(&platform).mapped,
+        told(&mut platform).mapped,
         [
             (read_only.host, PHYSICAL, length, 1),
             (code.host, 2 * PHYSICAL, length, 7)
         ]
     );
     platform.unmap(&read_only).unwrap();
-    assert_eq!(told(&platform).mapped.len(), 1);
+    assert_eq!(told(&mut platform).mapped.len(), 1);
     assert!(platform.unmap(&read_only).is_err());
 }
 
@@ -409,7 +411,7 @@ fn a_page_that_is_not_present_yet_is_provided() {
     platform.map(&region(&mut backing, PHYSICAL, true)).unwrap();
     assert_eq!(platform.run(), Ok(()));
     assert_eq!(
-        told(&platform).advised,
+        told(&mut platform).advised,
         [
             (second_page, PAGE_SIZE, ACCESS_WRITE),
             (second_page, PAGE_SIZE, ACCESS_READ)
@@ -434,7 +436,7 @@ fn accesses_the_regions_do_not_allow_are_errors() {
         let error = platform.run().expect_err("not mapped for it");
         assert!(error.contains("not mapped for it"), "{error}");
     }
-    assert!(told(&platform).advised.is_empty());
+    assert!(told(&mut platform).advised.is_empty());
 }
 
 #[test]

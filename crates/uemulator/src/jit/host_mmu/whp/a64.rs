@@ -9,7 +9,7 @@
 
 use alloc::format;
 
-use super::{Exit, Region, RegisterValue, Unavailable};
+use super::{Exit, Region, Unavailable};
 
 /// `WHV_REGISTER_NAME`.
 const PC: u32 = 0x0002_0022;
@@ -172,7 +172,7 @@ pub(super) fn check_region(region: &Region) -> Result<(), Unavailable> {
 #[cfg(target_arch = "aarch64")]
 mod processor {
     use super::super::api::Api;
-    use super::super::{Partition, VcpuState, error_text};
+    use super::super::{Partition, RegisterValue, VcpuState, error_text};
     use super::*;
     use crate::jit::host_mmu::monitor::Doorbell;
 
