@@ -117,7 +117,7 @@ impl Kernel {
         if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
             if directory as i32 == AT_FDCWD as i32 {
                 let resolved = self.resolve_at(task, directory, b".", Lookup::FOLLOW)?;
-                return self.to_target(resolved);
+                return self.target_of(resolved);
             }
             return self.descriptor_target(task, directory);
         }
@@ -127,10 +127,10 @@ impl Kernel {
             &path,
             Lookup::new(flags & AT_SYMLINK_NOFOLLOW == 0),
         )?;
-        self.to_target(resolved)
+        self.target_of(resolved)
     }
 
-    fn to_target(&mut self, resolved: Resolved) -> Result<Target, Errno> {
+    fn target_of(&mut self, resolved: Resolved) -> Result<Target, Errno> {
         let found = resolved.found.ok_or(Errno::ENOENT)?;
         Ok(match found.node {
             Node::Open(file) => Target::File(file),
@@ -870,8 +870,8 @@ fn statfs_bytes(statistics: &FilesystemStatistics) -> [u8; STATFS_BYTES] {
         statistics.flags,
     ];
     let mut bytes = [0; STATFS_BYTES];
-    for (place, word) in bytes.chunks_exact_mut(8).zip(words) {
-        place.copy_from_slice(&word.to_le_bytes());
+    for (place, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+        *place = word.to_le_bytes();
     }
     bytes
 }

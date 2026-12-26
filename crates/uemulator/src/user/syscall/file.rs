@@ -7,7 +7,9 @@ use super::{SyscallEnd, SyscallResult};
 use crate::prelude::*;
 use crate::sync::Arc;
 use crate::user::errno::Errno;
-use crate::user::file::{MAX_DESCRIPTORS, O_APPEND, O_CLOEXEC, O_NONBLOCK, O_PATH, OpenFile};
+use crate::user::file::{
+    Generated, GeneratedSource, MAX_DESCRIPTORS, O_APPEND, O_CLOEXEC, O_NONBLOCK, O_PATH, OpenFile,
+};
 use crate::user::host::{FileKind, Metadata, PollEvents, SeekOrigin};
 use crate::user::kernel::Kernel;
 use crate::user::task::{Task, Wait};
@@ -320,6 +322,8 @@ impl Kernel {
         let base = match whence {
             SEEK_SET => 0,
             SEEK_CUR => file.position(),
+            // A size of 0 is all Linux has for these, and it refuses instead of saying so.
+            SEEK_END if is_process_file(&file) => return Err(Errno::EINVAL.into()),
             SEEK_END => file.object.metadata()?.size,
             _ => return Err(Errno::EINVAL.into()),
         };
@@ -373,6 +377,9 @@ impl Kernel {
 
     pub(super) fn sys_getcwd(&mut self, task: &Task, at: u64, size: u64) -> SyscallResult {
         let mut path = task.filesystem.lock().unwrap().working_directory.clone();
+        if path.is_empty() {
+            return Err(Errno::ENOENT.into());
+        }
         path.push(0);
         if path.len() as u64 > size {
             return Err(Errno::ERANGE.into());
@@ -436,4 +443,14 @@ fn stat_bytes(metadata: &Metadata) -> [u8; STAT_BYTES] {
         put(at + 8, &time.rem_euclid(NS_PER_SECOND).to_le_bytes());
     }
     bytes
+}
+
+fn is_process_file(file: &OpenFile) -> bool {
+    matches!(
+        file.object.generated(),
+        Some(Generated {
+            source: GeneratedSource::Process(_),
+            ..
+        })
+    )
 }

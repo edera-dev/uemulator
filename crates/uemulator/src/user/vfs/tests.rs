@@ -559,10 +559,7 @@ fn a_process_that_waits_for_a_lock_wakes_when_the_other_ends() {
     kernel.wake_lock_waiters();
     assert!(kernel.tasks[&OTHER].wait.is_some());
     // The holder exits without a word.
-    drop(core::mem::replace(
-        &mut *fixture.task.files.lock().unwrap(),
-        FileTable::default(),
-    ));
+    drop(core::mem::take(&mut *fixture.task.files.lock().unwrap()));
     kernel.wake_lock_waiters();
     let mut other = kernel.tasks.remove(&OTHER).expect("inserted");
     assert_eq!(other.resumed, Some(Resumed::Woken));
@@ -570,4 +567,15 @@ fn a_process_that_waits_for_a_lock_wakes_when_the_other_ends() {
         dispatch(kernel, &mut other, FLOCK, arguments),
         Ok(0)
     ));
+}
+
+#[test]
+fn a_process_file_has_no_end_to_seek_to() {
+    const SEEK_END: u64 = 2;
+    let mut fixture = Fixture::new(|_| {});
+    let maps = fixture.open("/proc/self/maps", 0).expect("ours");
+    assert_eq!(
+        fixture.call(LSEEK, &[maps, 0, SEEK_END]),
+        Err(Errno::EINVAL)
+    );
 }
