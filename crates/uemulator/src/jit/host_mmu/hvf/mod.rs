@@ -1,31 +1,108 @@
 //! The `Platform` of Hypervisor.framework.
+//!
+//! macOS gives a process one VM. Every vCPU of every machine in the process is in it, each with
+//! tables of its own, in one physical space.
+//!
+//! What asks nothing of macOS is also built for the tests of other hosts.
 
-use super::{Region, Unavailable, VcpuState};
+#[cfg(any(target_arch = "aarch64", test))]
+mod a64;
+#[cfg(target_os = "macos")]
+mod ffi;
+mod memory;
+#[cfg(target_os = "macos")]
+mod process;
+#[cfg(any(target_arch = "x86_64", test))]
+mod x64;
 
-pub(crate) struct Platform {}
+#[cfg(target_os = "macos")]
+pub(crate) use platform::Platform;
 
-impl super::Platform for Platform {
-    const MAP_GRANULE: u64 = 4096;
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::thread::{self, ThreadId};
+
     #[cfg(target_arch = "aarch64")]
-    const DOORBELL: super::monitor::Doorbell = super::monitor::Doorbell::Hvc;
+    use super::a64::Vcpu;
+    use super::process;
+    #[cfg(target_arch = "x86_64")]
+    use super::x64::Vcpu;
+    use crate::jit::host_mmu::{Region, Unavailable, VcpuState};
 
-    fn physical_bits() -> Result<u32, Unavailable> {
-        Err(Unavailable("not implemented".into()))
+    pub(crate) struct Platform {
+        /// `None` only while it is dropped.
+        vcpu: Option<Vcpu>,
+        /// The framework lets only this thread use the vCPU.
+        thread: ThreadId,
+        mapped: Vec<Region>,
     }
 
-    fn new(_state: &VcpuState) -> Result<Self, Unavailable> {
-        Err(Unavailable("not implemented".into()))
+    impl crate::jit::host_mmu::Platform for Platform {
+        /// The host's page size.
+        #[cfg(target_arch = "aarch64")]
+        const MAP_GRANULE: u64 = 16 << 10;
+        #[cfg(target_arch = "x86_64")]
+        const MAP_GRANULE: u64 = 4 << 10;
+
+        #[cfg(target_arch = "aarch64")]
+        const DOORBELL: crate::jit::host_mmu::monitor::Doorbell =
+            crate::jit::host_mmu::monitor::Doorbell::Hvc;
+
+        type Space = process::Space;
+
+        fn space() -> Result<process::Space, Unavailable> {
+            process::space()
+        }
+
+        fn new(state: &VcpuState) -> Result<Platform, Unavailable> {
+            Ok(Platform {
+                vcpu: Some(Vcpu::new(state)?),
+                thread: thread::current().id(),
+                mapped: Vec::new(),
+            })
+        }
+
+        fn map(&mut self, region: &Region) -> Result<(), Unavailable> {
+            process::map(region)?;
+            self.mapped.push(*region);
+            Ok(())
+        }
+
+        fn unmap(&mut self, region: &Region) -> Result<(), Unavailable> {
+            let Some(index) = self.mapped.iter().position(|mapped| mapped == region) else {
+                return Err(Unavailable(format!("{region:x?} is not mapped")));
+            };
+            self.mapped.swap_remove(index);
+            process::unmap(region)
+        }
+
+        fn run(&mut self) -> Result<(), String> {
+            if thread::current().id() != self.thread {
+                return Err("a vCPU runs only on the thread that made it".into());
+            }
+            self.vcpu
+                .as_mut()
+                .ok_or("the vCPU is gone")?
+                .run()
+        }
     }
 
-    fn map(&mut self, _region: &Region) -> Result<(), Unavailable> {
-        Err(Unavailable("not implemented".into()))
-    }
-
-    fn unmap(&mut self, _region: &Region) -> Result<(), Unavailable> {
-        Err(Unavailable("not implemented".into()))
-    }
-
-    fn run(&mut self) -> Result<(), String> {
-        Err("not implemented".into())
+    impl Drop for Platform {
+        fn drop(&mut self) {
+            if let Some(vcpu) = self.vcpu.take() {
+                if thread::current().id() == self.thread {
+                    drop(vcpu);
+                } else {
+                    // Nobody else can destroy it, and a VM with a vCPU cannot be destroyed. It
+                    // does not run, so its memory can go.
+                    core::mem::forget(vcpu);
+                    process::strand_vcpu();
+                }
+            }
+            for region in core::mem::take(&mut self.mapped) {
+                // What cannot be unmapped stays the VM's: `process` keeps its place taken.
+                let _ = process::unmap(&region);
+            }
+        }
     }
 }
