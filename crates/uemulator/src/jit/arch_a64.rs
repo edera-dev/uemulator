@@ -1525,6 +1525,8 @@ pub(crate) fn compile_block(
         links: core::mem::take(&mut generator.links),
         flag_records_skipped: generator.flag_records_skipped,
         relocs: core::mem::take(&mut generator.asm.relocs),
+        #[cfg(host_mmu)]
+        fault_sites: Vec::new(),
         #[cfg(test)]
         instruction_words: generator.asm.instruction_words,
         #[cfg(jit_profile)]

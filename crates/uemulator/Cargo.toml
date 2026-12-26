@@ -4,9 +4,13 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = ["jit"]
+default = ["jit", "host-mmu"]
 # Host-native code generation; without it the crate has no dependencies and runs the interpreter only.
 jit = ["dep:libc", "dep:windows-sys"]
+# Runs the JIT's code in a small VM (KVM, Hypervisor.framework, Windows Hypervisor Platform) whose
+# page tables translate guest addresses (`src/jit/host_mmu/`, docs/plans/53-host-mmu-vm.md). Does
+# nothing on other hosts, and a machine can turn it off (`MachineConfig::host_mmu`).
+host-mmu = ["jit", "windows-sys?/Win32_System_Hypervisor", "windows-sys?/Win32_System_LibraryLoader"]
 # Block transition counters in generated code, printed by `--debug` (`src/jit/transitions.rs`).
 jit-stats = ["jit"]
 # Host instructions per guest instruction, by form and purpose (`src/jit/profile.rs`).

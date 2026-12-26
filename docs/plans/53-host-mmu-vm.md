@@ -1,0 +1,69 @@
+# The JIT in a VM, with guest addresses translated by the host's MMU
+
+**Status:** in progress. This is workstream E of `49-jit-one-to-one.md` built for real: a prototype on an M5 Max (never merged) ran gzip-compress 1.32 to 1.37x and mem-read 1.47x faster, and shell-text and fork+exec no faster. It takes the place of phase 2 of `47-host-mmu.md` (signals and an `mmap` arena).
+
+A guest load or store in generated code is one host load or store at the guest's own linear address. The translation is a real page table that this library fills. A user process cannot own page tables, so the generated code runs inside a small VM (KVM, Hypervisor.framework or Windows Hypervisor Platform) at its kernel privilege level. **The VM runs only generated code.** It has no devices, no interrupts and no guest operating system of its own; everything else (helpers, the interpreter, devices, the kernel's code) stays where it was, in the host process.
+
+## Switches
+
+- Cargo feature `host-mmu` of `uemulator`, on by default, needs `jit`. `build.rs` turns it into `cfg(host_mmu)` where there is a backend: Linux, macOS and Windows on x86_64 and aarch64.
+- `MachineConfig::host_mmu(HostMmuMode)`: `Auto` (the default; used where the hypervisor is there, and for the code that gains from it), `On` (all code that can run this way does; for tests and measurements) and `Off`. The CLI has `--host-mmu auto|on|off`, saved in `machine.toml` as `host_mmu`.
+- A host without a usable hypervisor (no `/dev/kvm` or no permission, no entitlement on macOS, no Windows Hypervisor Platform) is not an error: the machine logs why once and runs on the soft TLB as before.
+
+## Two tiers
+
+A block is compiled for one of two tiers, told apart by a bit of its code tag (`HOST_MMU_CODE_TAG`), so the two never chain or link to each other:
+- **soft**: what there was before, called as a function in the host process.
+- **direct**: guest accesses without a probe. Runs only inside the VM.
+
+Leaving the VM costs microseconds where a helper call costs nanoseconds, so direct code pays only where a long stretch runs without helpers. `Auto` uses it for 64-bit user code (CPL 3) with paging on, no SVM guest and no debugger, of address spaces that measurably run long stretches (`policy.rs`). System calls, interrupts and page faults run the kernel in the soft tier. `On` is direct wherever it is correct, at any privilege level, so the whole differential corpus can run on it.
+
+## Address space inside the VM
+
+Guest linear addresses below 2^47 (user addresses) are themselves. The library's own memory (the code buffer, `Cpu`, the TLB, the jump cache, the block validity table, the return rings, the mailbox) appears at `host address | HOST_BIAS`, in the upper half. So generated code must not let a guest address reach the upper half:
+
+> Every guest access is preceded by a check that bit 63 of its address is clear, and otherwise takes its slow path.
+
+- The check is what isolates the guest from the emulator. Leaving it out of one lowering is a guest-to-host escape.
+- With bit 63 clear, an address is a user address or not canonical, which faults (#GP on x86, a translation fault on arm64) and takes the slow path too.
+- No mapping lies in the first or last 2 GiB of the upper half (`BIAS_GUARD`), so a check of a base register covers `base + disp32` as well.
+- User accesses in the guest's upper half do not exist. In mode `On`, kernel accesses there take the slow path.
+
+Code addresses that generated code loads and jumps to (jump cache entries, return ring landings) are biased when stored for the direct tier. Addresses it only compares or passes to Rust are not.
+
+## The mailbox and the doorbell
+
+The VM and the library share a page, the `Mailbox`, and the VM has one way out, the doorbell (`out` on x86, `hvc` or a store to an unmapped address on arm64). Registers are never read or written through the hypervisor's interface after the vCPU is created, which is what keeps the six platform backends small. The code on the VM's side (`monitor_x64.rs`, `monitor_a64.rs`) is written with the JIT's assembler:
+- **Run**: the idle loop rings, reads what to enter from the mailbox, calls the direct trampoline and reports its exit code with the next ring.
+- **Call**: a helper call puts the function's address and its arguments in the mailbox and rings. The library calls the function in the host process, on the vCPU's own thread, and the result goes back in the mailbox.
+- **Fault**: an exception's handler puts the faulting address, the error and the place of the fault in the mailbox and rings. The library either maps the page and lets the access run again, or moves the place to the access's slow path.
+
+Whenever the library removed or narrowed a mapping it sets `Mailbox::flush`, and the VM's side drops its TLB before it goes on.
+
+## Faults
+
+- **Map and retry**: if the guest's page tables allow the access (`Cpu::translate`, which sets Accessed and Dirty and raises nothing here) and the page is RAM that may be accessed directly, the page goes into the VM's tables with the rights the soft TLB has for it, and the instruction runs again. Nothing about the instruction needs to be known.
+- **Recover**: everything else (a guest #PF, MMIO, a store to a page with code or to one the dirty log has not seen, an address that is not canonical) goes to the slow path the block already has for a soft TLB miss. The block records which host code belongs to which slow path (`FaultSite`), and `Jit::recovery_for` finds it.
+- A fault in the VM at an address that belongs to no site is a bug in the emulator, as SIGSEGV is in the soft tier.
+
+**Rule for lowerings:** from the first access of a site to its last, nothing may change that the slow path reads. The soft probe came before all of an instruction's accesses; the fault comes in the middle.
+
+## What the tables may hold
+
+**The VM's guest half is a subset of what the soft TLB would allow.** Whatever empties or narrows the soft TLB does the same to the tables (`cpu/host_mmu.rs` has the hooks). A flush of the soft TLB's slots for lack of room is not an invalidation. Stores to a page are mapped only once the soft TLB has a write tag for it, so the dirty log and `mark_code` keep working as they do.
+
+## Per vCPU
+
+Each emulated vCPU has a VM of its own (Hypervisor.framework allows one per process: there the vCPUs share it, in separate ranges of its physical space), made on its own thread at the first use. So no tables are shared, and a shootdown reaches another vCPU as it did before: that vCPU leaves generated code and flushes its own.
+
+## Who implements what
+
+| File | What |
+|---|---|
+| `jit/host_mmu/mod.rs` | `HostMmu`, the run loop, regions, the self-test |
+| `jit/host_mmu/monitor_{x64,a64}.rs` | the VM's side, and the vCPU's initial state |
+| `jit/host_mmu/tables.rs` | the VM's page tables, both halves |
+| `jit/host_mmu/policy.rs` | which code runs in which tier |
+| `jit/host_mmu/{kvm,whp,hvf}*.rs` | the platforms |
+| `cpu/host_mmu.rs` | the hooks in `Cpu` |
+| `jit/emit_x64.rs`, `jit/emit.rs`, `jit/arch_*.rs` | the direct tier's lowering and prologue |

@@ -693,6 +693,8 @@ pub(crate) fn compile_block(
         links: core::mem::take(&mut generator.links),
         flag_records_skipped: generator.flag_records_skipped,
         relocs: core::mem::take(&mut generator.a.relocs),
+        #[cfg(host_mmu)]
+        fault_sites: Vec::new(),
     };
     *scratch = generator.into_scratch();
     compiled

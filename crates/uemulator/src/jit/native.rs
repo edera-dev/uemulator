@@ -274,6 +274,9 @@ pub(crate) struct CompiledBlock {
     pub flag_records_skipped: u32,
     /// Where the code depends on its own address or the host's (`jit/reloc.rs`).
     pub relocs: Vec<Reloc>,
+    /// The accesses of a direct block that may fault in the VM, by `start`; empty in a soft one.
+    #[cfg(host_mmu)]
+    pub fault_sites: Vec<super::host_mmu::FaultSite>,
     /// `Asm::instruction_words`; zero for a block from the persistent cache.
     #[cfg(all(test, target_arch = "aarch64"))]
     pub instruction_words: usize,

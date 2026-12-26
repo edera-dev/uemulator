@@ -59,6 +59,8 @@ mod blocks;
     )
 ))]
 mod helpers;
+#[cfg(host_mmu)]
+pub(crate) mod host_mmu;
 #[cfg(all(
     feature = "jit",
     any(

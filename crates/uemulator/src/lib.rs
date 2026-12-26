@@ -77,8 +77,8 @@ pub use kv::FileKeyValueStore;
 pub use kv::{KeyValueError, KeyValueLog, KeyValueStore, LogKeyValueStore, MemoryKeyValueStore};
 pub use machine::{
     ClockMode, CodeMemory, ConsoleKind, DEFAULT_HYPERVISOR_CMDLINE, DisplayMode, EmulatedMachine,
-    Error, ExitReason, JitMode, MAX_MEMORY_MIB, MIN_MEMORY_MIB, MachineConfig, SmpMode, StopHandle,
-    read_snapshot_info,
+    Error, ExitReason, HostMmuMode, JitMode, MAX_MEMORY_MIB, MIN_MEMORY_MIB, MachineConfig,
+    SmpMode, StopHandle, read_snapshot_info,
 };
 pub use netdev::{NetHandle, NetOffloads};
 pub use platform::{DEFAULT_CMDLINE, DEFAULT_SERIAL_CMDLINE, Platform, load_linux};

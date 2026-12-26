@@ -64,6 +64,20 @@ pub enum JitMode {
     On,
 }
 
+/// Whether the JIT's code may run in a small VM whose page tables translate guest addresses
+/// (`docs/plans/53-host-mmu-vm.md`). Needs the `host-mmu` feature, a JIT, and a hypervisor this
+/// process may use: KVM, Hypervisor.framework or the Windows Hypervisor Platform. Without one the
+/// machine says why in its log and runs as with `Off`; what the guest sees is the same either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostMmuMode {
+    /// For the code that gains from it, by measurement as the guest runs.
+    #[default]
+    Auto,
+    Off,
+    /// For all code that can run this way, however slow that makes it: tests and measurements.
+    On,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClockMode {
     /// Guest time is the instruction count (one nanosecond each) plus the time skipped while
@@ -249,6 +263,7 @@ pub struct MachineConfig {
     tpm: bool,
     secure_boot: bool,
     jit: JitMode,
+    host_mmu: HostMmuMode,
     clock: ClockMode,
     smp: SmpMode,
     thread_spawner: Option<ThreadSpawner>,
@@ -308,6 +323,7 @@ impl Default for MachineConfig {
             tpm: false,
             secure_boot: false,
             jit: JitMode::Auto,
+            host_mmu: HostMmuMode::Auto,
             clock: ClockMode::Realtime,
             smp: SmpMode::Auto,
             thread_spawner: None,
@@ -638,6 +654,12 @@ impl MachineConfig {
 
     pub fn jit(mut self, mode: JitMode) -> Self {
         self.jit = mode;
+        self
+    }
+
+    /// See `HostMmuMode`; `Auto` by default.
+    pub fn host_mmu(mut self, mode: HostMmuMode) -> Self {
+        self.host_mmu = mode;
         self
     }
 
