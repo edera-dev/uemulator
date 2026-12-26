@@ -23,6 +23,8 @@ const ENTER_INSTRUCTIONS_PER_ENTRY: u64 = 40_000;
 const LEAVE_INSTRUCTIONS_PER_EXIT: u64 = 15_000;
 /// An address space is judged each time it ran this many instructions in the soft tier (some 5 ms),
 /// or entered the kernel this often. A program that ends before never costs a second translation.
+/// One that turns from short stretches to long ones moves within two windows of instructions: what
+/// is left of the short ones can spoil the first only.
 const SOFT_WINDOW_INSTRUCTIONS: u64 = 15_000_000;
 const SOFT_WINDOW_ENTRIES: u64 = 1_024;
 /// Exits between two looks at how the VM pays. The first accesses to a program's pages come in a
@@ -306,9 +308,11 @@ mod tests {
     fn long_user_stretches_go_to_the_vm_and_short_ones_do_not() {
         let mut policy = auto();
         assert!(!policy.wants_direct(true, CR3));
-        let now = run_soft(&mut policy, 0, 2_000, 20 * SOFT_WINDOW_ENTRIES);
+        // Leaves a window that is half full of short stretches.
+        let now = run_soft(&mut policy, 0, 2_000, 20 * SOFT_WINDOW_ENTRIES + 512);
         assert!(!policy.wants_direct(true, CR3));
-        run_soft(&mut policy, now, 1_000_000, 20);
+        const LONG: u64 = 1_000_000;
+        run_soft(&mut policy, now, LONG, 2 * SOFT_WINDOW_INSTRUCTIONS / LONG);
         assert!(policy.wants_direct(true, CR3 | 7), "whatever the PCID");
         assert!(!policy.wants_direct(false, CR3), "the kernel stays");
         assert!(!policy.wants_direct(true, CR3 + 0x1000));

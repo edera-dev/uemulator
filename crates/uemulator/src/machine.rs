@@ -1972,7 +1972,25 @@ pub struct EmulatedMachine {
     #[cfg(host_mmu)]
     host_mmu: (HostMmuMode, Arc<crate::jit::host_mmu::MachineStatus>),
     #[cfg(not(host_mmu))]
-    host_mmu_wanted: bool,
+    host_mmu_unavailable: Option<String>,
+}
+
+/// What in the configuration keeps every vCPU out of the host MMU's VM (`Cpu::runs_direct`).
+fn host_mmu_obstacle(cfg: &MachineConfig) -> Option<&'static str> {
+    let realtime = cfg.clock == ClockMode::Realtime;
+    if !cfg!(host_mmu) {
+        Some("this build has no support for a hypervisor of this host")
+    } else if cfg.jit == JitMode::Off {
+        Some("only the JIT's code runs in it, and the JIT is off")
+    } else if cfg.verify {
+        Some("the JIT is being verified, which compares the soft TLB's code")
+    } else if cfg.gdb_stub.is_some() {
+        Some("a debugger is attached")
+    } else if cfg.cpus > 1 && (cfg.smp == SmpMode::Timeshare || !realtime) {
+        Some("the vCPUs take turns on one thread")
+    } else {
+        None
+    }
 }
 
 impl EmulatedMachine {
@@ -2441,14 +2459,21 @@ impl EmulatedMachine {
         );
         // Whoever asks for the VM by name is told now if there is none; `Auto` finds out when it
         // would use one.
+        let mut host_mmu_unavailable = None;
+        if cfg.host_mmu == HostMmuMode::On {
+            host_mmu_unavailable = host_mmu_obstacle(&cfg).map(String::from);
+            #[cfg(host_mmu)]
+            if host_mmu_unavailable.is_none()
+                && let Err(why) = crate::jit::host_mmu::HostMmu::new()
+            {
+                #[cfg(test)]
+                crate::testkit::missing_host_mmu(&why.0);
+                host_mmu_unavailable = Some(why.0);
+            }
+        }
         #[cfg(host_mmu)]
-        if cfg.host_mmu == HostMmuMode::On
-            && cfg.jit != JitMode::Off
-            && let Err(why) = crate::jit::host_mmu::HostMmu::new()
-        {
-            #[cfg(test)]
-            crate::testkit::missing_host_mmu(&why.0);
-            host_mmu.1.give_up(&why.0);
+        if let Some(why) = host_mmu_unavailable {
+            host_mmu.1.give_up(&why);
             if let Some(log) = &cfg.log {
                 log(&host_mmu.1.report(cfg.host_mmu));
             }
@@ -2457,7 +2482,7 @@ impl EmulatedMachine {
             #[cfg(host_mmu)]
             host_mmu: host_mmu.clone(),
             #[cfg(not(host_mmu))]
-            host_mmu_wanted: cfg.host_mmu == HostMmuMode::On,
+            host_mmu_unavailable,
             vcpu: Some(Vcpu {
                 #[cfg(host_mmu)]
                 host_mmu,
@@ -2525,13 +2550,14 @@ impl EmulatedMachine {
         self.host_mmu.1.runs()
     }
 
-    /// Why the host MMU's VM cannot be used, if that is known: with `HostMmuMode::On` right after
-    /// `new`, with `Auto` once the machine wanted it.
+    /// Why the host MMU's VM is not used, if that is known: with `HostMmuMode::On` right after
+    /// `new`, whether the host or the configuration is in the way; with `Auto` once the machine
+    /// wanted a VM and got none.
     pub fn host_mmu_unavailable(&self) -> Option<String> {
         #[cfg(host_mmu)]
         return self.host_mmu.1.unavailable();
         #[cfg(not(host_mmu))]
-        return (self.host_mmu_wanted).then(|| "not in this build".into());
+        return self.host_mmu_unavailable.clone();
     }
 
     /// The GDB stub, with `MachineConfig::gdb_stub`.

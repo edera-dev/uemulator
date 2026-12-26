@@ -4092,3 +4092,30 @@ mod pci_passthrough {
         }
     }
 }
+
+/// `HostMmuMode::On` that cannot take effect says so before the machine starts; `Auto` does not.
+#[test]
+fn a_host_mmu_the_configuration_keeps_out_is_reported() {
+    let config = || {
+        MachineConfig::new()
+            .kernel(fake_bzimage(&SPIN))
+            .host_mmu(HostMmuMode::On)
+    };
+    let reason = |config: MachineConfig| {
+        let machine = EmulatedMachine::new(config).unwrap();
+        machine.host_mmu_unavailable().unwrap_or_default()
+    };
+    if !cfg!(host_mmu) {
+        assert!(reason(config()).contains("this build"));
+        return;
+    }
+    assert!(reason(config().jit(JitMode::Off)).contains("JIT is off"));
+    assert!(reason(config().verify_jit(true)).contains("verified"));
+    assert!(reason(config().gdb_stub(true)).contains("debugger"));
+    let take_turns = "take turns";
+    assert!(reason(config().cpus(2).smp(SmpMode::Timeshare)).contains(take_turns));
+    assert!(reason(config().cpus(2).clock(ClockMode::Virtual)).contains(take_turns));
+    assert!(!reason(config().cpus(2)).contains(take_turns));
+    let auto = config().jit(JitMode::Off).host_mmu(HostMmuMode::Auto);
+    assert_eq!(reason(auto), "");
+}
