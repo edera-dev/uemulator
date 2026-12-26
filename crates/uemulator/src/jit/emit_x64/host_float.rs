@@ -86,11 +86,13 @@ impl Gen<'_> {
         self.arm_float();
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
         let memory = insn.md != MODRM_MOD_REGISTER;
+        let mut operand = mem(ADDR, 0);
         if memory && broadcast {
-            self.broadcast_memory(insn, form.element_log2(), form.bytes, next, slow);
+            operand = self.broadcast_memory(insn, form.element_log2(), form.bytes, next, slow);
         } else if memory {
-            let aligned = form.aligned_memory();
-            self.evex_memory(insn, form.memory_bytes(), aligned, false, next, slow);
+            let (bytes, aligned) = (form.memory_bytes(), form.aligned_memory());
+            operand = self.evex_memory(insn, bytes, aligned, false, next, slow);
+            self.settle_operand(operand, bytes, false);
         }
         let masked = insn.evex_mask != 0;
         if masked {
@@ -99,7 +101,7 @@ impl Gen<'_> {
         let lanes = form.bytes / XMM_SIZE as u32;
         for lane in 0..lanes {
             let second = if memory {
-                let m = mem(ADDR, lane as i32 * XMM_SIZE);
+                let m = operand.plus(lane as i32 * XMM_SIZE);
                 if form.scalar {
                     Source::Memory(m)
                 } else {
@@ -390,8 +392,7 @@ impl Gen<'_> {
         let from_integer = form.op == ScalarFloatOp::FromInteger;
         let general = insn.rm & GENERAL_REGISTER_MASK;
         let source = if insn.md != MODRM_MOD_REGISTER {
-            self.evex_memory(insn, form.memory_bytes(), false, false, next, slow);
-            Source::Memory(mem(ADDR, 0))
+            Source::Memory(self.evex_memory(insn, form.memory_bytes(), false, false, next, slow))
         } else if from_integer {
             Source::Register(pinned_host(general).unwrap_or_else(|| {
                 self.read_reg(VALUE, general, false, form.integer_bytes as u8);
@@ -434,6 +435,14 @@ impl Gen<'_> {
                 let destination = vector_lane_offset(insn.reg, 0) as i32;
                 let out = self.lane_destination(destination);
                 if from_integer {
+                    let mut source = source;
+                    if let Source::Memory(m) = source
+                        && self.addrs.direct
+                    {
+                        // `out` may be a guest register, written before the instruction reads.
+                        self.a.ld_ext(VALUE, m, form.integer_bytes as u8, false);
+                        source = Source::Register(VALUE);
+                    }
                     if out != first {
                         self.a.xmm_op(OPCODE_MOVDQA, out, first);
                     }
@@ -465,6 +474,14 @@ impl Gen<'_> {
         const OVERFLOW_BYTE: i32 = 1;
         const OPCODE_FLOAT_COMPARE_ORDERED: u8 = 0x2f;
         let first = self.lane_source(vector_lane_offset(insn.reg, 0) as i32);
+        let mut second = second;
+        if let Source::Memory(m) = second
+            && self.addrs.direct
+        {
+            // It may fault, which has to come before the first change of the flags.
+            self.load_operand(FloatShape::new(double, true), HOST_XMM_SRC, m);
+            second = Source::Register(HOST_XMM_SRC);
+        }
         self.a.and_m8_imm(
             mem(CPU, EFLAGS + OVERFLOW_BYTE),
             !(OF >> (8 * OVERFLOW_BYTE)) as u8,
@@ -495,11 +512,15 @@ impl Gen<'_> {
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
         let memory = insn.md != MODRM_MOD_REGISTER;
         let aligned = form.legacy() && form.source_bytes == XMM_SIZE as u32;
+        let mut operand = mem(ADDR, 0);
         if memory {
-            self.evex_memory(insn, form.source_bytes, aligned, false, next, slow);
+            operand = self.evex_memory(insn, form.source_bytes, aligned, false, next, slow);
+            // Widening reads it from the top.
+            let first = form.destination_bytes > XMM_SIZE as u32;
+            self.settle_operand(operand, form.source_bytes, first);
         }
         let (shape, opcode) = convert_instruction(form.op);
-        let piece = |byte: u32| mem(ADDR, byte as i32);
+        let piece = |byte: u32| operand.plus(byte as i32);
         let source_lane = |this: &mut Self, lane: u32| {
             if memory {
                 this.packed_source(Source::Memory(piece(lane * XMM_SIZE as u32)))
