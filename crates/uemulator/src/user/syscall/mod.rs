@@ -4,8 +4,10 @@
 mod file;
 mod memory;
 mod process;
+mod signal;
 mod system;
 mod time;
+mod timer;
 
 use super::errno::Errno;
 use super::kernel::Kernel;
@@ -48,14 +50,20 @@ pub(crate) mod number {
     pub const BRK: u64 = 12;
     pub const RT_SIGACTION: u64 = 13;
     pub const RT_SIGPROCMASK: u64 = 14;
+    pub const RT_SIGRETURN: u64 = 15;
     pub const IOCTL: u64 = 16;
     pub const PREAD64: u64 = 17;
     pub const PWRITE64: u64 = 18;
     pub const READV: u64 = 19;
     pub const WRITEV: u64 = 20;
+    pub const PAUSE: u64 = 34;
     pub const NANOSLEEP: u64 = 35;
+    pub const GETITIMER: u64 = 36;
+    pub const ALARM: u64 = 37;
+    pub const SETITIMER: u64 = 38;
     pub const GETPID: u64 = 39;
     pub const EXIT: u64 = 60;
+    pub const KILL: u64 = 62;
     pub const UNAME: u64 = 63;
     pub const FCNTL: u64 = 72;
     pub const GETCWD: u64 = 79;
@@ -66,18 +74,34 @@ pub(crate) mod number {
     pub const GETEUID: u64 = 107;
     pub const GETEGID: u64 = 108;
     pub const GETPPID: u64 = 110;
+    pub const RT_SIGPENDING: u64 = 127;
+    pub const RT_SIGTIMEDWAIT: u64 = 128;
+    pub const RT_SIGQUEUEINFO: u64 = 129;
+    pub const RT_SIGSUSPEND: u64 = 130;
+    pub const SIGALTSTACK: u64 = 131;
     pub const ARCH_PRCTL: u64 = 158;
     pub const GETTID: u64 = 186;
+    pub const TKILL: u64 = 200;
     pub const TIME: u64 = 201;
     pub const SET_TID_ADDRESS: u64 = 218;
+    pub const RESTART_SYSCALL: u64 = 219;
+    pub const TIMER_CREATE: u64 = 222;
+    pub const TIMER_SETTIME: u64 = 223;
+    pub const TIMER_GETTIME: u64 = 224;
+    pub const TIMER_GETOVERRUN: u64 = 225;
+    pub const TIMER_DELETE: u64 = 226;
     pub const CLOCK_GETTIME: u64 = 228;
     pub const CLOCK_GETRES: u64 = 229;
     pub const CLOCK_NANOSLEEP: u64 = 230;
     pub const EXIT_GROUP: u64 = 231;
+    pub const TGKILL: u64 = 234;
     pub const OPENAT: u64 = 257;
     pub const NEWFSTATAT: u64 = 262;
     pub const READLINKAT: u64 = 267;
     pub const SET_ROBUST_LIST: u64 = 273;
+    pub const SIGNALFD: u64 = 282;
+    pub const SIGNALFD4: u64 = 289;
+    pub const RT_TGSIGQUEUEINFO: u64 = 297;
     pub const PRLIMIT64: u64 = 302;
     pub const GETRANDOM: u64 = 318;
 }
@@ -114,8 +138,31 @@ pub(crate) fn dispatch(
         MPROTECT => kernel.sys_mprotect(task, a, b, c),
         MUNMAP => kernel.sys_munmap(task, a, b),
         BRK => kernel.sys_brk(task, a),
-        // TODO(signals)
-        RT_SIGACTION | RT_SIGPROCMASK => Ok(0),
+        RT_SIGACTION => kernel.sys_rt_sigaction(task, a, b, c, d),
+        RT_SIGPROCMASK => kernel.sys_rt_sigprocmask(task, a, b, c, d),
+        RT_SIGRETURN => kernel.sys_rt_sigreturn(task),
+        RT_SIGPENDING => kernel.sys_rt_sigpending(task, a, b),
+        RT_SIGTIMEDWAIT => kernel.sys_rt_sigtimedwait(task, a, b, c, d),
+        RT_SIGQUEUEINFO => kernel.sys_rt_sigqueueinfo(task, a, b, c),
+        RT_TGSIGQUEUEINFO => kernel.sys_rt_tgsigqueueinfo(task, a, b, c, d),
+        RT_SIGSUSPEND => kernel.sys_rt_sigsuspend(task, a, b),
+        SIGALTSTACK => kernel.sys_sigaltstack(task, a, b),
+        PAUSE => Err(SyscallEnd::Sleep(Wait::default())),
+        KILL => kernel.sys_kill(task, a, b),
+        TKILL => kernel.sys_tkill(task, a, b),
+        TGKILL => kernel.sys_tgkill(task, a, b, c),
+        // Interrupted calls are executed again themselves, so there is never one to restart.
+        RESTART_SYSCALL => Err(Errno::EINTR.into()),
+        SIGNALFD => kernel.sys_signalfd4(task, a, b, c, 0),
+        SIGNALFD4 => kernel.sys_signalfd4(task, a, b, c, d),
+        ALARM => kernel.sys_alarm(task, a),
+        SETITIMER => kernel.sys_setitimer(task, a, b, c),
+        GETITIMER => kernel.sys_getitimer(task, a, b),
+        TIMER_CREATE => kernel.sys_timer_create(task, a, b, c),
+        TIMER_SETTIME => kernel.sys_timer_settime(task, a, b, c, d),
+        TIMER_GETTIME => kernel.sys_timer_gettime(task, a, b),
+        TIMER_GETOVERRUN => kernel.sys_timer_getoverrun(task, a),
+        TIMER_DELETE => kernel.sys_timer_delete(task, a),
         NANOSLEEP => kernel.sys_nanosleep(task, a, b),
         CLOCK_NANOSLEEP => kernel.sys_clock_nanosleep(task, a, b, c, d),
         CLOCK_GETTIME => kernel.sys_clock_gettime(task, a, b),

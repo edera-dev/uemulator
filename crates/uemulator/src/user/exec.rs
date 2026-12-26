@@ -10,6 +10,7 @@ use super::file::OpenFile;
 use super::host::OpenOptions;
 use super::kernel::Kernel;
 use super::memory::{Memory, PAGE_BYTES, PAGE_MASK};
+use super::signal_frame::largest_frame;
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::sync::Arc;
@@ -40,6 +41,7 @@ const AT_CLKTCK: u64 = 17;
 const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
 const AT_EXECFN: u64 = 31;
+const AT_MINSIGSTKSZ: u64 = 51;
 const CLOCK_TICKS_PER_SECOND: u64 = 100;
 const RANDOM_BYTES: usize = 16;
 
@@ -149,6 +151,10 @@ impl Kernel {
             (AT_EGID, GROUP_ID as u64),
             (AT_CLKTCK, CLOCK_TICKS_PER_SECOND),
             (AT_SECURE, 0),
+            (
+                AT_MINSIGSTKSZ,
+                largest_frame(self.memory.cpu.extended_state_bytes()),
+            ),
         ];
         let stack = build_stack(path, arguments, environment, &random, &vector)?;
         let pointer = STACK_TOP - stack.len() as u64;

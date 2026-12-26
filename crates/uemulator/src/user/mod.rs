@@ -20,12 +20,17 @@ pub mod host;
 pub(crate) mod kernel;
 pub(crate) mod memory;
 pub(crate) mod signal;
+pub(crate) mod signal_frame;
+#[cfg(test)]
+mod signal_tests;
+pub(crate) mod signalfd;
 pub(crate) mod syscall;
 pub(crate) mod task;
 #[cfg(test)]
 pub(crate) mod testkit;
 #[cfg(test)]
 mod tests;
+pub(crate) mod timer;
 
 #[cfg(freestanding)]
 use crate::prelude::*;
