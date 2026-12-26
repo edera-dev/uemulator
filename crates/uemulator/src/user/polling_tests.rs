@@ -3,12 +3,14 @@
 use std::sync::Arc;
 
 use super::UserExit;
-use super::epoll::Epoll;
+use super::epoll::{Epoll, can_be_polled};
 use super::errno::Errno;
 use super::event_files::EventCounter;
 use super::file::{FileObject, O_RDONLY, O_RDWR, O_WRONLY, OpenFile};
 use super::host::{Metadata, PollEvents};
+use super::pidfd::ProcessFile;
 use super::pipe::{PIPE_BUF, Pipe, PipeEnd};
+use super::signalfd::SignalFile;
 use super::terminal::{PtyMaster, PtySlave, TerminalControl, Terminals};
 use super::termios::*;
 use super::testkit::run_code;
@@ -183,6 +185,25 @@ fn one_shot_nesting_and_closed_files() {
     assert_eq!(wait(inner_epoll), [(EPOLLIN | 0x10, 1)]);
     drop(reader);
     assert_eq!(wait(inner_epoll), []);
+}
+
+#[test]
+fn epoll_takes_what_can_wait_and_nothing_else() {
+    let process = ProcessFile {
+        process: 1,
+        has_ended: Arc::default(),
+    };
+    let signals = SignalFile {
+        pending: Default::default(),
+        mask: Default::default(),
+    };
+    for file in [open(process), open(signals), pipe().0] {
+        assert!(can_be_polled(&file));
+    }
+    let mut host = super::testkit::MemoryHost::default();
+    host.add_file("/file", b"");
+    let regular = super::host::UserHost::open(&mut host, b"/file", &Default::default());
+    assert!(!can_be_polled(&open(regular.unwrap())));
 }
 
 #[test]

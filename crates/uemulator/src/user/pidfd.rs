@@ -3,8 +3,9 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::errno::Errno;
+use super::event_files::anonymous_metadata;
 use super::file::FileObject;
-use super::host::{FileKind, Metadata, PollEvents};
+use super::host::{Metadata, PollEvents};
 use super::task::TaskId;
 use crate::sync::Arc;
 
@@ -16,13 +17,7 @@ pub(crate) struct ProcessFile {
 
 impl FileObject for ProcessFile {
     fn metadata(&self) -> Result<Metadata, Errno> {
-        // An anonymous inode has no type; a regular file with its permissions is the closest.
-        Ok(Metadata {
-            kind: FileKind::Regular,
-            permissions: 0o600,
-            links: 1,
-            ..Default::default()
-        })
+        Ok(anonymous_metadata())
     }
 
     fn poll(&self) -> PollEvents {
