@@ -76,6 +76,8 @@ pub struct Metadata {
     pub accessed_ns: i64,
     pub modified_ns: i64,
     pub changed_ns: i64,
+    /// When the file was made, where the host knows.
+    pub created_ns: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -89,8 +91,75 @@ pub struct OpenOptions {
     pub directory: bool,
     /// Fail with ELOOP on a symbolic link.
     pub no_follow: bool,
+    /// Make a file without a name in the directory that `path` is (`O_TMPFILE`), which `link_to` may
+    /// name later. `exclusive` then says that it never will.
+    pub unnamed: bool,
     /// Permissions of a file this creates, the umask already applied.
     pub permissions: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    pub name: Vec<u8>,
+    pub kind: FileKind,
+    pub inode: u64,
+}
+
+/// What `rename` does when the new name exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameMode {
+    Replace,
+    /// Fail with EEXIST.
+    KeepExisting,
+    /// Each gets the other's name.
+    Exchange,
+}
+
+/// What `HostFile::allocate` does to a range of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAllocation {
+    /// Reserve space, and grow the file if the range ends behind its end.
+    Reserve,
+    /// Reserve space and leave the size alone.
+    ReserveKeepingSize,
+    /// Read as zeros from now on, without space behind it. The size stays.
+    PunchHole,
+    /// Read as zeros from now on.
+    Zero,
+    ZeroKeepingSize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeekOrigin {
+    Start,
+    Current,
+    End,
+}
+
+/// A file system, for `statfs`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FilesystemStatistics {
+    /// Linux's magic number of its kind.
+    pub kind: u64,
+    pub block_bytes: u64,
+    pub blocks: u64,
+    pub free_blocks: u64,
+    /// Free to those without privileges.
+    pub available_blocks: u64,
+    pub inodes: u64,
+    pub free_inodes: u64,
+    pub id: u64,
+    pub longest_name: u64,
+    /// `ST_RDONLY` and the like.
+    pub flags: u64,
+}
+
+/// `access`: what is to be allowed. None of them asks whether the file exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FileAccess {
+    pub read: bool,
+    pub write: bool,
+    pub execute: bool,
 }
 
 /// An open file of the host's. Methods take `&self`: descriptors are shared between processes.
@@ -123,9 +192,57 @@ pub trait HostFile: Send + Sync {
     fn token(&self) -> Option<HostToken> {
         None
     }
+    /// Where the program finds a file it was started with, if it can.
+    fn path(&self) -> Option<Vec<u8>> {
+        None
+    }
+    /// Moves the position of a file whose position is the host's, and returns the new one.
+    fn seek(&self, _offset: i64, _from: SeekOrigin) -> Result<u64, Errno> {
+        Err(Errno::ESPIPE)
+    }
+    /// The first byte from `offset` on that is data, or that is a hole (the end counts as one).
+    /// ENXIO when there is none. A host without holes says that all of it is data.
+    fn find_extent(&self, offset: u64, hole: bool) -> Result<u64, Errno> {
+        let size = self.metadata()?.size;
+        if offset >= size {
+            return Err(Errno::ENXIO);
+        }
+        Ok(if hole { size } else { offset })
+    }
+    fn allocate(&self, how: FileAllocation, offset: u64, length: u64) -> Result<(), Errno> {
+        let end = offset.checked_add(length).ok_or(Errno::EFBIG)?;
+        match how {
+            FileAllocation::Reserve if end > self.metadata()?.size => self.set_size(end),
+            FileAllocation::Reserve | FileAllocation::ReserveKeepingSize => Ok(()),
+            _ => Err(Errno::EOPNOTSUPP),
+        }
+    }
+    fn set_permissions(&self, _permissions: u16) -> Result<(), Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+    /// `None` leaves one as it is.
+    fn set_owner(&self, _user: Option<u32>, _group: Option<u32>) -> Result<(), Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+    /// Nanoseconds since the Unix epoch; `None` leaves one as it is.
+    fn set_times(&self, _accessed: Option<i64>, _modified: Option<i64>) -> Result<(), Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+    fn statistics(&self) -> Result<FilesystemStatistics, Errno> {
+        Err(Errno::ENOSYS)
+    }
+    /// Opens the same file once more, with a position of its own, even when it has no name left.
+    fn reopen(&self, _options: &OpenOptions) -> Result<Box<dyn HostFile>, Errno> {
+        Err(Errno::ENOENT)
+    }
+    /// Gives a file opened with `OpenOptions::unnamed` a name.
+    fn link_to(&self, _path: &[u8]) -> Result<(), Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
 }
 
-/// The operating system under the program.
+/// The operating system under the program. The kernel resolves paths itself (`vfs`): what it passes
+/// has no `.` or `..` and no symbolic link but the last component, which no method follows.
 pub trait UserHost: Send {
     fn now_ns(&self, clock: ClockKind) -> u64;
     /// Good random bytes: programs make keys from them.
@@ -133,8 +250,70 @@ pub trait UserHost: Send {
     /// The program's descriptors 0 to 2.
     fn standard_stream(&mut self, number: u32) -> Option<Box<dyn HostFile>>;
     fn open(&mut self, path: &[u8], options: &OpenOptions) -> Result<Box<dyn HostFile>, Errno>;
+    /// TODO(host): drop `follow`; the kernel never asks for it.
     fn metadata(&mut self, path: &[u8], follow: bool) -> Result<Metadata, Errno>;
     fn read_link(&mut self, path: &[u8]) -> Result<Vec<u8>, Errno>;
+    /// Without `.` and `..`.
+    fn read_directory(&mut self, _path: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
+        Err(Errno::ENOSYS)
+    }
+    fn create_directory(&mut self, _path: &[u8], _permissions: u16) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+    /// A device, a FIFO or a socket's name. EPERM where the host has no such files.
+    fn create_special(
+        &mut self,
+        _path: &[u8],
+        _kind: FileKind,
+        _permissions: u16,
+        _device: u64,
+    ) -> Result<(), Errno> {
+        Err(Errno::EPERM)
+    }
+    fn remove_directory(&mut self, _path: &[u8]) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+    fn remove_file(&mut self, _path: &[u8]) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+    fn rename(&mut self, _from: &[u8], _to: &[u8], _mode: RenameMode) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+    fn link(&mut self, _from: &[u8], _to: &[u8]) -> Result<(), Errno> {
+        Err(Errno::EPERM)
+    }
+    fn create_symlink(&mut self, _target: &[u8], _path: &[u8]) -> Result<(), Errno> {
+        Err(Errno::EPERM)
+    }
+    fn set_permissions(&mut self, _path: &[u8], _permissions: u16) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+    /// `None` leaves one as it is. A symbolic link's own owner changes, as with `set_times`.
+    fn set_owner(
+        &mut self,
+        _path: &[u8],
+        _user: Option<u32>,
+        _group: Option<u32>,
+    ) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+    fn set_times(
+        &mut self,
+        _path: &[u8],
+        _accessed: Option<i64>,
+        _modified: Option<i64>,
+    ) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+    /// EACCES unless all of `access` is allowed.
+    fn check_access(&mut self, _path: &[u8], _access: FileAccess) -> Result<(), Errno> {
+        Ok(())
+    }
+    fn statistics(&mut self, _path: &[u8]) -> Result<FilesystemStatistics, Errno> {
+        Err(Errno::ENOSYS)
+    }
+    /// Everything written so far to stable storage.
+    fn sync(&mut self) {}
     /// Sleeps until one of `requests` is ready or `timeout_ns` has passed (`None`: no limit). May
     /// return early.
     fn wait(&mut self, requests: &[PollRequest], timeout_ns: Option<u64>);

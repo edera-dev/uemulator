@@ -2,6 +2,7 @@
 //! vCPU walks. Pages are filled in when they are touched.
 
 use alloc::collections::BTreeMap;
+use core::ops::Range;
 
 use super::errno::Errno;
 use super::file::OpenFile;
@@ -110,6 +111,9 @@ pub(crate) struct AddressSpace {
     pub areas: BTreeMap<u64, Area>,
     pub break_start: u64,
     pub break_end: u64,
+    /// Where the program's argument and environment strings are, for `/proc`.
+    pub arguments: Range<u64>,
+    pub environment: Range<u64>,
 }
 
 pub(crate) fn page_up(address: u64) -> Option<u64> {
@@ -123,6 +127,15 @@ impl AddressSpace {
             areas: BTreeMap::new(),
             break_start: 0,
             break_end: 0,
+            arguments: 0..0,
+            environment: 0..0,
+        })
+    }
+
+    pub fn mapped_files(&self) -> impl Iterator<Item = &Arc<OpenFile>> {
+        self.areas.values().filter_map(|area| match &area.backing {
+            Backing::File { file, .. } => Some(file),
+            Backing::Anonymous => None,
         })
     }
 
@@ -330,6 +343,8 @@ impl AddressSpace {
             areas: self.areas.clone(),
             break_start: self.break_start,
             break_end: self.break_end,
+            arguments: self.arguments.clone(),
+            environment: self.environment.clone(),
         };
         for (&start, area) in &self.areas {
             for (address, mapping) in memory.mapped_pages(self.root, start, area.end) {

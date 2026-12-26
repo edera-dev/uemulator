@@ -18,6 +18,7 @@ pub(crate) mod exec;
 pub(crate) mod file;
 pub mod host;
 pub(crate) mod kernel;
+pub(crate) mod lock;
 pub(crate) mod memory;
 pub(crate) mod signal;
 pub(crate) mod syscall;
@@ -26,6 +27,7 @@ pub(crate) mod task;
 pub(crate) mod testkit;
 #[cfg(test)]
 mod tests;
+pub(crate) mod vfs;
 
 #[cfg(freestanding)]
 use crate::prelude::*;
@@ -33,7 +35,8 @@ use crate::{Error, JitMode};
 
 pub use errno::Errno;
 pub use host::{
-    ClockKind, FileKind, HostFile, HostToken, Metadata, OpenOptions, PollEvents, PollRequest,
+    ClockKind, DirectoryEntry, FileAccess, FileAllocation, FileKind, FilesystemStatistics,
+    HostFile, HostToken, Metadata, OpenOptions, PollEvents, PollRequest, RenameMode, SeekOrigin,
     UserHost,
 };
 
@@ -53,11 +56,13 @@ pub struct UserConfig {
     pub(crate) arguments: Vec<Vec<u8>>,
     pub(crate) environment: Vec<Vec<u8>>,
     pub(crate) working_directory: Vec<u8>,
+    pub(crate) umask: u16,
     pub(crate) memory_mib: u32,
     pub(crate) jit: JitMode,
 }
 
 const DEFAULT_MEMORY_MIB: u32 = 2048;
+const DEFAULT_UMASK: u16 = 0o022;
 
 impl UserConfig {
     /// `path` is the program's path as the host's filesystem (`UserHost::open`) knows it;
@@ -69,6 +74,7 @@ impl UserConfig {
             arguments,
             environment: Vec::new(),
             working_directory: b"/".to_vec(),
+            umask: DEFAULT_UMASK,
             memory_mib: DEFAULT_MEMORY_MIB,
             jit: JitMode::Auto,
         }
@@ -82,6 +88,13 @@ impl UserConfig {
 
     pub fn working_directory(mut self, directory: &[u8]) -> Self {
         self.working_directory = directory.to_vec();
+        self
+    }
+
+    /// The permissions that files made by the program do not get. The kernel applies it: the host's
+    /// own should be 0.
+    pub fn umask(mut self, umask: u16) -> Self {
+        self.umask = umask & 0o777;
         self
     }
 

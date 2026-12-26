@@ -8,12 +8,14 @@ use super::context::Context;
 use super::errno::Errno;
 use super::file::{FileTable, O_RDWR, OpenFile};
 use super::host::{ClockKind, PollEvents, PollRequest, UserHost};
+use super::lock::LockTable;
 use super::memory::Memory;
 use super::signal::{
     FaultSignal, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGTRAP, SignalHandlers, SignalSet,
 };
 use super::syscall::{self, SyscallEnd};
 use super::task::{Filesystem, Process, Resumed, Shared, Task, TaskId, Wait, shared};
+use super::vfs::Caller;
 use super::{UserConfig, UserExit};
 use crate::cpu::{Cpu, Exception};
 #[cfg(freestanding)]
@@ -24,7 +26,6 @@ use crate::{Error, JitMode};
 /// Instructions a task runs before the next one gets its turn.
 const QUANTUM_INSTRUCTIONS: u64 = 200_000;
 const FIRST_PROCESS: TaskId = 1;
-const DEFAULT_UMASK: u16 = 0o022;
 /// Longest sleep on the host with nothing to wake for, so a lost wake-up is a delay and not a hang.
 const LONGEST_SLEEP_NS: u64 = Duration::from_secs(1).as_nanos() as u64;
 
@@ -75,6 +76,9 @@ pub(crate) struct Kernel {
     ready: VecDeque<TaskId>,
     /// Set when the first process has ended.
     pub exit: Option<UserExit>,
+    /// Whose system call runs, for the paths that depend on it (`/proc/self`).
+    pub caller: Caller,
+    pub locks: LockTable,
 }
 
 impl Kernel {
@@ -103,6 +107,8 @@ impl Kernel {
             processes: BTreeMap::new(),
             ready: VecDeque::new(),
             exit: None,
+            caller: Caller::default(),
+            locks: LockTable::default(),
         };
         let image = kernel
             .load_program(&config.path, &config.arguments, &config.environment)
@@ -113,7 +119,12 @@ impl Kernel {
         let mut files = FileTable::default();
         for number in 0..3 {
             if let Some(stream) = kernel.host.standard_stream(number) {
-                files.replace(number, OpenFile::new(Box::new(stream), b"", O_RDWR), false);
+                let path = stream.path().unwrap_or_default();
+                files.replace(
+                    number,
+                    OpenFile::new(Box::new(stream), &path, O_RDWR),
+                    false,
+                );
             }
         }
         kernel.processes.insert(
@@ -137,7 +148,7 @@ impl Kernel {
                 files: shared(files),
                 filesystem: shared(Filesystem {
                     working_directory: config.working_directory,
-                    umask: DEFAULT_UMASK,
+                    umask: config.umask,
                 }),
                 signal_handlers: shared(SignalHandlers::default()),
                 blocked_signals: SignalSet::default(),
@@ -203,6 +214,7 @@ impl Kernel {
                 }
                 Turn::Exited => {}
             }
+            self.wake_lock_waiters();
             if !self.tasks.is_empty() {
                 self.resume_sleepers();
             }
@@ -311,6 +323,7 @@ impl Kernel {
         let gpr = &self.memory.cpu.gpr;
         let number = gpr[RAX];
         let arguments = [gpr[RDI], gpr[RSI], gpr[RDX], gpr[R10], gpr[R8], gpr[R9]];
+        self.caller.update(task);
         let result = syscall::dispatch(self, task, number, arguments);
         let value = match result {
             Ok(value) => value,

@@ -72,6 +72,12 @@ impl Memory {
         None
     }
 
+    /// Pages in all, and pages nobody uses.
+    pub fn page_counts(&self) -> (u64, u64) {
+        let total = self.references.len() as u64;
+        (total, total - self.next as u64 + self.free.len() as u64)
+    }
+
     pub fn retain(&mut self, frame: Frame) {
         self.references[frame as usize] += 1;
     }

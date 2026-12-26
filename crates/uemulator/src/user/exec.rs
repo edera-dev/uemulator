@@ -7,7 +7,6 @@ use super::context::Context;
 use super::elf::{Elf, PROGRAM_HEADER_BYTES};
 use super::errno::Errno;
 use super::file::OpenFile;
-use super::host::OpenOptions;
 use super::kernel::Kernel;
 use super::memory::{Memory, PAGE_BYTES, PAGE_MASK};
 #[cfg(freestanding)]
@@ -15,7 +14,7 @@ use crate::prelude::*;
 use crate::sync::Arc;
 
 const STACK_BYTES: u64 = 8 << 20;
-const STACK_TOP: u64 = USER_END - PAGE_BYTES;
+pub(crate) const STACK_TOP: u64 = USER_END - PAGE_BYTES;
 /// Two thirds up the address space, where Linux puts position-independent programs, which leaves
 /// their heap room to grow.
 const RELOCATABLE_BASE: u64 = 0x5555_5555_4000;
@@ -40,7 +39,7 @@ const AT_CLKTCK: u64 = 17;
 const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
 const AT_EXECFN: u64 = 31;
-const CLOCK_TICKS_PER_SECOND: u64 = 100;
+pub(crate) const CLOCK_TICKS_PER_SECOND: u64 = 100;
 const RANDOM_BYTES: usize = 16;
 
 /// What `execve` starts a program with.
@@ -84,11 +83,7 @@ impl Kernel {
     }
 
     fn open_program(&mut self, path: &[u8]) -> Result<(Arc<OpenFile>, Elf), Errno> {
-        let options = OpenOptions {
-            read: true,
-            ..Default::default()
-        };
-        let file = OpenFile::new(Box::new(self.host.open(path, &options)?), path, 0);
+        let file = self.open_executable(path)?;
         let elf = Elf::parse(|offset, buffer| read_exact(&file, buffer, offset))?;
         Ok((file, elf))
     }
@@ -150,8 +145,12 @@ impl Kernel {
             (AT_CLKTCK, CLOCK_TICKS_PER_SECOND),
             (AT_SECURE, 0),
         ];
-        let stack = build_stack(path, arguments, environment, &random, &vector)?;
+        let (stack, strings) = build_stack(path, arguments, environment, &random, &vector)?;
         let pointer = STACK_TOP - stack.len() as u64;
+        let bytes =
+            |strings: &[Vec<u8>]| -> u64 { strings.iter().map(|text| text.len() as u64 + 1).sum() };
+        space.arguments = strings..strings + bytes(arguments);
+        space.environment = space.arguments.end..space.arguments.end + bytes(environment);
         space.write(&mut self.memory, pointer, &stack)?;
         let mut context = Context {
             rip: entry,
@@ -268,13 +267,14 @@ fn load_elf(
 
 /// The bytes that end at `STACK_TOP`: argc, the pointer arrays, the auxiliary vector, and the
 /// strings they point at. Its first byte is 16-byte aligned, as the ABI wants `rsp` at the entry.
+/// With it comes the address of the strings: the arguments', then the environment's.
 fn build_stack(
     path: &[u8],
     arguments: &[Vec<u8>],
     environment: &[Vec<u8>],
     random: &[u8],
     auxiliary: &[(u64, u64)],
-) -> Result<Vec<u8>, Errno> {
+) -> Result<(Vec<u8>, u64), Errno> {
     const STACK_ALIGNMENT: usize = 16;
     let mut strings: Vec<u8> = Vec::new();
     let mut place = |bytes: &[u8]| {
@@ -319,5 +319,5 @@ fn build_stack(
     }
     stack.resize(total - strings.len(), 0);
     stack.extend_from_slice(&strings);
-    Ok(stack)
+    Ok((stack, strings_at))
 }
