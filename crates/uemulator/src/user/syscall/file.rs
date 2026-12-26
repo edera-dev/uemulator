@@ -36,6 +36,8 @@ const F_SETFD: u64 = 2;
 const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
 const F_DUPFD_CLOEXEC: u64 = 1030;
+const F_ADD_SEALS: u64 = 1033;
+const F_GET_SEALS: u64 = 1034;
 const FD_CLOEXEC: u64 = 1;
 
 impl Kernel {
@@ -56,6 +58,8 @@ impl Kernel {
         size: u64,
     ) -> SyscallResult {
         let mut buffer = vec![0; size.min(MAX_TRANSFER) as usize];
+        self.memory
+            .before_file_read(file, file.position(), buffer.len() as u64);
         let count = or_wait(file.read(&mut buffer), file, PollEvents::IN)?;
         self.write(task, at, &buffer[..count])?;
         Ok(count as u64)
@@ -66,7 +70,11 @@ impl Kernel {
         let mut buffer = vec![0; size.min(MAX_TRANSFER) as usize];
         self.read(task, at, &mut buffer)?;
         // TODO(signals): SIGPIPE with EPIPE.
-        Ok(or_wait(file.write(&buffer), &file, PollEvents::OUT)? as u64)
+        let count = or_wait(file.write(&buffer), &file, PollEvents::OUT)?;
+        let offset = file.position().saturating_sub(count as u64);
+        self.memory
+            .after_file_write(&file, offset, &buffer[..count]);
+        Ok(count as u64)
     }
 
     pub(super) fn sys_pread64(
@@ -79,6 +87,8 @@ impl Kernel {
     ) -> SyscallResult {
         let file = self.file(task, fd)?;
         let mut buffer = vec![0; size.min(MAX_TRANSFER) as usize];
+        self.memory
+            .before_file_read(&file, offset, buffer.len() as u64);
         let count = file.object.read_at(&mut buffer, offset)?;
         self.write(task, at, &buffer[..count])?;
         Ok(count as u64)
@@ -95,7 +105,10 @@ impl Kernel {
         let file = self.file(task, fd)?;
         let mut buffer = vec![0; size.min(MAX_TRANSFER) as usize];
         self.read(task, at, &mut buffer)?;
-        Ok(file.object.write_at(&buffer, offset)? as u64)
+        let count = file.object.write_at(&buffer, offset)?;
+        self.memory
+            .after_file_write(&file, offset, &buffer[..count]);
+        Ok(count as u64)
     }
 
     fn vectors(&mut self, task: &Task, at: u64, count: u64) -> Result<Vec<(u64, u64)>, Errno> {
@@ -208,6 +221,9 @@ impl Kernel {
         };
         let object = Box::new(self.host.open(&path, &options)?);
         let file = OpenFile::new(object, &path, flags & (O_ACCMODE | O_APPEND | O_NONBLOCK));
+        if options.truncate {
+            self.file_resized(task, &file, 0);
+        }
         let mut files = task.files.lock().unwrap();
         Ok(files.insert(file, flags & O_CLOEXEC != 0, 0)? as u64)
     }
@@ -309,6 +325,8 @@ impl Kernel {
             F_DUPFD | F_DUPFD_CLOEXEC => {
                 files.insert(file, command == F_DUPFD_CLOEXEC, argument as u32)? as u64
             }
+            F_ADD_SEALS => self.add_seals(&file, argument as u32)?,
+            F_GET_SEALS => file.object.seals()? as u64,
             _ => return Err(Errno::EINVAL.into()),
         })
     }

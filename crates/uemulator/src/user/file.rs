@@ -4,6 +4,7 @@ use alloc::collections::BTreeMap;
 
 use super::errno::Errno;
 use super::host::{HostFile, HostToken, Metadata, PollEvents};
+use super::page_cache::FileIdentity;
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::sync::{Arc, Mutex};
@@ -45,6 +46,13 @@ pub(crate) trait FileObject: Send + Sync {
         Err(Errno::EINVAL)
     }
     fn sync(&self) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+    /// `F_GET_SEALS`; only files that exist in memory have them.
+    fn seals(&self) -> Result<u32, Errno> {
+        Err(Errno::EINVAL)
+    }
+    fn add_seals(&self, _seals: u32) -> Result<(), Errno> {
         Err(Errno::EINVAL)
     }
     fn poll(&self) -> PollEvents {
@@ -102,6 +110,8 @@ struct OpenState {
     position: u64,
     /// The access mode and the status flags `fcntl(F_SETFL)` changes.
     flags: u32,
+    /// Set when the page cache first asks (`PageCache::identity`).
+    identity: Option<FileIdentity>,
 }
 
 impl OpenFile {
@@ -109,8 +119,20 @@ impl OpenFile {
         Arc::new(OpenFile {
             object,
             path: path.to_vec(),
-            state: Mutex::new(OpenState { position: 0, flags }),
+            state: Mutex::new(OpenState {
+                position: 0,
+                flags,
+                identity: None,
+            }),
         })
+    }
+
+    pub fn identity(&self) -> Option<FileIdentity> {
+        self.state.lock().unwrap().identity
+    }
+
+    pub fn set_identity(&self, identity: FileIdentity) {
+        self.state.lock().unwrap().identity = Some(identity);
     }
 
     pub fn flags(&self) -> u32 {

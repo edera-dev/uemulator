@@ -16,9 +16,14 @@ pub(crate) mod elf;
 pub(crate) mod errno;
 pub(crate) mod exec;
 pub(crate) mod file;
+pub(crate) mod free_ranges;
 pub mod host;
 pub(crate) mod kernel;
 pub(crate) mod memory;
+pub(crate) mod memory_file;
+#[cfg(test)]
+mod memory_tests;
+pub(crate) mod page_cache;
 pub(crate) mod signal;
 pub(crate) mod syscall;
 pub(crate) mod task;

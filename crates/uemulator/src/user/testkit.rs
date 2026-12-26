@@ -78,6 +78,8 @@ impl HostFile for MemoryFile {
                 FileKind::Regular
             },
             permissions: 0o755,
+            device: 1,
+            inode: Arc::as_ptr(&self.contents) as u64,
             links: 1,
             size: self.contents.lock().unwrap().len() as u64,
             ..Default::default()

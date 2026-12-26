@@ -53,6 +53,10 @@ pub(crate) mod number {
     pub const PWRITE64: u64 = 18;
     pub const READV: u64 = 19;
     pub const WRITEV: u64 = 20;
+    pub const MREMAP: u64 = 25;
+    pub const MSYNC: u64 = 26;
+    pub const MINCORE: u64 = 27;
+    pub const MADVISE: u64 = 28;
     pub const NANOSLEEP: u64 = 35;
     pub const GETPID: u64 = 39;
     pub const EXIT: u64 = 60;
@@ -66,6 +70,10 @@ pub(crate) mod number {
     pub const GETEUID: u64 = 107;
     pub const GETEGID: u64 = 108;
     pub const GETPPID: u64 = 110;
+    pub const MLOCK: u64 = 149;
+    pub const MUNLOCK: u64 = 150;
+    pub const MLOCKALL: u64 = 151;
+    pub const MUNLOCKALL: u64 = 152;
     pub const ARCH_PRCTL: u64 = 158;
     pub const GETTID: u64 = 186;
     pub const TIME: u64 = 201;
@@ -80,6 +88,10 @@ pub(crate) mod number {
     pub const SET_ROBUST_LIST: u64 = 273;
     pub const PRLIMIT64: u64 = 302;
     pub const GETRANDOM: u64 = 318;
+    pub const MEMFD_CREATE: u64 = 319;
+    pub const MLOCK2: u64 = 325;
+    pub const PKEY_MPROTECT: u64 = 329;
+    pub const PKEY_ALLOC: u64 = 330;
 }
 
 pub(crate) fn dispatch(
@@ -114,6 +126,19 @@ pub(crate) fn dispatch(
         MPROTECT => kernel.sys_mprotect(task, a, b, c),
         MUNMAP => kernel.sys_munmap(task, a, b),
         BRK => kernel.sys_brk(task, a),
+        MREMAP => kernel.sys_mremap(task, arguments),
+        MSYNC => kernel.sys_msync(task, a, b, c),
+        MINCORE => kernel.sys_mincore(task, a, b, c),
+        MADVISE => kernel.sys_madvise(task, a, b, c),
+        MLOCK => kernel.sys_mlock(task, a, b, 0),
+        MLOCK2 => kernel.sys_mlock(task, a, b, c),
+        MUNLOCK => kernel.sys_munlock(task, a, b),
+        MLOCKALL => kernel.sys_mlockall(a),
+        MUNLOCKALL => Ok(0),
+        MEMFD_CREATE => kernel.sys_memfd_create(task, a, b),
+        PKEY_MPROTECT => kernel.sys_pkey_mprotect(task, a, b, c, d),
+        // What Linux says on a CPU without protection keys.
+        PKEY_ALLOC => Err(Errno::ENOSPC.into()),
         // TODO(signals)
         RT_SIGACTION | RT_SIGPROCMASK => Ok(0),
         NANOSLEEP => kernel.sys_nanosleep(task, a, b),

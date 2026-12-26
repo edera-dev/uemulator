@@ -14,13 +14,14 @@ use super::memory::{Memory, PAGE_BYTES, PAGE_MASK};
 use crate::prelude::*;
 use crate::sync::Arc;
 
-const STACK_BYTES: u64 = 8 << 20;
+/// What a program starts with; it grows when it is touched below that.
+const STACK_BYTES: u64 = 132 << 10;
 const STACK_TOP: u64 = USER_END - PAGE_BYTES;
 /// Two thirds up the address space, where Linux puts position-independent programs, which leaves
 /// their heap room to grow.
 const RELOCATABLE_BASE: u64 = 0x5555_5555_4000;
-/// Linux allows a quarter of the stack for the strings.
-const MAX_ARGUMENT_BYTES: usize = STACK_BYTES as usize / 4;
+/// Linux allows a quarter of the stack's limit for the strings.
+const MAX_ARGUMENT_BYTES: usize = 2 << 20;
 const MAX_INTERPRETER_PATH: u64 = 4096;
 
 const AT_NULL: u64 = 0;
@@ -133,6 +134,7 @@ impl Kernel {
                 backing: Backing::Anonymous,
             },
         )?;
+        space.set_grows_down(STACK_TOP - STACK_BYTES);
         let mut random = [0; RANDOM_BYTES];
         self.host.random(&mut random);
         let vector = [

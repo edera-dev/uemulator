@@ -176,8 +176,9 @@ impl Kernel {
 
     pub fn run(&mut self) -> UserExit {
         loop {
-            if let Some(exit) = &self.exit {
-                return exit.clone();
+            if let Some(exit) = self.exit.clone() {
+                self.memory.write_back_everything();
+                return exit;
             }
             let Some(id) = self.ready.pop_front() else {
                 self.sleep();
@@ -201,7 +202,7 @@ impl Kernel {
                     task.wait = Some(wait);
                     self.tasks.insert(id, task);
                 }
-                Turn::Exited => {}
+                Turn::Exited => self.leave_address_space(task.address_space),
             }
             if !self.tasks.is_empty() {
                 self.resume_sleepers();
@@ -392,7 +393,9 @@ impl Kernel {
     pub fn exit_process(&mut self, task: &mut Task, exit: UserExit) {
         if let Some(process) = self.processes.remove(&task.process) {
             for id in process.tasks {
-                self.tasks.remove(&id);
+                if let Some(other) = self.tasks.remove(&id) {
+                    self.leave_address_space(other.address_space);
+                }
             }
         }
         if task.process == FIRST_PROCESS {
