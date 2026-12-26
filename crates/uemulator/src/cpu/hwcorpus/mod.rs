@@ -32,6 +32,7 @@ mod faults;
 mod flow;
 mod hunt;
 mod lanes;
+mod litmus;
 mod mmx;
 mod moves;
 mod muldiv;
