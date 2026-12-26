@@ -92,6 +92,7 @@ mod number {
     pub const EPOLL_WAIT: u64 = 232;
     pub const WAITID: u64 = 247;
     pub const PSELECT6: u64 = 270;
+    pub const FUTEX: u64 = 202;
     pub const PPOLL: u64 = 271;
     pub const SPLICE: u64 = 275;
     pub const TEE: u64 = 276;
@@ -233,6 +234,11 @@ impl SignalInfo {
         )
     }
 
+    /// PR_SET_PDEATHSIG's, which comes as if the parent had sent it.
+    pub fn parent_died(number: u8, parent: TaskId) -> SignalInfo {
+        SignalInfo::with_fields(number, SI_USER, &[&parent.to_le_bytes()])
+    }
+
     pub fn fault(number: u8, code: i32, address: u64) -> SignalInfo {
         SignalInfo::with_fields(number, code, &[&address.to_le_bytes()])
     }
@@ -310,7 +316,7 @@ pub(crate) struct PendingSignals {
 
 impl PendingSignals {
     /// A standard signal that is already there is not added again. EAGAIN when the queue is full.
-    fn push(&mut self, target: Option<TaskId>, info: SignalInfo) -> Result<(), Errno> {
+    pub fn push(&mut self, target: Option<TaskId>, info: SignalInfo) -> Result<(), Errno> {
         let number = info.number();
         let is_there =
             |queued: &QueuedSignal| queued.target == target && queued.info.number() == number;
@@ -527,6 +533,17 @@ fn is_never_restarted(call: u64) -> bool {
             | number::EPOLL_WAIT
             | number::EPOLL_PWAIT
             | number::EPOLL_PWAIT2
+    )
+}
+
+/// FUTEX_LOCK_PI is not in the contract of any lock to fail with EINTR: it always starts over.
+fn is_futex_lock(operation: u64) -> bool {
+    const FUTEX_COMMAND_MASK: u64 = 0x7f;
+    const FUTEX_LOCK_PI: u64 = 6;
+    const FUTEX_LOCK_PI2: u64 = 13;
+    matches!(
+        operation & FUTEX_COMMAND_MASK,
+        FUTEX_LOCK_PI | FUTEX_LOCK_PI2
     )
 }
 
@@ -790,6 +807,9 @@ impl Kernel {
         }
         let gpr = &self.memory.cpu.gpr;
         let call = gpr[RAX];
+        if call == number::FUTEX && is_futex_lock(gpr[RSI]) {
+            return;
+        }
         // The deadline is gone with the call, so what has one cannot start over.
         if restart && deadline_ns.is_none() && !is_never_restarted(call) {
             return;

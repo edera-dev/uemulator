@@ -341,25 +341,16 @@ impl Kernel {
             reaper = process.parent;
         }
         for child in children {
+            self.tell_of_parent_death(id, child);
             let Some(process) = self.processes.get_mut(&child) else {
                 continue;
             };
             process.parent = reaper;
             process.creator = reaper;
             process.exit_signal = SIGCHLD;
-            let tasks = process.tasks.clone();
             if let Some(exit) = process.exit.clone() {
                 self.child_changed(child, ChildChange::Ended(exit));
                 self.remove_unwanted_zombie(child);
-            }
-            for id in tasks {
-                let signal = self
-                    .tasks
-                    .get(&id)
-                    .map_or(0, |task| task.parent_death_signal);
-                if signal != 0 {
-                    let _ = self.send_to_task(child, id, SignalInfo::kernel(signal));
-                }
             }
             self.resume_orphaned_group(child);
         }
@@ -390,6 +381,23 @@ impl Kernel {
         if self.processes.values().any(has_stopped) && self.is_group_orphaned(group) {
             let _ = self.send_to_group(group, SignalInfo::kernel(SIGHUP));
             let _ = self.send_to_group(group, SignalInfo::kernel(SIGCONT));
+        }
+    }
+
+    /// PR_SET_PDEATHSIG of the tasks of `child`.
+    fn tell_of_parent_death(&mut self, parent: TaskId, child: TaskId) {
+        let Some(process) = self.processes.get(&child) else {
+            return;
+        };
+        let signals: Vec<u8> = process
+            .tasks
+            .iter()
+            .filter_map(|id| self.tasks.get(id))
+            .map(|task| task.parent_death_signal)
+            .filter(|&number| number != 0)
+            .collect();
+        for number in signals {
+            let _ = self.send_to_process(child, SignalInfo::parent_died(number, parent));
         }
     }
 
