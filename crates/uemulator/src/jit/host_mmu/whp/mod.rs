@@ -17,10 +17,13 @@
 //! table are `alloc_zeroed`, which is `VirtualAlloc(MEM_COMMIT)` underneath, and so is the code
 //! buffer.
 
+// Each is tested on both architectures.
 #[cfg(any(target_arch = "aarch64", test))]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod a64;
 mod api;
 #[cfg(any(target_arch = "x86_64", test))]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 mod x64;
 
 #[cfg(target_arch = "aarch64")]
