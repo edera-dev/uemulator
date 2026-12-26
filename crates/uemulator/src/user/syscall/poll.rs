@@ -8,7 +8,9 @@ use crate::sync::Arc;
 use crate::user::epoll::{Epoll, can_be_polled};
 use crate::user::errno::Errno;
 use crate::user::event_files::{EventCounter, Timer};
-use crate::user::file::{FileObject, MAX_DESCRIPTORS, O_CLOEXEC, O_NONBLOCK, O_RDWR, OpenFile};
+use crate::user::file::{
+    FileObject, FileTable, MAX_DESCRIPTORS, O_CLOEXEC, O_NONBLOCK, O_RDWR, OpenFile,
+};
 use crate::user::host::{ClockKind, PollEvents};
 use crate::user::kernel::Kernel;
 use crate::user::task::{Resumed, Task, Wait};
@@ -61,6 +63,14 @@ enum Timeout {
     Timespec(u64),
     /// The address of a `struct timeval`, 0 for ever.
     Timeval(u64),
+}
+
+/// `select` ignores what is behind the end of Linux's descriptor table, which starts with 64
+/// places and doubles. In front of it a closed descriptor is an error.
+fn select_limit(files: &FileTable) -> u32 {
+    const SMALLEST_TABLE: u32 = 64;
+    let end = files.numbers().last().map_or(0, |last| last + 1);
+    end.next_power_of_two().max(SMALLEST_TABLE)
 }
 
 impl Kernel {
@@ -245,7 +255,7 @@ impl Kernel {
         let deadline = self.give_up_at(task, timeout)?;
         let limit = u32::try_from(limit as i32)
             .map_err(|_| Errno::EINVAL)?
-            .min(MAX_DESCRIPTORS) as usize;
+            .min(select_limit(&task.files.lock().unwrap())) as usize;
         let words = limit.div_ceil(BITS_PER_WORD);
         let mut wanted = [const { Vec::new() }; SELECT_SETS];
         for (set, &at) in wanted.iter_mut().zip(&sets) {

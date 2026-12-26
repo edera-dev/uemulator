@@ -22,6 +22,8 @@ pub mod host;
 pub(crate) mod kernel;
 pub(crate) mod memory;
 pub(crate) mod pipe;
+#[cfg(test)]
+mod polling_tests;
 pub(crate) mod signal;
 pub(crate) mod syscall;
 pub(crate) mod task;

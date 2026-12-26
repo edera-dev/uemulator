@@ -3,16 +3,16 @@
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions as StdOpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::BorrowedFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use uemulator::{
-    ClockKind, Errno, FileKind, HostFile, HostToken, Metadata, OpenOptions, PollEvents,
-    PollRequest, UserHost,
+    ClockKind, Errno, FileKind, HostFile, Metadata, OpenOptions, PollRequest, UserHost,
 };
 
+use super::stream::StreamFile;
+use super::terminal::SavedTerminals;
 use super::{clock_ns, fill_random};
 
 pub struct StdHost {
@@ -21,6 +21,7 @@ pub struct StdHost {
     is_host_root: bool,
     debug: bool,
     started: Instant,
+    terminals: SavedTerminals,
 }
 
 impl StdHost {
@@ -30,6 +31,7 @@ impl StdHost {
             root: root.map_or_else(|| Ok(PathBuf::from("/")), |root| root.canonicalize())?,
             debug,
             started: Instant::now(),
+            terminals: SavedTerminals::default(),
         })
     }
 
@@ -61,7 +63,10 @@ impl UserHost for StdHost {
     }
 
     fn standard_stream(&mut self, number: u32) -> Option<Box<dyn HostFile>> {
-        Some(Box::new(StandardStream { number }))
+        Some(Box::new(StreamFile::standard(
+            number,
+            self.terminals.clone(),
+        )))
     }
 
     fn open(&mut self, path: &[u8], options: &OpenOptions) -> Result<Box<dyn HostFile>, Errno> {
@@ -72,7 +77,8 @@ impl UserHost for StdHost {
             .truncate(options.truncate && options.write)
             .create(options.create && options.write)
             .create_new(options.create && options.write && options.exclusive);
-        let mut flags = 0;
+        // A terminal the program opens must not become the emulator's.
+        let mut flags = libc::O_NOCTTY;
         if options.directory {
             flags |= libc::O_DIRECTORY;
         }
@@ -81,7 +87,11 @@ impl UserHost for StdHost {
         }
         open.mode(options.permissions as u32).custom_flags(flags);
         let file = open.open(path).map_err(errno)?;
-        let seekable = file.metadata().map_err(errno)?.is_file();
+        let kind = file.metadata().map_err(errno)?.file_type();
+        if !kind.is_file() && !kind.is_dir() {
+            return Ok(Box::new(StreamFile::owned(file, self.terminals.clone())));
+        }
+        let seekable = kind.is_file();
         Ok(Box::new(DiskFile { file, seekable }))
     }
 
@@ -157,70 +167,7 @@ impl HostFile for DiskFile {
     }
 }
 
-struct StandardStream {
-    number: u32,
-}
-
-impl StandardStream {
-    /// Readiness of this moment. The descriptor itself stays blocking: other programs share it.
-    fn ready(&self) -> PollEvents {
-        let mut entry = libc::pollfd {
-            fd: self.number as libc::c_int,
-            events: libc::POLLIN | libc::POLLOUT,
-            revents: 0,
-        };
-        // SAFETY: one live `pollfd`.
-        unsafe { libc::poll(&mut entry, 1, 0) };
-        PollEvents(entry.revents as u16)
-    }
-}
-
-impl HostFile for StandardStream {
-    fn read(&self, buffer: &mut [u8]) -> Result<usize, Errno> {
-        if !self
-            .ready()
-            .intersects(PollEvents::IN | PollEvents::HUP | PollEvents::ERR)
-        {
-            return Err(Errno::EAGAIN);
-        }
-        // `std`'s stdin buffers, which would make `ready` lie.
-        // SAFETY: `buffer` is writable for its length.
-        let count = unsafe {
-            libc::read(
-                self.number as libc::c_int,
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-            )
-        };
-        usize::try_from(count).map_err(|_| errno(io::Error::last_os_error()))
-    }
-    fn write(&self, bytes: &[u8]) -> Result<usize, Errno> {
-        let result = match self.number {
-            2 => io::stderr().write(bytes),
-            _ => {
-                let mut stdout = io::stdout();
-                stdout
-                    .write(bytes)
-                    .and_then(|count| stdout.flush().map(|()| count))
-            }
-        };
-        result.map_err(errno)
-    }
-    fn metadata(&self) -> Result<Metadata, Errno> {
-        // SAFETY: descriptors 0 to 2 stay open for the whole run.
-        let descriptor = unsafe { BorrowedFd::borrow_raw(self.number as libc::c_int) };
-        let file = File::from(descriptor.try_clone_to_owned().map_err(errno)?);
-        Ok(convert_metadata(&file.metadata().map_err(errno)?))
-    }
-    fn poll(&self) -> PollEvents {
-        self.ready()
-    }
-    fn token(&self) -> Option<HostToken> {
-        Some(HostToken(self.number as u64))
-    }
-}
-
-fn convert_metadata(metadata: &std::fs::Metadata) -> Metadata {
+pub(super) fn convert_metadata(metadata: &std::fs::Metadata) -> Metadata {
     const NS_PER_SECOND: i64 = 1_000_000_000;
     let kind = metadata.file_type();
     Metadata {
@@ -254,7 +201,7 @@ fn convert_metadata(metadata: &std::fs::Metadata) -> Metadata {
     }
 }
 
-fn errno(error: io::Error) -> Errno {
+pub(super) fn errno(error: io::Error) -> Errno {
     // The same numbers on every Unix up to ERANGE, except EAGAIN and EDEADLK.
     if let Some(number) = error.raw_os_error()
         && number <= libc::ERANGE

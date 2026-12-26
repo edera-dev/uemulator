@@ -565,9 +565,6 @@ impl FileObject for PtyMaster {
 
     fn write(&self, bytes: &[u8]) -> Result<usize, Errno> {
         let mut state = self.0.state.lock().unwrap();
-        if state.had_slave && state.slaves == 0 {
-            return Err(Errno::EIO);
-        }
         let mut count = 0;
         for &byte in bytes {
             if state.input.len() >= MAX_INPUT {
@@ -646,6 +643,24 @@ impl Drop for PtyMaster {
         state.control = TerminalControl::default();
         drop(state);
         self.0.notify();
+    }
+}
+
+impl PtySlave {
+    /// The master is gone, and with it the terminal.
+    pub fn has_hung_up(&self) -> bool {
+        !self.0.state.lock().unwrap().has_master
+    }
+
+    /// Reads less than VMIN, as Linux does when the descriptor is nonblocking.
+    pub fn read_early(&self, buffer: &mut [u8]) -> Result<usize, Errno> {
+        let mut state = self.0.state.lock().unwrap();
+        if state.has_local(ICANON) || state.input.is_empty() {
+            return Err(Errno::EAGAIN);
+        }
+        let count = take(&mut state.input, buffer);
+        state.taken += count as u64;
+        Ok(count)
     }
 }
 
