@@ -23,7 +23,7 @@ const STACK_SLOT: i64 = 8;
 const GENERAL_REGISTER_BYTES: u8 = 8;
 /// `Insn::rep` of an F3 and of an F2 prefix.
 pub(super) const REPE: u8 = 1;
-const REPNE: u8 = 2;
+pub(super) const REPNE: u8 = 2;
 
 /// The most bytes one probe is made for. A range that straddles two pages misses and its accesses
 /// probe one by one out of line, which costs more than never having merged them: that happens to

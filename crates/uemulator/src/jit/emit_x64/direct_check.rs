@@ -16,8 +16,11 @@ use super::*;
 use crate::cpu::decode::{NO_REG, decode};
 use crate::cpu::{TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
 use crate::jit::blocks::JUMP_CACHE_BITS;
-use crate::jit::native::{CompiledBlock, JUMP_ENTRY_SHIFT, SEGMENT_SIZE};
-use crate::jit::probe_groups::{REPE, constant_step, operand_access, written_registers};
+use crate::jit::helpers::chains_after;
+use crate::jit::native::{
+    CompiledBlock, JUMP_ENTRY_SHIFT, RETURN_RING_ENTRIES, ReturnEntry, SEGMENT_SIZE,
+};
+use crate::jit::probe_groups::{REPE, REPNE, constant_step, operand_access, written_registers};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// An unknown: named after the instruction and the register it came out of, so that going over the
@@ -31,8 +34,9 @@ const TLB_POINTER: Atom = 3;
 const JUMP_CACHE_POINTER: Atom = 4;
 const VALID_POINTER: Atom = 5;
 const CODE_POINTER: Atom = 6;
-const POINTERS: core::ops::RangeInclusive<Atom> = FRAME_POINTER..=CODE_POINTER;
-const PAGE_BASE: Atom = 7;
+const RETURN_RING_POINTER: Atom = 7;
+const POINTERS: core::ops::RangeInclusive<Atom> = FRAME_POINTER..=RETURN_RING_POINTER;
+const PAGE_BASE: Atom = 8;
 const FIRST_REGISTER: Atom = 0x100;
 
 /// What an instruction writes, by kind: a register, a merge at its address, a guest register that
@@ -170,6 +174,8 @@ impl State {
             frame(JUMP_CACHE_SLOT, JUMP_CACHE_POINTER),
             frame(VALID_SLOT, VALID_POINTER),
         ]);
+        let return_ring = Form::of(RETURN_RING_POINTER);
+        memory.insert((CPU_POINTER, RETURN_RING as i64), return_ring);
         for guest in 0..16 {
             let name = Form::of(FIRST_REGISTER + 16 + guest as u64);
             memory.insert((CPU_POINTER, guest_slot(guest)), name);
@@ -385,6 +391,16 @@ fn writes(insn: &Insn) -> Option<u16> {
         // pushfq, popfq, clc, stc, cmc
         0x9c | 0x9d => Some(1 << RSP),
         0xf5 | 0xf8 | 0xf9 => Some(0),
+        // shld, shrd, lahf, crc32 and movbe
+        0x1a4 | 0x1a5 | 0x1ac | 0x1ad => Some(rm),
+        0x9f => Some(1 << RAX),
+        0x2f0 | 0x2f1 => Some(if insn.op == 0x2f1 && insn.rep != REPNE {
+            rm
+        } else {
+            reg
+        }),
+        // pinsrb and pinsrd, vinserti128, sha1rnds4, kmov to a mask
+        0x320 | 0x322 | 0x338 | 0x318 | 0x3cc | 0x192 => Some(0),
         // The string instructions
         0xa4..=0xaf => Some(1 << RAX | 1 << RCX | 1 << RSI | 1 << RDI),
         0x152 | 0x153 => Some(0),
@@ -531,6 +547,9 @@ impl Checker<'_> {
         if insn.seg <= 5 && insn.seg >= 4 || insn.addr32 {
             self.fail(pc, "an address with a segment or size prefix");
         }
+        if insn.evex {
+            self.fail(pc, "an EVEX memory operand, whose displacement is scaled");
+        }
         if insn.rip_rel {
             let next = self.block.addr + (pc + insn.len as usize) as u64;
             return Form::of(CODE_POINTER).plus(next.wrapping_add_signed(insn.disp) as i64);
@@ -579,6 +598,7 @@ impl Checker<'_> {
                     0,
                     (TLB_EXEC_OFFSET + TLB_ENTRIES_PER_MODE * size_of::<TlbEntry>()) as i64,
                 ),
+                RETURN_RING_POINTER => (0, (RETURN_RING_ENTRIES * size_of::<ReturnEntry>()) as i64),
                 JUMP_CACHE_POINTER => (0, 1 << (JUMP_CACHE_BITS + JUMP_ENTRY_SHIFT as usize)),
                 _ => self.fail(pc, "an access through a pointer no block uses"),
             };
@@ -635,7 +655,7 @@ impl Checker<'_> {
                     }
                 }
             }
-            if matches!(insn.op, 0x78 | 0x178)
+            if matches!(insn.op, 0x78 | 0x188)
                 && let Some(tested) = tested
             {
                 state.proofs.push(tested);
@@ -722,7 +742,8 @@ impl Checker<'_> {
                     (true, _) => source(self, state).unwrap(),
                     (_, Some(place)) if wide => {
                         let tracked = matches!(place, Place::Memory(FRAME_POINTER, _))
-                            || is_guest_slot(place);
+                            || is_guest_slot(place)
+                            || place == Place::Memory(CPU_POINTER, RETURN_RING as i64);
                         if tracked && state.get(place).is_unknown() {
                             let named = state.define(atom(Origin::Read, pc, 0x20));
                             state.set(place, named);
@@ -976,14 +997,10 @@ impl Checker<'_> {
             };
             state.set(place, after);
         }
-        // The privilege level may have changed, and with it `Cpu::tlb_active_base`.
-        self.write(
-            pc,
-            state,
-            TLB_BASE,
-            Some(Form::constant(HOST_BIAS as i64)),
-            0,
-        );
+        if chains_after(insn) {
+            // The privilege level may have changed, and with it `Cpu::tlb_active_base`.
+            state.registers[TLB_BASE as usize] = Form::constant(HOST_BIAS as i64);
+        }
     }
 }
 

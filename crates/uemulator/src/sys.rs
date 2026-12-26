@@ -260,6 +260,66 @@ pub(crate) fn instruction_barrier() {
     }
 }
 
+/// Cache maintenance for new code, by instructions that Linux lets a program use.
+#[cfg(all(
+    target_arch = "aarch64",
+    any(freestanding, all(unix, not(target_vendor = "apple")))
+))]
+mod cache_maintenance {
+    /// `CTR_EL0` fields (Arm ARM D23.2.34): the smallest data and instruction cache lines as log2
+    /// of 4-byte words, and IDC/DIC, which say the clean to the point of unification or the
+    /// instruction cache invalidation is not needed for instruction-to-data coherence.
+    const CTR_IMINLINE_MASK: u64 = 0xf;
+    const CTR_DMINLINE_SHIFT: u32 = 16;
+    const CTR_DMINLINE_MASK: u64 = 0xf;
+    const CTR_IDC: u64 = 1 << 28;
+    const CTR_DIC: u64 = 1 << 29;
+    const CTR_LINE_UNIT_BYTES: usize = 4;
+
+    /// What `__clear_cache` does, which a freestanding build has no libgcc for, nor a static musl
+    /// one linked by Rust's own linker: clean the data cache to the point of unification, then
+    /// invalidate the instruction cache, by line over `start..start + len` (Arm ARM B2.4.4,
+    /// "Concurrent modification and execution of instructions"). The trailing `isb` only covers
+    /// this core; others take `instruction_barrier` before running code they did not write.
+    pub unsafe fn flush(start: *mut u8, len: usize) {
+        let ctr: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+        }
+        let start = start as usize;
+        let end = start + len;
+        if ctr & CTR_IDC == 0 {
+            let line = CTR_LINE_UNIT_BYTES << ((ctr >> CTR_DMINLINE_SHIFT) & CTR_DMINLINE_MASK);
+            let mut address = start & !(line - 1);
+            while address < end {
+                unsafe {
+                    core::arch::asm!("dc cvau, {}", in(reg) address, options(nostack, preserves_flags));
+                }
+                address += line;
+            }
+        }
+        unsafe {
+            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+        }
+        if ctr & CTR_DIC == 0 {
+            let line = CTR_LINE_UNIT_BYTES << (ctr & CTR_IMINLINE_MASK);
+            let mut address = start & !(line - 1);
+            while address < end {
+                unsafe {
+                    core::arch::asm!("ic ivau, {}", in(reg) address, options(nostack, preserves_flags));
+                }
+                address += line;
+            }
+            unsafe {
+                core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+            }
+        }
+        unsafe {
+            core::arch::asm!("isb", options(nostack, preserves_flags));
+        }
+    }
+}
+
 #[cfg(unix)]
 mod imp {
     use super::ExecMem;
@@ -270,10 +330,6 @@ mod imp {
     #[cfg(target_vendor = "apple")]
     unsafe extern "C" {
         fn sys_icache_invalidate(start: *mut c_void, len: usize);
-    }
-    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
-    unsafe extern "C" {
-        fn __clear_cache(start: *mut c_void, end: *mut c_void);
     }
 
     /// Apple Silicon only allows RWX anonymous memory mapped `MAP_JIT`; hardened-runtime
@@ -396,7 +452,7 @@ mod imp {
         }
         #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
         unsafe {
-            __clear_cache(start as *mut c_void, start.add(len) as *mut c_void);
+            super::cache_maintenance::flush(start, len);
         }
         let _ = (start, len);
     }
@@ -417,65 +473,8 @@ mod imp {
 
     pub unsafe fn set_write_protect(_protect: bool) {}
 
-    /// `CTR_EL0` fields (Arm ARM D23.2.34): the smallest data and instruction cache lines as log2
-    /// of 4-byte words, and IDC/DIC, which say the clean to the point of unification or the
-    /// instruction cache invalidation is not needed for instruction-to-data coherence.
     #[cfg(target_arch = "aarch64")]
-    const CTR_IMINLINE_MASK: u64 = 0xf;
-    #[cfg(target_arch = "aarch64")]
-    const CTR_DMINLINE_SHIFT: u32 = 16;
-    #[cfg(target_arch = "aarch64")]
-    const CTR_DMINLINE_MASK: u64 = 0xf;
-    #[cfg(target_arch = "aarch64")]
-    const CTR_IDC: u64 = 1 << 28;
-    #[cfg(target_arch = "aarch64")]
-    const CTR_DIC: u64 = 1 << 29;
-    #[cfg(target_arch = "aarch64")]
-    const CTR_LINE_UNIT_BYTES: usize = 4;
-
-    /// What `__clear_cache` does on Linux, which a freestanding build has no libc for: clean the
-    /// data cache to the point of unification, then invalidate the instruction cache, by line
-    /// over `start..start + len` (Arm ARM B2.4.4, "Concurrent modification and execution of
-    /// instructions"). The trailing `isb` only covers this core; others take
-    /// `instruction_barrier` before running code they did not write.
-    #[cfg(target_arch = "aarch64")]
-    pub unsafe fn flush(start: *mut u8, len: usize) {
-        let ctr: u64;
-        unsafe {
-            core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
-        }
-        let start = start as usize;
-        let end = start + len;
-        if ctr & CTR_IDC == 0 {
-            let line = CTR_LINE_UNIT_BYTES << ((ctr >> CTR_DMINLINE_SHIFT) & CTR_DMINLINE_MASK);
-            let mut address = start & !(line - 1);
-            while address < end {
-                unsafe {
-                    core::arch::asm!("dc cvau, {}", in(reg) address, options(nostack, preserves_flags));
-                }
-                address += line;
-            }
-        }
-        unsafe {
-            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
-        }
-        if ctr & CTR_DIC == 0 {
-            let line = CTR_LINE_UNIT_BYTES << (ctr & CTR_IMINLINE_MASK);
-            let mut address = start & !(line - 1);
-            while address < end {
-                unsafe {
-                    core::arch::asm!("ic ivau, {}", in(reg) address, options(nostack, preserves_flags));
-                }
-                address += line;
-            }
-            unsafe {
-                core::arch::asm!("dsb ish", options(nostack, preserves_flags));
-            }
-        }
-        unsafe {
-            core::arch::asm!("isb", options(nostack, preserves_flags));
-        }
-    }
+    pub use super::cache_maintenance::flush;
 
     /// x86 instruction fetch is coherent with stores.
     #[cfg(not(target_arch = "aarch64"))]
