@@ -27,6 +27,11 @@ OVERRIDE_RFLAGS = 16
 OVERRIDE_MXCSR = 17
 OVERRIDE_FCW = 18
 OVERRIDE_MODE = 19
+# Labels only the replay reads: a general register whose value is undefined, and which of its bits.
+OVERRIDE_UNDEFINED_REGISTER = 40
+OVERRIDE_UNDEFINED_BITS = 41
+# And the registers, a bit each, that another processor may leave differently.
+OVERRIDE_PROCESSOR_REGISTERS = 42
 MODE_USER64 = 1
 MODE_COMPAT32 = 2
 
