@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use super::errno::Errno;
@@ -44,6 +44,7 @@ pub(crate) fn elf_program(code: &[u8], bss: u64) -> Vec<u8> {
 struct MemoryFile {
     contents: Contents,
     stream: bool,
+    write_error: Option<Errno>,
 }
 
 impl HostFile for MemoryFile {
@@ -51,6 +52,9 @@ impl HostFile for MemoryFile {
         Ok(0)
     }
     fn write(&self, bytes: &[u8]) -> Result<usize, Errno> {
+        if let Some(errno) = self.write_error {
+            return Err(errno);
+        }
         self.contents.lock().unwrap().extend_from_slice(bytes);
         Ok(bytes.len())
     }
@@ -99,6 +103,10 @@ pub(crate) struct MemoryHost {
     sockets: Arc<Mutex<Vec<Vec<u8>>>>,
     /// What went to descriptors 1 and 2.
     pub output: Contents,
+    /// What writing there fails with.
+    pub output_error: Arc<Mutex<Option<Errno>>>,
+    /// What each `take_signal` returns; they come about once per turn.
+    pub signals: Arc<Mutex<VecDeque<Option<u8>>>>,
     pub log: Arc<Mutex<Vec<String>>>,
     slept_ns: Arc<Mutex<u64>>,
     network: MemoryNetwork,
@@ -111,6 +119,8 @@ impl Default for MemoryHost {
             files: Default::default(),
             sockets: Default::default(),
             output: Default::default(),
+            output_error: Default::default(),
+            signals: Default::default(),
             log: Default::default(),
             slept_ns: Default::default(),
             network: Default::default(),
@@ -146,6 +156,7 @@ impl UserHost for MemoryHost {
         Some(Box::new(MemoryFile {
             contents: self.output.clone(),
             stream: true,
+            write_error: *self.output_error.lock().unwrap(),
         }))
     }
     fn open(&mut self, path: &[u8], options: &OpenOptions) -> Result<Box<dyn HostFile>, Errno> {
@@ -162,6 +173,7 @@ impl UserHost for MemoryHost {
         Ok(Box::new(MemoryFile {
             contents,
             stream: false,
+            write_error: None,
         }))
     }
     fn metadata(&mut self, path: &[u8], _follow: bool) -> Result<Metadata, Errno> {
@@ -198,6 +210,9 @@ impl UserHost for MemoryHost {
     }
     fn wait(&mut self, _requests: &[PollRequest], timeout_ns: Option<u64>) {
         *self.slept_ns.lock().unwrap() += timeout_ns.unwrap_or(0);
+    }
+    fn take_signal(&mut self) -> Option<u8> {
+        self.signals.lock().unwrap().pop_front().flatten()
     }
     fn log(&mut self, message: &str) {
         self.log.lock().unwrap().push(message.into());

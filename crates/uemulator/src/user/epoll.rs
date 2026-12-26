@@ -245,15 +245,18 @@ impl Epoll {
     }
 }
 
+/// /dev/null, /dev/zero and /dev/full, by Linux's numbers.
+const DEVICES_WITHOUT_POLL: [u64; 3] = [0x103, 0x105, 0x107];
+
 /// Whether epoll takes a file: not the ones that never have to wait.
 pub(crate) fn can_be_polled(file: &OpenFile) -> bool {
-    !matches!(
-        file.object.metadata(),
-        Ok(Metadata {
-            kind: FileKind::Regular | FileKind::Directory,
-            ..
+    file.object
+        .metadata()
+        .is_ok_and(|metadata| match metadata.kind {
+            FileKind::Regular | FileKind::Directory => false,
+            FileKind::CharacterDevice => !DEVICES_WITHOUT_POLL.contains(&metadata.special_device),
+            _ => true,
         })
-    )
 }
 
 impl FileObject for Epoll {

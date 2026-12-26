@@ -33,7 +33,7 @@ pub(crate) struct Countdown {
 
 impl Countdown {
     /// How often it has run out by `now`; moves on past `now`.
-    fn expire(&mut self, now: u64) -> u64 {
+    pub fn expire(&mut self, now: u64) -> u64 {
         let Some(deadline) = self.deadline_ns.filter(|&deadline| deadline <= now) else {
             return 0;
         };
@@ -130,26 +130,12 @@ fn past_cpu_ns(process: &Process, tasks: &BTreeMap<TaskId, Box<Task>>) -> u64 {
 }
 
 impl Kernel {
-    /// Time the running task has run.
-    pub(crate) fn task_cpu_ns(&self, task: &Task) -> u64 {
-        task.usage.cpu_ns + self.now_ns().saturating_sub(self.turn_started_ns)
-    }
-
-    /// Time the running task's process has run.
-    pub(crate) fn process_cpu_ns(&self, task: &Task) -> u64 {
-        let others = self
-            .processes
-            .get(&task.process)
-            .map_or(0, |process| past_cpu_ns(process, &self.tasks));
-        others + self.task_cpu_ns(task)
-    }
-
     /// Reads the clock of one of the running task's timers.
     pub(super) fn timer_now_ns(&self, task: &Task, clock: TimerClock) -> u64 {
         match clock {
             TimerClock::Monotonic => self.now_ns(),
-            TimerClock::Process => self.process_cpu_ns(task),
-            TimerClock::Task(id) if id == task.id => self.task_cpu_ns(task),
+            TimerClock::Process => self.process_usage(task).cpu_ns,
+            TimerClock::Task(id) if id == task.id => self.task_usage(task).cpu_ns,
             TimerClock::Task(id) => self.tasks.get(&id).map_or(0, |task| task.usage.cpu_ns),
         }
     }

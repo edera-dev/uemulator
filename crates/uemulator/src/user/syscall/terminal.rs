@@ -240,6 +240,10 @@ impl Kernel {
         argument: u64,
     ) -> SyscallResult {
         let file = self.file(task, fd)?;
+        let slave = file.object_as::<PtySlave>();
+        if slave.is_some_and(PtySlave::has_hung_up) {
+            return Err(Errno::EIO.into());
+        }
         match request as u32 {
             FIOCLEX | FIONCLEX => {
                 let mut files = task.files.lock().unwrap();
@@ -453,20 +457,23 @@ impl Kernel {
     }
 
     /// What a read that found nothing makes of VMIN 0 in raw mode: it returns 0 bytes, with VTIME
-    /// after that long. EAGAIN otherwise.
+    /// after that long. EAGAIN otherwise. A nonblocking read does not wait for VMIN bytes.
     pub(super) fn read_raw_terminal(
         &mut self,
         task: &mut Task,
         file: &Arc<OpenFile>,
+        buffer: &mut [u8],
     ) -> Result<Result<usize, Errno>, SyscallEnd> {
+        if file.is_nonblocking() {
+            return Ok(file
+                .object_as::<PtySlave>()
+                .map_or(Err(Errno::EAGAIN), |slave| slave.read_early(buffer)));
+        }
         let terminal = file.object.terminal();
         let Some(attributes) = terminal.and_then(|terminal| terminal.attributes().ok()) else {
             return Ok(Err(Errno::EAGAIN));
         };
-        if attributes.local & ICANON != 0
-            || attributes.characters[VMIN] != 0
-            || file.is_nonblocking()
-        {
+        if attributes.local & ICANON != 0 || attributes.characters[VMIN] != 0 {
             return Ok(Err(Errno::EAGAIN));
         }
         let time = attributes.characters[VTIME] as u64 * NS_PER_DECISECOND;

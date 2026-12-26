@@ -56,8 +56,7 @@ impl Pipe {
     /// The two ends of an anonymous pipe, the reading one first.
     pub fn pair(metadata: Metadata) -> (PipeEnd, PipeEnd) {
         let pipe = Pipe::new(metadata);
-        let (reader, mut writer) = (pipe.open(O_RDONLY), pipe.open(O_WRONLY));
-        writer.reader_openings = 0;
+        let (reader, writer) = (pipe.open(O_RDONLY), pipe.open(O_WRONLY));
         (reader, writer)
     }
 
@@ -70,8 +69,8 @@ impl Pipe {
             pipe: self.clone(),
             reads,
             writes,
-            reader_openings: state.reader_openings,
-            writer_openings: state.writer_openings,
+            reader_openings: (state.readers == 0).then_some(state.reader_openings),
+            writer_openings: (state.writers == 0).then_some(state.writer_openings),
         };
         state.readers += reads as usize;
         state.writers += writes as usize;
@@ -90,9 +89,9 @@ pub(crate) struct PipeEnd {
     pipe: Arc<Pipe>,
     reads: bool,
     writes: bool,
-    /// The pipe's counts just before this end was opened.
-    reader_openings: u64,
-    writer_openings: u64,
+    /// The pipe's counts just before this end was opened, of a side that had nobody then.
+    reader_openings: Option<u64>,
+    writer_openings: Option<u64>,
 }
 
 impl PipeEnd {
@@ -100,8 +99,16 @@ impl PipeEnd {
     /// waits for.
     pub fn has_met_peer(&self) -> bool {
         let state = self.pipe.state.lock().unwrap();
-        (state.readers > 0 || state.reader_openings != self.reader_openings)
-            && (state.writers > 0 || state.writer_openings != self.writer_openings)
+        (state.readers > 0 || self.has_met_reader(&state))
+            && (state.writers > 0 || self.has_met_writer(&state))
+    }
+
+    fn has_met_reader(&self, state: &PipeState) -> bool {
+        self.reader_openings != Some(state.reader_openings)
+    }
+
+    fn has_met_writer(&self, state: &PipeState) -> bool {
+        self.writer_openings != Some(state.writer_openings)
     }
 
     pub fn is_same_pipe(&self, other: &PipeEnd) -> bool {
@@ -224,7 +231,7 @@ impl FileObject for PipeEnd {
             }
             // Not on a FIFO that no writer has opened since this end was: its `open` may still wait,
             // and these end every wait.
-            if state.writers == 0 && state.writer_openings != self.writer_openings {
+            if state.writers == 0 && self.has_met_writer(&state) {
                 events = events | PollEvents::HUP;
             }
         }
@@ -232,7 +239,7 @@ impl FileObject for PipeEnd {
             if state.is_writable() {
                 events = events | PollEvents::OUT;
             }
-            if state.readers == 0 && state.reader_openings != self.reader_openings {
+            if state.readers == 0 && self.has_met_reader(&state) {
                 events = events | PollEvents::ERR;
             }
         }

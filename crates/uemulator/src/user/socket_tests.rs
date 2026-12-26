@@ -761,6 +761,7 @@ fn a_change_of_no_interest_does_not_lose_the_next_one() {
         deadline_ns: None,
     };
     let files = guest.task.files.clone();
+    guest.kernel.watch(guest.task.id, &wait);
     guest.kernel.put_to_sleep(guest.task, wait);
     let far = files.lock().unwrap().get(other as u32).unwrap();
     let queue = |events| {
