@@ -113,7 +113,7 @@ fn host_speed(speed: u32) -> libc::speed_t {
 }
 #[cfg(target_os = "linux")]
 fn speed_from_host(speed: libc::speed_t) -> u32 {
-    linux::coded_speed(speed as u32).unwrap_or(0)
+    linux::coded_speed(speed).unwrap_or(0)
 }
 #[cfg(not(target_os = "linux"))]
 fn host_speed(speed: u32) -> libc::speed_t {

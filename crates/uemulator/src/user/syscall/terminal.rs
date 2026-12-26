@@ -319,7 +319,7 @@ impl Kernel {
                 let size = terminal.window_size()?;
                 let mut bytes = [0; 8];
                 let fields = [size.rows, size.columns, size.width, size.height];
-                for (bytes, field) in bytes.chunks_exact_mut(2).zip(fields) {
+                for (bytes, field) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(fields) {
                     bytes.copy_from_slice(&field.to_le_bytes());
                 }
                 self.write(task, argument, &bytes)?;

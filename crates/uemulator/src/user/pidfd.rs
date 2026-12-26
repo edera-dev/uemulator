@@ -6,8 +6,6 @@ use super::errno::Errno;
 use super::file::FileObject;
 use super::host::{FileKind, Metadata, PollEvents};
 use super::task::TaskId;
-#[cfg(freestanding)]
-use crate::prelude::*;
 use crate::sync::Arc;
 
 pub(crate) struct ProcessFile {
