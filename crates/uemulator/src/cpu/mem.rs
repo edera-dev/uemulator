@@ -1233,7 +1233,13 @@ impl Cpu {
     /// The tag of the data entry for a translation of `page` that a walk just gave, whose rights
     /// are `walk_flags`, for accesses of `user` or supervisor privilege: `None` if even loads must
     /// walk, and with `TLB_TAG_READ_ONLY` if stores must. SMAP is the caller's to check.
-    pub(super) fn data_tag(&self, page: u64, page_pa: u64, walk_flags: TlbFlags, user: bool) -> Option<u64> {
+    pub(super) fn data_tag(
+        &self,
+        page: u64,
+        page_pa: u64,
+        walk_flags: TlbFlags,
+        user: bool,
+    ) -> Option<u64> {
         // The tags a protection key restricts stay out of the TLB, so those accesses walk and
         // meet the check; `set_pkru` flushes when PKRU changes. Write disable withholds the
         // write tag even from supervisor stores that a clear CR0.WP allows: a slow store,

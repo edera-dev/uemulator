@@ -1619,8 +1619,7 @@ impl Cpu {
         // Blocks of the other tier run on the other side of the VM's edge, which only
         // `step_block` crosses.
         #[cfg(host_mmu)]
-        let stays_in_tier =
-            (self.code_tag() ^ self.jit_code_tag) & modes::HOST_MMU_CODE_TAG == 0;
+        let stays_in_tier = (self.code_tag() ^ self.jit_code_tag) & modes::HOST_MMU_CODE_TAG == 0;
         #[cfg(not(host_mmu))]
         let stays_in_tier = true;
         let goes_on = self.uses_jit()

@@ -16,9 +16,9 @@ use super::blocks::{
     PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG, decode_block, jump_cache_hash,
 };
 use super::helpers;
-use super::persist::{self, PersistentCache};
 #[cfg(host_mmu)]
 use super::host_mmu::{self, FaultSite, HostMemory, HostMmu, biased, unbiased};
+use super::persist::{self, PersistentCache};
 use super::reloc::Reloc;
 use crate::cpu::Cpu;
 use crate::cpu::USER_CPL;
@@ -1067,8 +1067,7 @@ impl Jit {
         let state = shared.lock();
         // A segment fills upwards, so its blocks are in the order of their addresses.
         let blocks = &state.segment_blocks[segment];
-        let after =
-            blocks.partition_point(|&index| state.blocks[index as usize].link_addr <= pc);
+        let after = blocks.partition_point(|&index| state.blocks[index as usize].link_addr <= pc);
         let block = &state.blocks[blocks[after.checked_sub(1)?] as usize];
         let recovery = recovery_at(&block.fault_sites, pc - block.link_addr)?;
         Some(block.link_addr + recovery as u64)

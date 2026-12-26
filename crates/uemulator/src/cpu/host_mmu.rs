@@ -304,6 +304,12 @@ impl Cpu {
     /// Tells the VM where the memory is that direct code uses. Most of it never moves, but a
     /// `Cpu` may between runs.
     fn set_vm_regions(&mut self) -> bool {
+        // The generated code's `Cpu` is this one, wherever it is by now.
+        let cpu = (
+            HostMemory::Cpu,
+            core::ptr::from_ref(self) as u64,
+            size_of::<Cpu>() as u64,
+        );
         let (Some(jit), Some(vm)) = (&self.jit, &mut self.host_mmu) else {
             return false;
         };
@@ -319,11 +325,7 @@ impl Cpu {
             jump_cache,
             valid,
             returns,
-            (
-                HostMemory::Cpu,
-                &raw const self.gpr as u64,
-                size_of::<Cpu>() as u64,
-            ),
+            cpu,
         ];
         match vm.set_regions(&regions) {
             Ok(()) => true,

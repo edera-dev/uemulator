@@ -16,9 +16,7 @@ use crate::console::ConsoleHandle;
 use crate::cpu::Cpu;
 use crate::cpu::exception::Exception;
 use crate::dev::DevConfig;
-use crate::machine::{
-    ClockMode, EmulatedMachine, ExitReason, HostMmuMode, JitMode, MachineConfig,
-};
+use crate::machine::{ClockMode, EmulatedMachine, ExitReason, HostMmuMode, JitMode, MachineConfig};
 use crate::ram::GuestRam;
 
 pub(crate) const RAX: usize = 0;
