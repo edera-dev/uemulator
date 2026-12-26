@@ -60,6 +60,8 @@ The model covers the general-register instructions in 64-bit and 32-bit user cod
 | the vector, x87 and state categories | 11564 | 0 | 0 | 0 | 11564 | 0 |
 | all | 44360 | 20743 | 0 | 37 | 23210 | 370 |
 
+With `--fuel 300000`, which takes four minutes, 684 of the compiled programs run to their end and match, 651 reach an instruction the model does not have (nearly all of them vector ones), and 60 are longer still.
+
 A flag the manuals leave undefined is `none` in the model, not a value. 24 of the 37 unspecified cases are in the sweeps and 12 in `bits`, all scans of zero, whose destination the SDM long left undefined; the last is a call to a non-canonical address. Corrupting one byte of a record (a register, RFLAGS, MXCSR, rip, a memory run, a hash, the seed) made exactly that case fail or contradict its seed, each time.
 
 The first complete run had 19 failures, none of them a wrong expectation. Two were bugs of the model: a page fault in a repeated `cmps` or `scas` gives back the flags from before the instruction, and `int3` is a trap. The third is the processor's: **`call rax` to a non-canonical address raises #GP with rsp unchanged and the return address already written below it**, though the SDM's pseudocode has the check before the push (`faults/canonical_target_1`). AMD's processors complete the call and fault on the fetch. The model calls the case unspecified.
