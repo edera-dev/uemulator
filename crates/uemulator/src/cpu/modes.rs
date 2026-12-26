@@ -57,6 +57,12 @@ const GUARDED_FLOAT_CODE_TAG: u64 = 1 << 60;
 /// (`jit/host_mmu/`).
 #[cfg(host_mmu)]
 pub(crate) const HOST_MMU_CODE_TAG: u64 = 1 << 59;
+#[cfg(all(
+    not(host_mmu),
+    feature = "jit",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) const HOST_MMU_CODE_TAG: u64 = 0;
 /// What of MXCSR decides that: the six exception masks and AMD's MM (bit 17), which `ldmxcsr`
 /// faults on where the host is Intel's. Blocks without the tag run with `MXCSR_HOST_FLOAT` in
 /// these bits.

@@ -16,7 +16,7 @@ use super::{
     sys::CR4_SMAP,
 };
 #[cfg(host_mmu)]
-use crate::jit::host_mmu::{GUEST_LINEAR_LIMIT, HostMmu, Tables};
+use crate::jit::host_mmu::{GUEST_LINEAR_LIMIT, HostMemory, HostMmu};
 
 #[cfg(host_mmu)]
 const PAGE_BYTES: u64 = super::PAGE_SIZE;
@@ -29,6 +29,13 @@ const FAULT_AROUND_PAGES: u64 = 16;
 #[cfg(host_mmu)]
 const FAULT_AROUND_LARGE_PAGES: u64 = 512;
 
+/// Instructions between two event checks while direct code runs on the realtime clock, in place of
+/// `EVENT_INTERVAL` to `MAX_EVENT_INTERVAL`: each check is a VM exit, which at those would eat what
+/// the VM gains. It bounds how late the vCPU takes a timer, an IPI or another vCPU's request to
+/// stop: some 25 microseconds.
+#[cfg(host_mmu)]
+pub(super) const DIRECT_EVENT_INTERVAL: u64 = 65_536;
+
 /// What the guest's half of the VM's tables holds, besides the mappings.
 #[cfg(host_mmu)]
 #[derive(Clone, Copy)]
@@ -40,6 +47,8 @@ pub(crate) struct HostMmuView {
     /// Where pages of large leaves may be, like `Cpu::tlb_large_regions`, which forgets regions
     /// whose entries left the soft TLB while the VM's tables still hold them.
     large_regions: LargeRegions,
+    /// `Cpu::next_event` was set `DIRECT_EVENT_INTERVAL` ahead.
+    long_deadline: bool,
 }
 
 #[cfg(host_mmu)]
@@ -48,6 +57,7 @@ impl HostMmuView {
         user: false,
         needs_ac: false,
         large_regions: LargeRegions::EMPTY,
+        long_deadline: false,
     };
 }
 
@@ -59,10 +69,8 @@ impl Cpu {
         #[cfg(host_mmu)]
         if let Some(vm) = &mut self.host_mmu {
             vm.tables.clear_guest();
-            self.host_mmu_view = HostMmuView {
-                user: self.host_mmu_view.user,
-                ..HostMmuView::EMPTY
-            };
+            self.host_mmu_view.needs_ac = false;
+            self.host_mmu_view.large_regions = LargeRegions::EMPTY;
         }
     }
 
@@ -258,6 +266,10 @@ impl Cpu {
         if self.host_mmu.is_some() {
             return true;
         }
+        if self.host_mmu_policy.is_given_up() {
+            self.give_up_host_mmu("");
+            return false;
+        }
         match HostMmu::new() {
             Ok(vm) => {
                 self.host_mmu_view = HostMmuView::EMPTY;
@@ -269,6 +281,75 @@ impl Cpu {
                 false
             }
         }
+    }
+
+    /// For `step_block`, about to run code with code tag `tag`: makes the VM ready if that is
+    /// direct code. The tag to go on with, the soft tier's if there is no VM.
+    pub(crate) fn prepare_tier(&mut self, tag: u64) -> u64 {
+        if tag & HOST_MMU_CODE_TAG == 0 {
+            // What a run of the VM left of its long deadline is not for the soft tier.
+            if self.host_mmu_view.long_deadline {
+                self.host_mmu_view.long_deadline = false;
+                self.next_event = self.next_event.min(self.icount + super::EVENT_INTERVAL);
+            }
+            return tag;
+        }
+        if self.has_host_mmu() && self.set_vm_regions() {
+            tag
+        } else {
+            tag & !HOST_MMU_CODE_TAG
+        }
+    }
+
+    /// Tells the VM where the memory is that direct code uses. Most of it never moves, but a
+    /// `Cpu` may between runs.
+    fn set_vm_regions(&mut self) -> bool {
+        let (Some(jit), Some(vm)) = (&self.jit, &mut self.host_mmu) else {
+            return false;
+        };
+        let [code, jump_cache, valid, returns] = jit.vm_regions();
+        let regions = [
+            (HostMemory::Ram, self.ram_base, self.ram.len() as u64),
+            (
+                HostMemory::Tlb,
+                self.tlb.as_ptr() as u64,
+                size_of_val(&self.tlb[..]) as u64,
+            ),
+            code,
+            jump_cache,
+            valid,
+            returns,
+            (
+                HostMemory::Cpu,
+                &raw const self.gpr as u64,
+                size_of::<Cpu>() as u64,
+            ),
+        ];
+        match vm.set_regions(&regions) {
+            Ok(()) => true,
+            Err(why) => {
+                self.give_up_host_mmu(&why.0);
+                false
+            }
+        }
+    }
+
+    /// Whether the event deadline may be `DIRECT_EVENT_INTERVAL` away, asked as it is set.
+    pub(super) fn takes_long_deadline(&mut self) -> bool {
+        let long = self.wall_clock.is_some() && self.host_mmu_code_tag() != 0;
+        self.host_mmu_view.long_deadline = long;
+        long
+    }
+
+    /// After a run of the VM that began at `icount` in the address space `cr3`.
+    pub(crate) fn count_direct_run(&mut self, cr3: u64, icount: u64) {
+        let Some(vm) = &mut self.host_mmu else {
+            return;
+        };
+        let counts = vm.take_counts();
+        let instructions = self.icount.wrapping_sub(icount);
+        self.host_mmu_policy
+            .ran(cr3, self.icount, instructions, counts);
     }
 
     /// Goes on without the VM for the rest of the run.
@@ -286,11 +367,6 @@ impl Cpu {
     /// Drops the VM, on the thread that made it: the vCPU may go on on another one.
     pub(crate) fn release_host_mmu(&mut self) {
         self.host_mmu = None;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn host_mmu_tables(&mut self) -> Option<&mut Tables> {
-        self.host_mmu.as_mut().map(|vm| &mut vm.tables)
     }
 }
 

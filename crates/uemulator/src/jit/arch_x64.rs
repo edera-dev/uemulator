@@ -22,6 +22,9 @@ use core::mem::{offset_of, size_of};
 /// Entry/exit stubs placed at the start of the code buffer, shared by all blocks.
 pub(crate) struct Prologue {
     pub code: Vec<u8>,
+    /// Of the direct prologue's stubs, as offsets into `code`, in increasing order.
+    #[cfg(host_mmu)]
+    pub fault_sites: Vec<super::host_mmu::FaultSite>,
     /// Absolute address of the success exit (rax already holds the exit code).
     pub exit_ok: u64,
     /// Absolute address of the failure exit (rax = helper status, rcx = failing instruction index).
@@ -121,6 +124,8 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     a.finish();
     Prologue {
         code: a.code,
+        #[cfg(host_mmu)]
+        fault_sites: Vec::new(),
         exit_ok,
         exit_fail,
         chain,
@@ -589,6 +594,19 @@ fn count_transition(a: &mut Asm, kind: Transition) {
     if let Some(offset) = transitions::counter_offset(kind) {
         a.inc_m64(mem(CPU, offset as i32));
     }
+}
+
+/// The direct tier's `prologue`, for the same `base` (a host address, not biased): the trampoline
+/// for `HostMmu::run` first, then stubs of its own.
+#[cfg(host_mmu)]
+pub(crate) fn direct_prologue(base: u64) -> Prologue {
+    prologue(base)
+}
+
+/// `addrs` for a `direct_prologue`: what makes `compile_block` generate direct code.
+#[cfg(host_mmu)]
+pub(crate) fn direct_addrs(prologue: &Prologue, chaining: bool) -> Addrs {
+    addrs(prologue, chaining)
 }
 
 pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {

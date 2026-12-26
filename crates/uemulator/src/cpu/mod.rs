@@ -1266,6 +1266,10 @@ impl Cpu {
         cpu.halted = true;
         cpu.wait_for_sipi = true;
         cpu.attach_debugger(bsp.debugger.clone());
+        #[cfg(host_mmu)]
+        {
+            cpu.host_mmu_policy = bsp.host_mmu_policy.sibling();
+        }
         cpu
     }
 
@@ -1714,6 +1718,11 @@ impl Cpu {
             // The device thread ticks the devices, all but this vCPU's local APIC timer, and
             // `thread_attention` notices the machine ending at every block boundary.
             self.fire_own_timer();
+            #[cfg(host_mmu)]
+            if self.takes_long_deadline() {
+                self.next_event = self.icount + host_mmu::DIRECT_EVENT_INTERVAL;
+                return None;
+            }
             self.next_event = self.icount + EVENT_INTERVAL;
             return None;
         }
@@ -1725,6 +1734,10 @@ impl Cpu {
                 self.next_device_tick_ns = now + MIN_DEVICE_TICK_NS;
             }
             interval = self.instructions_until_tick(now);
+            #[cfg(host_mmu)]
+            if self.takes_long_deadline() {
+                interval = host_mmu::DIRECT_EVENT_INTERVAL;
+            }
             if !tick_is_due {
                 self.next_event = self.icount + interval;
                 return None;

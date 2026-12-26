@@ -26,8 +26,10 @@ use kvm as platform;
 #[cfg(windows)]
 use whp as platform;
 
-pub(crate) use monitor::{VcpuState, emit_call};
-pub(crate) use policy::Policy;
+pub(crate) use monitor::VcpuState;
+#[cfg(target_arch = "aarch64")]
+pub(crate) use monitor::emit_call;
+pub(crate) use policy::{MachineStatus, Policy};
 pub(crate) use tables::Tables;
 
 /// What `biased` flips in a host address: every bit above the canonical half's own, and on arm64

@@ -36,6 +36,9 @@ pub(crate) use super::emit::{Addrs, Scratch};
 /// every block reaches with a direct branch. See the module docs of `emit.rs`.
 pub(crate) struct Prologue {
     pub code: Vec<u8>,
+    /// Of the direct prologue's stubs, as offsets into `code`, in increasing order.
+    #[cfg(host_mmu)]
+    pub fault_sites: Vec<super::host_mmu::FaultSite>,
     addrs: Addrs,
 }
 
@@ -386,6 +389,8 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     asm.finish();
     Prologue {
         code: bytes(&asm.code).to_vec(),
+        #[cfg(host_mmu)]
+        fault_sites: Vec::new(),
         addrs,
     }
 }
@@ -1401,6 +1406,19 @@ fn cross_page_check(asm: &mut Asm) -> u64 {
 
 /// The addresses blocks are compiled against. Without `chaining` the chain address is 0 and
 /// every control transfer returns to the run loop.
+/// The direct tier's `prologue`, for the same `base` (a host address, not biased): the trampoline
+/// for `HostMmu::run` first, then stubs of its own.
+#[cfg(host_mmu)]
+pub(crate) fn direct_prologue(base: u64) -> Prologue {
+    prologue(base)
+}
+
+/// `addrs` for a `direct_prologue`: what makes `compile_block` generate direct code.
+#[cfg(host_mmu)]
+pub(crate) fn direct_addrs(prologue: &Prologue, chaining: bool) -> Addrs {
+    addrs(prologue, chaining)
+}
+
 pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
     let mut addrs = prologue.addrs.clone();
     if !chaining {
