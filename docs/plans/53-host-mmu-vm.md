@@ -20,7 +20,7 @@ Leaving the VM costs microseconds where a helper call costs nanoseconds, so dire
 
 ## Address space inside the VM
 
-Guest linear addresses below 2^47 (user addresses) are themselves. The library's own memory (the code buffer, `Cpu`, the TLB, the jump cache, the block validity table, the return rings, the mailbox) appears at `host address | HOST_BIAS`, in the upper half. So generated code must not let a guest address reach the upper half:
+Guest linear addresses below 2^47 (user addresses) are themselves. The library's own memory (the code buffer, `Cpu`, the TLB, the jump cache, the block validity table, the return rings, the mailbox) appears at `biased(host address)`, in the upper half: an exclusive or with `HOST_BIAS`, not an or (arm64 host addresses reach 2^48, whose end must not become the end of the half). So generated code must not let a guest address reach the upper half:
 
 > Every guest access is preceded by a check that bit 63 of its address is clear, and otherwise takes its slow path.
 

@@ -568,6 +568,9 @@ impl Cpu {
                 }
             }
         };
+        // A hypervisor may tie a vCPU to its thread, which ends here.
+        #[cfg(host_mmu)]
+        self.release_host_mmu();
         link.cpu.store(core::ptr::null_mut(), Ordering::SeqCst);
         links.leave_running();
         links.request_exit(reason.clone());
