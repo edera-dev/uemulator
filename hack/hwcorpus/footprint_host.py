@@ -48,10 +48,10 @@ MAGIC = b"HWF1"
 def supported(forms):
     """The forms without those naming an instruction this processor lacks, which would record a #UD
     that says nothing about it. The surveyed opcode space has only what the processor has."""
-    movdir64b = bytes((0x66, 0x0F, 0x38, 0xF8))
+    movdir64b = bytes((0x66, 0x0F, 0x38, 0xF8, 0x03))
     forms = list(forms)
-    needing = [form for form in forms if form.code.startswith(movdir64b)]
-    if needing and probe([movdir64b + b"\x03"], MODE_USER64)[0][1] == INVALID_OPCODE:
+    needing = [form for form in forms if form.source.startswith("movdir64b")]
+    if needing and probe([movdir64b], MODE_USER64)[0][1] == INVALID_OPCODE:
         print(f"skipped {len(needing)} forms this processor does not have")
         return [form for form in forms if form not in needing]
     return forms
