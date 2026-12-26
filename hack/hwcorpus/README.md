@@ -29,6 +29,11 @@ same cases; only the expected records could differ, where the vendors do.
 - `hunt.py`: records and replays any number of fresh cases without keeping them:
 
       python3 hack/hwcorpus/hunt.py sweep64 --seed 7 --repeats 20
+
+- `smc_categories.py`: self-modifying code and bytes that decode two ways (`hunt.py smc`).
+- `litmus.py`: litmus tests of the memory ordering, on several processors at once. The tests are in
+  `litmus_tests.py`, the x86-TSO model that says what they allow in `litmus_tso.py`, and
+  `litmus_runner.c` with `litmus_driver.S` runs them. Not part of `gen.py`.
 - `runner.c`, `enter.S`: run a case natively and print its record. `runner --derive-hash` prints
   the hash `state_derivation_matches_the_recorder` checks, which pins the state derivation the
   Rust side duplicates.
