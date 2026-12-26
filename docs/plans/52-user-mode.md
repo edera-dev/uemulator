@@ -28,6 +28,7 @@ How it runs:
 - `Kernel::run` (`user/kernel.rs`) takes tasks in turn on one vCPU: `Context` holds a task's registers, CR3 picks its memory. Guest threads on several host threads are a later step.
 - **A system call that has to sleep returns `SyscallEnd::Sleep` and is executed again when it wakes**, from the start, with `Task::resumed` saying why. It must have had no effect before it sleeps. Nothing else blocks: when no task can run, `UserHost::wait` does.
 - `UserHost` and `HostFile` (`user/host.rs`) are what the embedder provides, in Linux's terms (error numbers, poll bits) but with no numbers that differ between hosts. `FileObject` (`user/file.rs`) is anything a descriptor leads to.
+- **Signals** (`signal.rs`, `signal_frame.rs`, `timer.rs`, `signalfd.rs`). One queue per process, whose entries may name a task, so that sending needs nothing of the task that is running. A task takes its signals at the start of a turn, after a system call and after a fault, never inside a block; a loop without system calls gets them at the end of its turn. A signal for a sleeper resumes it with `Resumed::Signal`: the call runs once more, and only if it would sleep again does it end with EINTR, or start over after the handler (SA_RESTART). Calls that sleep under another mask (`ppoll`) set it with `Kernel::set_temporary_mask`. Host signals come through `UserHost::take_signal`, and a program killed by one makes the CLI exit with 128 plus its number.
 
 ## What the spike showed
 

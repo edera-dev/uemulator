@@ -618,14 +618,12 @@ impl Kernel {
             // Only `sigqueue` promises to deliver every one.
             return queued;
         }
-        let takes = |task: &&Box<Task>| {
-            task.signals.awaited.contains(number) || !task.blocked_signals.contains(number)
-        };
-        let taker = candidates
-            .iter()
-            .filter_map(|task| self.tasks.get(task))
-            .find(takes)
-            .map(|task| (task.id, task.signals.awaited.contains(number)));
+        let taker = candidates.iter().find_map(|id| {
+            let task = self.tasks.get(id)?;
+            let is_awaited = task.signals.awaited.contains(number);
+            let takes = is_awaited || !task.blocked_signals.contains(number);
+            takes.then_some((task.id, is_awaited))
+        });
         if let Some((task, is_awaited)) = taker {
             // Does nothing to one that is not asleep: it looks before it runs.
             self.resume(

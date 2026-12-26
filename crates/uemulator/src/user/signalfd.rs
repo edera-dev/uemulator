@@ -31,7 +31,7 @@ impl FileObject for SignalFile {
         let mask = *self.mask.lock().unwrap();
         let mut pending = self.pending.lock().unwrap();
         let mut count = 0;
-        for record in buffer.chunks_exact_mut(RECORD_BYTES) {
+        for record in buffer.as_chunks_mut::<RECORD_BYTES>().0 {
             let Some(info) = pending.take(None, mask) else {
                 break;
             };
