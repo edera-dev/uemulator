@@ -211,10 +211,10 @@ fn guest_fields(state: &crate::jit::host_mmu::VcpuState) -> Vec<(u32, u64)> {
     fields
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub(super) use vcpu::{Vcpu, address_bits};
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 mod vcpu {
     use core::ffi::c_void;
 
@@ -454,7 +454,7 @@ mod vcpu {
                 // SAFETY: the vCPU is this thread's (`Platform::run`).
                 let result = unsafe { hv_vcpu_run(self.id) };
                 if result != ffi::HV_SUCCESS {
-                    let error = self.read(INSTRUCTION_ERROR).map_or(0, |error| error);
+                    let error = self.read(INSTRUCTION_ERROR).unwrap_or(0);
                     return check(result, &format!("hv_vcpu_run (VMX error {error})"));
                 }
                 let reason = self.read(EXIT_REASON)? as u32;

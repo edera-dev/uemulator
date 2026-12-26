@@ -6,13 +6,22 @@
 //! What asks nothing of macOS is also built for the tests of other hosts.
 
 #[cfg(any(target_arch = "aarch64", test))]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 mod a64;
 #[cfg(target_os = "macos")]
 mod ffi;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod memory;
 #[cfg(target_os = "macos")]
 mod process;
 #[cfg(any(target_arch = "x86_64", test))]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "x86_64")),
+    allow(dead_code)
+)]
 mod x64;
 
 #[cfg(target_os = "macos")]

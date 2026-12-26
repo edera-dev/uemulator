@@ -96,16 +96,15 @@ impl Asids {
         Some(free)
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn give_back(&mut self, asid: u8) {
         self.used[usize::from(asid)] = false;
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(super) use vcpu::Vcpu;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod vcpu {
     use core::ffi::c_void;
     use core::ptr::NonNull;
