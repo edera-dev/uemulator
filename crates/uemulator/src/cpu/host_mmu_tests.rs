@@ -7,6 +7,7 @@ use super::*;
 use crate::cpu::flags::AC;
 use crate::cpu::sys::{CR4_PKE, CR4_SMAP};
 use crate::cpu::test_support::*;
+use crate::jit::host_mmu::HostMmu;
 use crate::testkit::{HLT, Harness, SCRATCH};
 
 const VA: u64 = 0x0000_7f12_3456_0000;
