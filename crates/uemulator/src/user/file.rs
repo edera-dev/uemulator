@@ -5,6 +5,7 @@ use core::any::Any;
 
 use super::errno::Errno;
 use super::host::{HostFile, HostToken, Metadata, PollEvents, PollRequest, Terminal};
+use super::signalfd::SignalFile;
 use super::wait_queue::{Changes, WaitQueue, Watcher};
 #[cfg(freestanding)]
 use crate::prelude::*;
@@ -86,6 +87,14 @@ pub(crate) trait FileObject: Send + Sync {
     }
     /// For the calls that only one kind of object has.
     fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
+    /// The process it stands for, if it is a PID file descriptor.
+    fn process(&self) -> Option<u32> {
+        None
+    }
+    /// Itself, if it is a `signalfd`, which can be given another mask.
+    fn signal_file(&self) -> Option<&SignalFile> {
         None
     }
 }

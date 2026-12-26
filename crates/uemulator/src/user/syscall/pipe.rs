@@ -1,7 +1,7 @@
 //! Pipes and FIFOs, moving data between them and files, and the writing half of `write`.
 
 use super::file::{MAX_TRANSFER, or_wait};
-use super::{SyscallEnd, SyscallResult};
+use super::{SyscallEnd, SyscallResult, number};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::sync::Arc;
@@ -72,8 +72,8 @@ impl Kernel {
             device: PIPE_DEVICE,
             inode: self.pipes.next_inode(),
             links: 1,
-            user: crate::user::exec::USER_ID,
-            group: crate::user::exec::GROUP_ID,
+            user: task.credentials.user.effective,
+            group: task.credentials.group.effective,
             accessed_ns: now,
             modified_ns: now,
             changed_ns: now,
@@ -183,6 +183,7 @@ impl Kernel {
         /// Linux's MAX_RW_COUNT.
         const LONGEST: u64 = 0x7fff_f000;
         let file = self.file(task, fd)?;
+        self.check_foreground(task, &file, true)?;
         let total = vectors
             .iter()
             .fold(0, |sum: u64, &(_, size)| sum.saturating_add(size))
@@ -204,8 +205,12 @@ impl Kernel {
                     task.transferred = moved;
                     return Err(SyscallEnd::Sleep(wait));
                 }
-                // TODO(signals): SIGPIPE with EPIPE, also when some bytes went before.
-                Err(_) if moved > 0 => return Ok(moved),
+                Err(end) if moved > 0 => {
+                    if matches!(end, SyscallEnd::Error(Errno::EPIPE)) {
+                        self.raise_broken_pipe(task, number::WRITE);
+                    }
+                    return Ok(moved);
+                }
                 Err(end) => return Err(end),
             }
         }

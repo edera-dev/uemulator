@@ -64,6 +64,7 @@ impl Kernel {
         at: u64,
         size: u64,
     ) -> SyscallResult {
+        self.check_foreground(task, file, false)?;
         let mut buffer = vec![0; size.min(MAX_TRANSFER) as usize];
         let result = match file.read(&mut buffer) {
             Err(Errno::EAGAIN) => self.read_raw_terminal(task, file, &mut buffer)?,

@@ -3,8 +3,9 @@
 
 use super::decode::Insn;
 
-use super::sys::{CR4_FSGSBASE, CR4_OSFXSR, CR4_OSXMMEXCPT, CR4_OSXSAVE};
-use super::{Cpu, ExecResult, PAGE_SHIFT};
+use super::sys::{CR4_FSGSBASE, CR4_OSFXSR, CR4_OSXMMEXCPT, CR4_OSXSAVE, RAX, RDX};
+use super::xsave::enabled_area_size;
+use super::{Cpu, ExecResult, FCW_RESET, MXCSR_RESET, PAGE_SHIFT};
 
 const EFER_SCE: u64 = 1 << 0;
 const EFER_NXE: u64 = 1 << 11;
@@ -42,7 +43,10 @@ impl Cpu {
         }
     }
 
-    pub(crate) fn begin_quantum(&mut self, instructions: u64) {
+    /// With `others_wait`, `pause` ends the quantum: whoever a spinning task waits for has to run.
+    pub(crate) fn begin_quantum(&mut self, instructions: u64, others_wait: bool) {
+        self.multi = others_wait;
+        self.pause_resume_event = 0;
         self.next_event = self.icount + instructions;
     }
 
@@ -55,5 +59,48 @@ impl Cpu {
             self.dispatch_step()?;
         }
         Ok(())
+    }
+
+    /// Size of the XSAVE image of everything `enter_hosted_user_mode` enabled.
+    pub(crate) fn extended_state_bytes(&self) -> u64 {
+        enabled_area_size(self.xcr0) as u64
+    }
+
+    /// Writes the XSAVE image to `address`, whose header must be zeroed.
+    pub(crate) fn save_extended_state(&mut self, address: u64) -> ExecResult<()> {
+        self.with_requested_components(u64::MAX, |cpu| cpu.xsave(address))
+    }
+
+    /// Loads `components` from the XSAVE image at `address`, and leaves the others.
+    pub(crate) fn load_extended_state(&mut self, address: u64, components: u64) -> ExecResult<()> {
+        self.with_requested_components(components, |cpu| cpu.xrstor(address))
+    }
+
+    /// The instructions take their component bitmap from EDX:EAX.
+    fn with_requested_components(
+        &mut self,
+        components: u64,
+        instruction: impl FnOnce(&mut Self) -> ExecResult<()>,
+    ) -> ExecResult<()> {
+        let kept = (self.gpr[RAX], self.gpr[RDX]);
+        self.gpr[RAX] = components as u32 as u64;
+        self.gpr[RDX] = components >> 32;
+        let result = instruction(self);
+        (self.gpr[RAX], self.gpr[RDX]) = kept;
+        result
+    }
+
+    /// x87 and vector state as a new program has it.
+    pub(crate) fn reset_extended_state(&mut self) {
+        self.fcw = FCW_RESET;
+        self.fsw = 0;
+        self.ftw = 0;
+        self.st = Default::default();
+        self.mxcsr = MXCSR_RESET;
+        self.xmm = Default::default();
+        self.ymm_hi = Default::default();
+        self.zmm_hi = Default::default();
+        self.zmm_extra = Default::default();
+        self.opmask = Default::default();
     }
 }

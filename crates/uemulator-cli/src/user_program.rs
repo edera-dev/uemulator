@@ -34,11 +34,7 @@ pub struct ProgramArgs {
 pub fn run(args: ProgramArgs) -> Result<u8, Box<dyn std::error::Error>> {
     let host = StdHost::new(args.root.clone(), args.debug)?;
     let directory = host.working_directory();
-    let path = if args.program.starts_with('/') {
-        args.program.clone().into_bytes()
-    } else {
-        [directory.as_slice(), b"/", args.program.as_bytes()].concat()
-    };
+    let path = args.program.clone().into_bytes();
     let mut arguments = vec![args.program.into_bytes()];
     arguments.extend(args.arguments.into_iter().map(String::into_bytes));
     let environment = std::env::vars_os()

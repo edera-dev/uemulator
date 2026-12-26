@@ -6,6 +6,10 @@ use crate::cpu::{Cpu, SEG_FS, SEG_GS, Seg};
 const MXCSR_RESET: u32 = 0x1f80;
 /// What Linux starts a program with: every x87 exception masked, extended precision.
 const FCW_LINUX: u16 = 0x37f;
+const RAX: usize = 0;
+const RCX: usize = 1;
+const R11: usize = 11;
+pub(crate) const SYSCALL_INSTRUCTION: [u8; 2] = [0x0f, 0x05];
 const EFLAGS_RESET: u64 = 0x202;
 
 /// Everything of `Cpu` that belongs to the program.
@@ -52,6 +56,14 @@ impl Default for Context {
 }
 
 impl Context {
+    /// Puts it behind the `syscall` it is at, as if the call had returned `value`.
+    pub fn finish_call(&mut self, value: u64) {
+        self.rip = self.rip.wrapping_add(SYSCALL_INSTRUCTION.len() as u64);
+        self.gpr[RAX] = value;
+        self.gpr[RCX] = self.rip;
+        self.gpr[R11] = self.eflags;
+    }
+
     pub fn save(cpu: &Cpu) -> Context {
         Context {
             gpr: cpu.gpr,

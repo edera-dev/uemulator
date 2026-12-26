@@ -8,34 +8,35 @@ use crate::user::host::ClockKind;
 use crate::user::kernel::Kernel;
 use crate::user::task::{Resumed, Task, Wait};
 
-const NS_PER_SECOND: u64 = 1_000_000_000;
-const NS_PER_MICROSECOND: u64 = 1000;
+pub(super) const NS_PER_SECOND: u64 = 1_000_000_000;
+pub(super) const NS_PER_MICROSECOND: u64 = 1000;
 const CLOCK_REALTIME: u64 = 0;
 const CLOCK_MONOTONIC: u64 = 1;
-const CLOCK_PROCESS_CPUTIME: u64 = 2;
-const CLOCK_THREAD_CPUTIME: u64 = 3;
+pub(super) const CLOCK_PROCESS_CPUTIME: u64 = 2;
+pub(super) const CLOCK_THREAD_CPUTIME: u64 = 3;
 const CLOCK_MONOTONIC_RAW: u64 = 4;
 const CLOCK_REALTIME_COARSE: u64 = 5;
 const CLOCK_MONOTONIC_COARSE: u64 = 6;
 const CLOCK_BOOTTIME: u64 = 7;
-const TIMER_ABSTIME: u64 = 1;
+pub(super) const TIMER_ABSTIME: u64 = 1;
 
-fn clock_kind(clock: u64) -> Result<ClockKind, Errno> {
+pub(super) fn clock_kind(clock: u64) -> Result<ClockKind, Errno> {
     match clock {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE => Ok(ClockKind::Realtime),
-        // TODO(time): processor time that is not the wall's.
-        CLOCK_MONOTONIC
-        | CLOCK_PROCESS_CPUTIME
-        | CLOCK_THREAD_CPUTIME
-        | CLOCK_MONOTONIC_RAW
-        | CLOCK_MONOTONIC_COARSE
-        | CLOCK_BOOTTIME => Ok(ClockKind::Monotonic),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
+            Ok(ClockKind::Monotonic)
+        }
         _ => Err(Errno::EINVAL),
     }
 }
 
 impl Kernel {
-    pub(super) fn write_timespec(&mut self, task: &Task, at: u64, ns: u64) -> Result<(), Errno> {
+    pub(in crate::user) fn write_timespec(
+        &mut self,
+        task: &Task,
+        at: u64,
+        ns: u64,
+    ) -> Result<(), Errno> {
         let mut bytes = [0; 16];
         bytes[..8].copy_from_slice(&(ns / NS_PER_SECOND).to_le_bytes());
         bytes[8..].copy_from_slice(&(ns % NS_PER_SECOND).to_le_bytes());
@@ -53,13 +54,19 @@ impl Kernel {
     }
 
     pub(super) fn sys_clock_gettime(&mut self, task: &Task, clock: u64, at: u64) -> SyscallResult {
-        let now = self.host.now_ns(clock_kind(clock)?);
+        let now = match clock {
+            CLOCK_PROCESS_CPUTIME => self.process_cpu_ns(task),
+            CLOCK_THREAD_CPUTIME => self.task_cpu_ns(task),
+            _ => self.host.now_ns(clock_kind(clock)?),
+        };
         self.write_timespec(task, at, now)?;
         Ok(0)
     }
 
     pub(super) fn sys_clock_getres(&mut self, task: &Task, clock: u64, at: u64) -> SyscallResult {
-        clock_kind(clock)?;
+        if !matches!(clock, CLOCK_PROCESS_CPUTIME | CLOCK_THREAD_CPUTIME) {
+            clock_kind(clock)?;
+        }
         if at != 0 {
             self.write_timespec(task, at, 1)?;
         }
@@ -96,7 +103,7 @@ impl Kernel {
         self.sys_clock_nanosleep(task, CLOCK_MONOTONIC, 0, request, rest)
     }
 
-    /// TODO(signals): the time left, when a signal ends it.
+    /// The time left when a signal ends it is `Kernel::end_interrupted_call`'s to write.
     pub(super) fn sys_clock_nanosleep(
         &mut self,
         task: &mut Task,

@@ -8,9 +8,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use uemulator::{
-    ClockKind, Errno, FileKind, HostFile, Metadata, OpenOptions, PollRequest, UserHost,
+    ClockKind, Errno, FileKind, HostFile, Identity, Metadata, OpenOptions, PollRequest, UserHost,
 };
 
+use super::signals::HostSignals;
 use super::stream::StreamFile;
 use super::terminal::SavedTerminals;
 use super::{clock_ns, fill_random};
@@ -22,6 +23,7 @@ pub struct StdHost {
     debug: bool,
     started: Instant,
     terminals: SavedTerminals,
+    signals: HostSignals,
 }
 
 impl StdHost {
@@ -32,6 +34,7 @@ impl StdHost {
             debug,
             started: Instant::now(),
             terminals: SavedTerminals::default(),
+            signals: HostSignals::install()?,
         })
     }
 
@@ -60,6 +63,22 @@ impl UserHost for StdHost {
 
     fn random(&mut self, buffer: &mut [u8]) {
         fill_random(buffer);
+    }
+
+    #[cfg(unix)]
+    fn identity(&self) -> Identity {
+        // SAFETY: these take no pointers but `groups`, which has room for as many as it says.
+        unsafe {
+            let count = libc::getgroups(0, std::ptr::null_mut()).max(0);
+            let mut groups = vec![0; count as usize];
+            let count = libc::getgroups(count, groups.as_mut_ptr()).max(0);
+            groups.truncate(count as usize);
+            Identity {
+                user: libc::geteuid(),
+                group: libc::getegid(),
+                groups,
+            }
+        }
     }
 
     fn standard_stream(&mut self, number: u32) -> Option<Box<dyn HostFile>> {
@@ -121,11 +140,29 @@ impl UserHost for StdHost {
                 revents: 0,
             })
             .collect();
+        entries.push(libc::pollfd {
+            fd: self.signals.wake_descriptor(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
         let timeout = timeout.map_or(-1, |timeout| timeout.as_millis() as libc::c_int);
         // SAFETY: `entries` is a live array of that many `pollfd`s for the whole call.
         unsafe {
             libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, timeout);
         }
+    }
+
+    fn take_signal(&mut self) -> Option<u8> {
+        self.signals.take()
+    }
+
+    fn ignored_signals(&self) -> u64 {
+        self.signals.ignored
+    }
+
+    fn stop(&mut self, signal: u8) -> bool {
+        self.signals.stop(signal);
+        true
     }
 
     fn log(&mut self, message: &str) {

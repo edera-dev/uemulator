@@ -3,6 +3,8 @@
 //! nothing in common between Unix and Windows (`docs/plans/52-user-mode.md`, "Hosts").
 
 #[cfg(unix)]
+mod signals;
+#[cfg(unix)]
 mod stream;
 #[cfg(unix)]
 mod terminal;

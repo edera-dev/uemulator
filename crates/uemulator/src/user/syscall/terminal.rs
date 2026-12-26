@@ -10,11 +10,12 @@ use crate::user::file::{
 };
 use crate::user::host::{Metadata, OpenOptions, PollEvents};
 use crate::user::kernel::Kernel;
+use crate::user::signal::{SIG_IGN, SIGTTIN, SIGTTOU, SignalInfo};
 use crate::user::task::{Task, TaskId, Wait};
 use crate::user::terminal::{Pty, PtyMaster, PtySlave, TerminalControl, ptmx_metadata};
 use crate::user::termios::{
-    CBAUD, CHARACTER_COUNT, ICANON, Terminal, TerminalChange, Termios, VMIN, VTIME, WindowSize,
-    coded_speed,
+    CBAUD, CHARACTER_COUNT, ICANON, TOSTOP, Terminal, TerminalChange, Termios, VMIN, VTIME,
+    WindowSize, coded_speed,
 };
 
 const TCGETS: u32 = 0x5401;
@@ -128,7 +129,10 @@ impl Kernel {
             return None;
         }
         let (object, name): (Box<dyn FileObject>, Vec<u8>) = match path {
-            PTMX | DEVPTS_PTMX => (Box::new(self.terminals.open_master()), PTMX.to_vec()),
+            PTMX | DEVPTS_PTMX => {
+                let owner = task.credentials.user.effective;
+                (Box::new(self.terminals.open_master(owner)), PTMX.to_vec())
+            }
             CONTROLLING_TERMINAL => match self.controlling_terminal(task) {
                 Ok(object) => (object, CONTROLLING_TERMINAL.to_vec()),
                 Err(errno) => return Some(Err(errno.into())),
@@ -448,11 +452,56 @@ impl Kernel {
         control.session == Some(process.session) && control.foreground != process.group
     }
 
-    /// A background process that changes the terminal is stopped.
-    /// TODO(signals): SIGTTOU, unless it is blocked or ignored.
+    /// A background process that changes the terminal is stopped, unless it blocks or ignores
+    /// SIGTTOU: then it may.
     fn change_from_background(&mut self, task: &Task, file: &OpenFile) -> Result<(), SyscallEnd> {
-        let _ = self.is_in_background(task, file);
-        Ok(())
+        if !self.is_in_background(task, file) || self.refuses_signal(task, SIGTTOU) {
+            return Ok(());
+        }
+        self.stop_background(task, SIGTTOU)
+    }
+
+    /// The same for a read, which fails if the signal cannot stop it; and for a write with
+    /// TOSTOP.
+    pub(super) fn check_foreground(
+        &mut self,
+        task: &Task,
+        file: &OpenFile,
+        is_write: bool,
+    ) -> Result<(), SyscallEnd> {
+        let Some(terminal) = file.object.terminal() else {
+            return Ok(());
+        };
+        if !self.is_in_background(task, file) {
+            return Ok(());
+        }
+        if is_write {
+            let stops = terminal.attributes()?.local & TOSTOP != 0;
+            if !stops || self.refuses_signal(task, SIGTTOU) {
+                return Ok(());
+            }
+            return self.stop_background(task, SIGTTOU);
+        }
+        if self.refuses_signal(task, SIGTTIN) {
+            return Err(Errno::EIO.into());
+        }
+        self.stop_background(task, SIGTTIN)
+    }
+
+    fn refuses_signal(&self, task: &Task, signal: u8) -> bool {
+        let action = task.signal_handlers.lock().unwrap().action(signal);
+        task.blocked_signals.contains(signal) || action.handler == SIG_IGN
+    }
+
+    /// Signals the caller's process group, and has the call start over once it goes on.
+    fn stop_background(&mut self, task: &Task, signal: u8) -> Result<(), SyscallEnd> {
+        let group = self.processes.get(&task.process).map_or(0, |it| it.group);
+        // Nobody would continue it.
+        if self.is_group_orphaned(group) {
+            return Err(Errno::EIO.into());
+        }
+        let _ = self.send_to_group(group, SignalInfo::kernel(signal));
+        Err(SyscallEnd::Sleep(Wait::default()))
     }
 
     /// What a read that found nothing makes of VMIN 0 in raw mode: it returns 0 bytes, with VTIME
@@ -491,10 +540,8 @@ impl Kernel {
     pub fn send_terminal_signals(&mut self) {
         let signals = core::mem::take(&mut *self.terminals.signals.lock().unwrap());
         for (group, signal) in signals {
-            // TODO(signals): `send_to_group`.
-            self.host.log(&format!(
-                "signal {signal} for process group {group} is lost"
-            ));
+            // The group may be gone.
+            let _ = self.send_to_group(group, SignalInfo::kernel(signal));
         }
     }
 }

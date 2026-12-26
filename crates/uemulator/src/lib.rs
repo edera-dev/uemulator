@@ -90,7 +90,7 @@ pub use snapshot::{
     MemorySnapshot, SnapshotError, SnapshotId, SnapshotInfo, SnapshotSink, SnapshotSource,
 };
 pub use user::{
-    ClockKind, Errno, FileKind, HostFile, HostToken, Metadata, OpenOptions, PollEvents,
+    ClockKind, Errno, FileKind, HostFile, HostToken, Identity, Metadata, OpenOptions, PollEvents,
     PollRequest, UserConfig, UserExit, UserHost, run_user_program,
 };
 pub use user::{Terminal, TerminalChange, Termios, WindowSize, termios};

@@ -224,7 +224,7 @@ fn a_timer_wakes_epoll_and_counts_its_expirations() {
 
 fn terminal() -> (Terminals, PtyMaster, PtySlave) {
     let mut terminals = Terminals::default();
-    let master = terminals.open_master();
+    let master = terminals.open_master(0);
     assert_eq!(master.0.open_slave().err(), Some(Errno::EIO));
     master.0.set_locked(false);
     let slave = master.0.open_slave().unwrap();
