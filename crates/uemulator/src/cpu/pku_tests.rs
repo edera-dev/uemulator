@@ -457,7 +457,7 @@ mod xsave_component {
         h.cpu.gpr[RAX_INDEX] = XCR0_PKRU_BIT;
         h.cpu.gpr[RDX_INDEX] = 0;
         h.cpu.set_cpl(0);
-        h.cpu.xrstor(VA).unwrap();
+        h.cpu.xrstor(VA, false).unwrap();
         h.cpu.set_cpl(3);
         assert_eq!(
             fault_of(h.cpu.read(VA, 8)),
