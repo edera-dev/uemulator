@@ -321,6 +321,14 @@ pub(super) fn is_guest_access(word: u32) -> bool {
         })
 }
 
+/// Whether `word` could write a vector register.
+pub(super) fn may_write_vector(word: u32) -> bool {
+    const LOADS: u32 = 1 << 22;
+    let is_vector_access =
+        bits(word, 27, 1) == 1 && bits(word, 25, 1) == 0 && bits(word, 26, 1) == 1;
+    bits(word, 25, 3) == 0b111 || is_vector_access && word & LOADS != 0
+}
+
 /// The value a logical immediate stands for (the inverse of `encode_bitmask`).
 fn logical_immediate(word: u32, is64: bool) -> u64 {
     let (n, rotate, ones) = (bits(word, 22, 1), bits(word, 16, 6), bits(word, 10, 6));
@@ -478,9 +486,9 @@ fn call(target: u64, addrs: &Addrs, state: &mut State) {
     if !leaves.iter().any(|leaf| leaf.address() == target) {
         // The argument and scratch registers, but for those `arch_a64::thunk` keeps.
         const KEPT_BY_THUNKS: [usize; 5] = [0, 1, 2, 6, 7];
-        for register in 0..8 {
+        for (register, value) in state[..8].iter_mut().enumerate() {
             if !(is_thunk && KEPT_BY_THUNKS.contains(&register)) {
-                state[register] = ANY;
+                *value = ANY;
             }
         }
         if !is_thunk && target != addrs.arm_float.address() {
@@ -531,9 +539,8 @@ pub(in crate::jit) fn check(block: &CompiledBlock, address: u64, addrs: &Addrs) 
 }
 
 fn words(block: &CompiledBlock) -> Vec<u32> {
-    let code = block.code[..4 * block.instruction_words].chunks_exact(4);
-    code.map(|word| u32::from_le_bytes(word.try_into().unwrap()))
-        .collect()
+    let (code, _) = block.code[..4 * block.instruction_words].as_chunks();
+    code.iter().copied().map(u32::from_le_bytes).collect()
 }
 
 fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), String> {

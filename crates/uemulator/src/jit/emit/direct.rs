@@ -143,8 +143,6 @@ impl Gen<'_> {
     /// the slow path like a branch, and may itself load the lane.
     #[cfg(all(test, host_mmu))]
     pub(super) fn check_lane_writes_before_a_fault(&self, index: usize, path: &SlowPath) {
-        /// str of a q register: a slot on its way to `Cpu`, which leaves it as it is.
-        const STORE: (u32, u32) = (0xffc0_0000, 0x3d80_0000);
         let ranges = self.fault_ranges.iter();
         for range in ranges.filter(|range| range.recovery == path.entry) {
             let mut words = range.start..range.end;
@@ -157,11 +155,14 @@ impl Gen<'_> {
                 assert!(
                     write.slow_paths <= index
                         || path.lanes.dirty >> write.slot & 1 == 0
-                        || (written..access).all(|at| self.asm.code[at] & STORE.0 == STORE.1),
+                        || !(written..access)
+                            .any(|at| direct_check::may_write_vector(self.asm.code[at])),
                     "the instruction at {:#x} writes the lane of slot {} before an access that \
-                     may fault",
+                     may fault: {:08x?} in {:?}",
                     path.rip,
-                    write.slot
+                    write.slot,
+                    self.asm.code.get(written..=access),
+                    self.insns[path.insn_index as usize],
                 );
             }
         }
