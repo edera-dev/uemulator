@@ -146,6 +146,7 @@ fn get_exponent(env: &mut FpEnv, format: Format, bits: u64) -> u64 {
 
 /// vgetmant: the mantissa of `bits` normalised to the interval and sign `control` selects.
 fn get_mantissa(env: &mut FpEnv, format: Format, bits: u64, control: u8) -> u64 {
+    let before = env.flags;
     let value = unpack(env, format, bits);
     let interval = control & GETMANT_INTERVAL_MASK;
     let sign_control = control >> GETMANT_SIGN_SHIFT & GETMANT_SIGN_MASK;
@@ -159,6 +160,8 @@ fn get_mantissa(env: &mut FpEnv, format: Format, bits: u64, control: u8) -> u64 
     }
     // Sign controls 1x turn a negative input (other than -0) into the indefinite.
     if sign_control & SIGN_NEGATIVE_INVALID != 0 && value.sign && value.kind != Kind::Zero {
+        // Invalid hides the denormal operand (SDM vol. 1 table 4-11).
+        env.flags = before;
         return invalid(env, format);
     }
     let sign = sign_control & SIGN_CLEAR == 0 && value.sign;
@@ -204,6 +207,14 @@ fn scale_float(env: &mut FpEnv, format: Format, a: u64, b: u64) -> u64 {
         env.flags = before;
         if x.kind == Kind::SignalingNan || y.kind == Kind::SignalingNan {
             env.flags |= FLAG_INVALID;
+        }
+        // An infinite count wins over a quiet NaN: "VSCALEFPD/SD/PS/SS Special Cases" (SDM).
+        if x.kind == Kind::QuietNan && y.kind == Kind::Infinity {
+            return if y.sign {
+                format.zero(false)
+            } else {
+                format.infinity(false)
+            };
         }
         let chosen = if x.is_nan() { &x } else { &y };
         return chosen.bits | format.quiet_bit();
