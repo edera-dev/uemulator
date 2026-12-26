@@ -55,6 +55,8 @@ use crate::prelude::*;
 use core::mem::{offset_of, size_of};
 
 mod direct;
+#[cfg(all(test, host_mmu))]
+pub(super) mod direct_check;
 mod host_float;
 
 use super::a64::*;
@@ -5874,6 +5876,8 @@ impl<'a> Gen<'a> {
                 .max()
         };
         for (index, path) in self.slow_paths.iter().enumerate() {
+            #[cfg(host_mmu)]
+            self.check_lane_writes_before_a_fault(index, path);
             let Some(branch) = last_branch(path.entry) else {
                 continue;
             };
@@ -11974,10 +11978,9 @@ impl<'a> Gen<'a> {
         let start = if leaves { RBP } else { RSP };
         let direct = self.direct();
         let (address, host) = if direct {
-            let loads_first = run.stores && self.insns[index].op != 0x68 && {
-                let first = stack_step(&self.insns[index]);
-                matches!(first, Some(StackStep::Pop(_) | StackStep::Leave))
-            };
+            let first = stack_step(&self.insns[index]);
+            let loads_first =
+                run.stores && matches!(first, Some(StackStep::Pop(_) | StackStep::Leave));
             let base = self.direct_stack_run(start, &run, leaves, loads_first, fallback.entry);
             (base, StackHost::Base(base))
         } else {

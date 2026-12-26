@@ -139,6 +139,34 @@ impl Gen<'_> {
             || (self.fault_ranges.last()).is_some_and(|range| start.is_none_or(|at| range.end > at))
     }
 
+    /// `check_lane_writes` for the accesses of a direct block: the first in a fault range may go to
+    /// the slow path like a branch, and may itself load the lane.
+    #[cfg(all(test, host_mmu))]
+    pub(super) fn check_lane_writes_before_a_fault(&self, index: usize, path: &SlowPath) {
+        /// str of a q register: a slot on its way to `Cpu`, which leaves it as it is.
+        const STORE: (u32, u32) = (0xffc0_0000, 0x3d80_0000);
+        let ranges = self.fault_ranges.iter();
+        for range in ranges.filter(|range| range.recovery == path.entry) {
+            let mut words = range.start..range.end;
+            let Some(access) = words.find(|&at| direct_check::is_guest_access(self.asm.code[at]))
+            else {
+                continue;
+            };
+            for write in &self.lane_writes {
+                let written = write.at as usize / 4;
+                assert!(
+                    write.slow_paths <= index
+                        || path.lanes.dirty >> write.slot & 1 == 0
+                        || (written..access).all(|at| self.asm.code[at] & STORE.0 == STORE.1),
+                    "the instruction at {:#x} writes the lane of slot {} before an access that \
+                     may fault",
+                    path.rip,
+                    write.slot
+                );
+            }
+        }
+    }
+
     /// `CompiledBlock::fault_sites`, once the labels are resolved.
     #[cfg(host_mmu)]
     pub(in crate::jit) fn fault_sites(&self) -> Vec<crate::jit::host_mmu::FaultSite> {
@@ -203,7 +231,7 @@ impl Gen<'_> {
     pub(super) fn check_bases_again(&mut self, assumed: u32, leave: Label) {
         for (register, &host) in PINNED_HOSTS.iter().enumerate() {
             if assumed >> register & 1 != 0 {
-                self.asm.tbnz(host, UPPER_HALF_BIT, leave);
+                self.asm.branch_if_bit_set(host, UPPER_HALF_BIT, leave);
             }
         }
         if assumed & RSP_ALIGNED != 0 {
@@ -236,7 +264,7 @@ impl Gen<'_> {
             } => base as usize,
             _ => {
                 self.compute_address(address, ADDRESS);
-                self.asm.tbnz(ADDRESS, UPPER_HALF_BIT, slow);
+                self.asm.branch_if_bit_set(ADDRESS, UPPER_HALF_BIT, slow);
                 return Place {
                     base: ADDRESS,
                     offset: 0,
@@ -266,7 +294,7 @@ impl Gen<'_> {
         // An operand's displacement is 32 bits; one relative to the page has up to a page more.
         if !reach.contains(&address.displacement) {
             self.compute_address(address, ADDRESS);
-            self.asm.tbnz(ADDRESS, UPPER_HALF_BIT, slow);
+            self.asm.branch_if_bit_set(ADDRESS, UPPER_HALF_BIT, slow);
             return Place {
                 base: ADDRESS,
                 offset: 0,
@@ -278,7 +306,7 @@ impl Gen<'_> {
         let (index, rip) = self.current;
         if first_access && !self.in_stack_run && self.base_used_again(address.key, index as usize) {
             let leave = self.leaving_fallback(index, rip);
-            self.asm.tbnz(host, UPPER_HALF_BIT, leave);
+            self.asm.branch_if_bit_set(host, UPPER_HALF_BIT, leave);
             // Any code keeps rsp aligned, and testing it once saves testing every access.
             let slot_aligned = base == RSP as usize;
             if slot_aligned {
@@ -291,7 +319,7 @@ impl Gen<'_> {
             });
             return place(slot_aligned);
         }
-        self.asm.tbnz(host, UPPER_HALF_BIT, slow);
+        self.asm.branch_if_bit_set(host, UPPER_HALF_BIT, slow);
         place(false)
     }
 
@@ -358,7 +386,7 @@ impl Gen<'_> {
     /// Sends an address in the upper half to `slow`.
     pub(super) fn check_address(&mut self, address: u32, slow: Label) {
         self.accessed = true;
-        self.asm.tbnz(address, UPPER_HALF_BIT, slow);
+        self.asm.branch_if_bit_set(address, UPPER_HALF_BIT, slow);
     }
 
     /// The load or store at `place`, whose slow path begins at `slow`.
@@ -494,7 +522,7 @@ impl Gen<'_> {
         let resume = self.asm.label();
         self.asm.add_imm(SCRATCH_C, start, last, true);
         self.asm.eor(SCRATCH_C, SCRATCH_C, start, true);
-        self.asm.tbnz(SCRATCH_C, PAGE_SHIFT, entry);
+        self.asm.branch_if_bit_set(SCRATCH_C, PAGE_SHIFT, entry);
         self.asm.bind(resume);
         self.split_spans.push(SplitSpan {
             entry,
@@ -603,7 +631,7 @@ impl Gen<'_> {
         let known = self.checked_bases[start as usize];
         let start = pinned_host(start);
         if known.is_none() {
-            self.asm.tbnz(start, UPPER_HALF_BIT, fallback);
+            self.asm.branch_if_bit_set(start, UPPER_HALF_BIT, fallback);
         }
         if !known.is_some_and(|base| base.slot_aligned) {
             self.and_constant(SCRATCH_C, start, SLOT_BYTES - 1);
@@ -628,7 +656,7 @@ impl Gen<'_> {
             self.asm
                 .add_imm(SCRATCH_C, base, (run.span - SLOT) as u32, true);
             self.asm.eor(SCRATCH_C, SCRATCH_C, base, true);
-            self.asm.tbnz(SCRATCH_C, PAGE_SHIFT, fallback);
+            self.asm.branch_if_bit_set(SCRATCH_C, PAGE_SHIFT, fallback);
         }
         self.open_fault_range(fallback);
         if loads_first {
