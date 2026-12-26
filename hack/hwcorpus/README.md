@@ -29,6 +29,8 @@ same cases; only the expected records could differ, where the vendors do.
 - `hunt.py`: records and replays any number of fresh cases without keeping them:
 
       python3 hack/hwcorpus/hunt.py sweep64 --seed 7 --repeats 20
+- `tables.py`, `tables_spec.py`, `tables.c`: one instruction over all its inputs or a dense grid of
+  them (`docs/plans/52-formal-corpus.md`, "Tables"), kept as hashes and, where small, in full.
 - `runner.c`, `enter.S`: run a case natively and print its record. `runner --derive-hash` prints
   the hash `state_derivation_matches_the_recorder` checks, which pins the state derivation the
   Rust side duplicates.

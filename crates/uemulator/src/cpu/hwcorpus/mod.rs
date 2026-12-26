@@ -49,6 +49,7 @@ mod sweep_evex32;
 mod sweep_vex;
 mod sweep_vex32;
 mod system;
+mod tables;
 mod x87;
 
 /// The bytes of scratch memory the seed fills; the rest of `SCRATCH_BYTES` starts zero.
