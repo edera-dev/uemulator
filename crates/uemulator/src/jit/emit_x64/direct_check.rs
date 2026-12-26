@@ -37,7 +37,7 @@ const CODE_POINTER: Atom = 6;
 const RETURN_RING_POINTER: Atom = 7;
 const POINTERS: core::ops::RangeInclusive<Atom> = FRAME_POINTER..=RETURN_RING_POINTER;
 const PAGE_BASE: Atom = 8;
-const FIRST_REGISTER: Atom = 0x100;
+const FIRST_PLACE: Atom = 0x100;
 
 /// What an instruction writes, by kind: a register, a merge at its address, a guest register that
 /// the interpreter wrote, a name for an unknown it read.
@@ -108,25 +108,37 @@ impl Form {
 
     /// `self + other * scale`, or unknown if that has too many terms.
     fn add(&self, other: &Form, scale: i64) -> Form {
-        let mut sum: BTreeMap<Atom, i64> = self.terms().iter().copied().collect();
-        for (atom, coefficient) in other.terms() {
-            let entry = sum.entry(*atom).or_default();
-            *entry = entry.wrapping_add(coefficient.wrapping_mul(scale));
-        }
+        let unknown = Form::of(TOP);
         if self.is_unknown() || other.is_unknown() {
-            return Form::of(TOP);
-        }
-        sum.retain(|_, coefficient| *coefficient != 0);
-        if sum.len() > TERMS {
-            return Form::of(TOP);
+            return unknown;
         }
         let constant = other.constant.wrapping_mul(scale);
-        let mut form = Form::constant(self.constant.wrapping_add(constant));
-        for (slot, term) in sum.into_iter().enumerate() {
-            form.terms[slot] = term;
-            form.count = slot + 1;
+        let mut sum = Form::constant(self.constant.wrapping_add(constant));
+        let (mut left, mut right) = (
+            self.terms().iter().peekable(),
+            other.terms().iter().peekable(),
+        );
+        loop {
+            let atom = match (left.peek(), right.peek()) {
+                (None, None) => return sum,
+                (Some(left), None) => left.0,
+                (None, Some(right)) => right.0,
+                (Some(left), Some(right)) => left.0.min(right.0),
+            };
+            let mine = left.next_if(|term| term.0 == atom).map_or(0, |term| term.1);
+            let theirs = right
+                .next_if(|term| term.0 == atom)
+                .map_or(0, |term| term.1);
+            let times = mine.wrapping_add(theirs.wrapping_mul(scale));
+            if times == 0 {
+                continue;
+            }
+            if sum.count == TERMS {
+                return unknown;
+            }
+            sum.terms[sum.count] = (atom, times);
+            sum.count += 1;
         }
-        form
     }
 
     fn scaled(&self, scale: i64) -> Form {
@@ -134,28 +146,36 @@ impl Form {
     }
 }
 
-/// Where a value can be: a host register, or 8 bytes of the frame or of `Cpu::gpr`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Place {
-    Register(u8),
-    Memory(Atom, i64),
-}
+/// Where a value is followed: the host registers, then `Cpu::gpr`, then `FOLLOWED`.
+type Place = usize;
 
-impl Place {
-    fn index(self) -> usize {
-        match self {
-            Place::Register(register) => register as usize,
-            Place::Memory(region, offset) => {
-                (0x100 << (region == CPU_POINTER) as usize) + offset as usize % 0xff00 / 8
-            }
+const GUEST_PLACES: Place = 16;
+const OTHER_PLACES: Place = 32;
+/// The other 8-byte fields that hold addresses across instructions, by the pointer they are at.
+const FOLLOWED: [(Atom, i32); 6] = [
+    (CPU_POINTER, RETURN_RING),
+    (FRAME_POINTER, PAGE_BASE_SLOT),
+    (FRAME_POINTER, JUMP_CACHE_SLOT),
+    (FRAME_POINTER, VALID_SLOT),
+    (FRAME_POINTER, REP_DESTINATION_SLOT),
+    (FRAME_POINTER, REP_SAVED_RDI_SLOT),
+];
+const PLACES: usize = OTHER_PLACES + FOLLOWED.len();
+
+/// What `place`, one in memory, is at.
+fn field(place: Place) -> (Atom, i64) {
+    match place.checked_sub(OTHER_PLACES) {
+        Some(other) => (FOLLOWED[other].0, FOLLOWED[other].1 as i64),
+        None => {
+            let slot = register_slot((place - GUEST_PLACES) as u8, false);
+            (CPU_POINTER, slot.displacement() as i64)
         }
     }
 }
 
 #[derive(Clone, PartialEq, Debug)]
 struct State {
-    registers: [Form; 16],
-    memory: BTreeMap<(Atom, i64), Form>,
+    values: [Form; PLACES],
     /// Sums known to have bit 63 clear.
     proofs: Vec<Form>,
     /// What the host flags are the `test r, r` of.
@@ -164,60 +184,29 @@ struct State {
 
 impl State {
     fn at_entry() -> State {
-        let mut registers = core::array::from_fn(|at| Form::of(FIRST_REGISTER + at as u64));
-        registers[RSP as usize] = Form::of(FRAME_POINTER);
-        registers[CPU as usize] = Form::of(CPU_POINTER);
-        registers[TLB_BASE as usize] = Form::of(TLB_POINTER);
-        let frame = |slot: i32, atom| ((FRAME_POINTER, slot as i64), Form::of(atom));
-        let mut memory = BTreeMap::from([
-            frame(PAGE_BASE_SLOT, PAGE_BASE),
-            frame(JUMP_CACHE_SLOT, JUMP_CACHE_POINTER),
-            frame(VALID_SLOT, VALID_POINTER),
-        ]);
-        let return_ring = Form::of(RETURN_RING_POINTER);
-        memory.insert((CPU_POINTER, RETURN_RING as i64), return_ring);
-        for guest in 0..16 {
-            let name = Form::of(FIRST_REGISTER + 16 + guest as u64);
-            memory.insert((CPU_POINTER, guest_slot(guest)), name);
+        let mut values = core::array::from_fn(|at| Form::of(FIRST_PLACE + at as u64));
+        values[RSP as usize] = Form::of(FRAME_POINTER);
+        values[CPU as usize] = Form::of(CPU_POINTER);
+        values[TLB_BASE as usize] = Form::of(TLB_POINTER);
+        let others = [
+            RETURN_RING_POINTER,
+            PAGE_BASE,
+            JUMP_CACHE_POINTER,
+            VALID_POINTER,
+        ];
+        for (at, atom) in others.into_iter().enumerate() {
+            values[OTHER_PLACES + at] = Form::of(atom);
         }
         State {
-            registers,
-            memory,
+            values,
             proofs: Vec::new(),
             tested: None,
         }
     }
 
-    fn get(&self, place: Place) -> Form {
-        match place {
-            Place::Register(register) => self.registers[register as usize],
-            Place::Memory(region, offset) => {
-                let held = self.memory.get(&(region, offset));
-                held.copied().unwrap_or(Form::of(TOP))
-            }
-        }
-    }
-
-    fn set(&mut self, place: Place, value: Form) {
-        match place {
-            Place::Register(register) => self.registers[register as usize] = value,
-            Place::Memory(region, offset) => {
-                self.memory.insert((region, offset), value);
-            }
-        }
-    }
-
-    fn places(&self) -> Vec<Place> {
-        let memory = self.memory.keys();
-        (0..16)
-            .map(Place::Register)
-            .chain(memory.map(|&(region, offset)| Place::Memory(region, offset)))
-            .collect()
-    }
-
     /// Forgets what `atom` was: the instruction that names it runs again.
     fn define(&mut self, atom: Atom) -> Form {
-        for value in self.registers.iter_mut().chain(self.memory.values_mut()) {
+        for value in &mut self.values {
             if value.mentions(atom) {
                 *value = Form::of(TOP);
             }
@@ -257,11 +246,10 @@ impl State {
     fn merge(&mut self, pc: usize, other: &State) -> bool {
         let before = self.clone();
         self.tested = self.tested.filter(|_| self.tested == other.tested);
-        self.memory.retain(|at, _| other.memory.contains_key(at));
         let mut merged = Vec::new();
-        for place in self.places() {
-            let (mine, theirs) = (self.get(place), other.get(place));
-            let name = atom(Origin::Merge, pc, place.index());
+        for place in 0..PLACES {
+            let (mine, theirs) = (self.values[place], other.values[place]);
+            let name = atom(Origin::Merge, pc, place);
             if mine == Form::of(name) {
                 merged.push((name, theirs));
                 continue;
@@ -284,7 +272,7 @@ impl State {
                 .filter(|proof| !proof.is_unknown())
                 .collect();
             self.proofs.extend(renamed);
-            self.set(place, Form::of(name));
+            self.values[place] = Form::of(name);
             merged.push((name, theirs));
         }
         self.proofs.retain(|proof| {
@@ -318,6 +306,7 @@ struct Checker<'a> {
     block: &'a Block<'a>,
     /// The largest each unknown can be.
     limits: BTreeMap<Atom, u64>,
+    decoded: Vec<Option<Insn>>,
     joins: BTreeSet<usize>,
     states: BTreeMap<usize, State>,
     work: Vec<usize>,
@@ -331,6 +320,7 @@ pub(crate) fn check(block: &Block) -> usize {
     let mut checker = Checker {
         block,
         limits: BTreeMap::new(),
+        decoded: vec![None; block.compiled.code.len()],
         joins: BTreeSet::new(),
         states: BTreeMap::new(),
         work: Vec::new(),
@@ -345,8 +335,15 @@ pub(crate) fn check(block: &Block) -> usize {
     for entry in [0, block.compiled.body_offset as usize] {
         checker.flow_to(entry, &State::at_entry());
     }
-    while let Some(pc) = checker.work.pop() {
-        checker.walk(pc);
+    // The limits grow on the way and are no part of the states, so until a whole round changes
+    // nothing.
+    while !checker.work.is_empty() {
+        while let Some(pc) = checker.work.pop() {
+            checker.walk(pc);
+        }
+        for pc in checker.states.keys().copied().collect::<Vec<_>>() {
+            checker.walk(pc);
+        }
     }
     checker.checking = true;
     for pc in checker.states.keys().copied().collect::<Vec<_>>() {
@@ -394,13 +391,14 @@ fn writes(insn: &Insn) -> Option<u16> {
         // shld, shrd, lahf, crc32 and movbe
         0x1a4 | 0x1a5 | 0x1ac | 0x1ad => Some(rm),
         0x9f => Some(1 << RAX),
+        0x9e => Some(0),
         0x2f0 | 0x2f1 => Some(if insn.op == 0x2f1 && insn.rep != REPNE {
             rm
         } else {
             reg
         }),
-        // pinsrb and pinsrd, vinserti128, sha1rnds4, kmov to a mask
-        0x320 | 0x322 | 0x338 | 0x318 | 0x3cc | 0x192 => Some(0),
+        // pinsrb and pinsrd, vinserti128, pclmulqdq, sha1rnds4, aeskeygenassist, kmov to a mask
+        0x320 | 0x322 | 0x338 | 0x318 | 0x344 | 0x3cc | 0x3df | 0x192 => Some(0),
         // The string instructions
         0xa4..=0xaf => Some(1 << RAX | 1 << RCX | 1 << RSI | 1 << RDI),
         0x152 | 0x153 => Some(0),
@@ -428,9 +426,15 @@ impl Checker<'_> {
         );
     }
 
-    fn decode(&self, pc: usize) -> Insn {
+    fn decode(&mut self, pc: usize) -> Insn {
+        if let Some(Some(insn)) = self.decoded.get(pc) {
+            return *insn;
+        }
         match decode(&self.block.compiled.code[pc..]) {
-            Ok(insn) => insn,
+            Ok(insn) => {
+                self.decoded[pc] = Some(insn);
+                insn
+            }
             Err(_) => self.fail(pc, "an instruction the decoder does not know"),
         }
     }
@@ -501,12 +505,12 @@ impl Checker<'_> {
 
     /// The value of host register `register`, which gets a name if it has none.
     fn read(&mut self, pc: usize, state: &mut State, register: u8) -> Form {
-        let value = state.registers[register as usize];
+        let value = state.values[register as usize];
         if !value.is_unknown() {
             return value;
         }
         let named = state.define(atom(Origin::Read, pc, register as usize));
-        state.registers[register as usize] = named;
+        state.values[register as usize] = named;
         named
     }
 
@@ -527,7 +531,7 @@ impl Checker<'_> {
                 state.define(atom)
             }
         };
-        state.registers[register as usize] = value;
+        state.values[register as usize] = value;
     }
 
     /// The largest `form` can be, if it is a sum that cannot wrap.
@@ -564,8 +568,8 @@ impl Checker<'_> {
         address
     }
 
-    /// Checks an access to `address` by the instruction at `pc`. The place in the frame or in
-    /// `Cpu::gpr` it is, if one of those.
+    /// Checks an access to `address` by the instruction at `pc`. Which byte of the frame or of
+    /// `Cpu` it is at, if one of those.
     fn access(
         &mut self,
         pc: usize,
@@ -574,7 +578,7 @@ impl Checker<'_> {
         bytes: i64,
         stores: bool,
         state: &State,
-    ) -> Option<Place> {
+    ) -> Option<(Atom, i64)> {
         let pointers = address
             .terms()
             .iter()
@@ -613,8 +617,13 @@ impl Checker<'_> {
             if pointer == TLB_POINTER && stores {
                 self.fail(pc, "a store to the TLB");
             }
-            return (offset.count == 0 && matches!(pointer, FRAME_POINTER | CPU_POINTER))
-                .then_some(Place::Memory(pointer, offset.constant));
+            if !matches!(pointer, FRAME_POINTER | CPU_POINTER) {
+                return None;
+            }
+            if stores && offset.count != 0 {
+                self.fail(pc, "a store to an unknown field");
+            }
+            return (offset.count == 0).then_some((pointer, offset.constant));
         }
         let sites = &self.block.compiled.fault_sites;
         let site = sites.iter().find(|site| site.start as usize == pc).copied();
@@ -693,7 +702,7 @@ impl Checker<'_> {
         }
         let address = (!register_form).then(|| self.address(pc, insn, state));
         let nop = insn.op == 0x11f;
-        let mut place = None;
+        let mut accessed = None;
         if let Some(address) = &address
             && insn.op != 0x8d
             && !nop
@@ -710,13 +719,17 @@ impl Checker<'_> {
                 access.size as i64
             });
             let stores = access.is_none_or(|access| access.stores) && !is_load(insn);
-            place = self.access(pc, insn.len, address, bytes, stores, state);
-            if stores && let Some(Place::Memory(region, offset)) = place {
-                state.memory.retain(|&(held, at), _| {
-                    held != region || at + 8 <= offset || offset + bytes <= at
-                });
+            accessed = self.access(pc, insn.len, address, bytes, stores, state);
+            if stores && let Some((region, offset)) = accessed {
+                for place in GUEST_PLACES..PLACES {
+                    let (held, at) = field(place);
+                    if held == region && at < offset + bytes && offset < at + 8 {
+                        state.values[place] = Form::of(TOP);
+                    }
+                }
             }
         }
+        let place = (GUEST_PLACES..PLACES).find(|&place| Some(field(place)) == accessed);
         let wide = insn.opsize == 8;
         let source = |checker: &mut Self, state: &mut State| {
             if register_form {
@@ -732,7 +745,7 @@ impl Checker<'_> {
             0x89 if wide || register_form && insn.opsize == 4 => {
                 let value = self.read(pc, state, insn.reg);
                 if let Some(place) = place {
-                    state.set(place, value);
+                    state.values[place] = value;
                 } else if register_form {
                     self.move_to(pc, state, insn.rm, value, wide);
                 }
@@ -741,14 +754,10 @@ impl Checker<'_> {
                 let value = match (register_form, place) {
                     (true, _) => source(self, state).unwrap(),
                     (_, Some(place)) if wide => {
-                        let tracked = matches!(place, Place::Memory(FRAME_POINTER, _))
-                            || is_guest_slot(place)
-                            || place == Place::Memory(CPU_POINTER, RETURN_RING as i64);
-                        if tracked && state.get(place).is_unknown() {
-                            let named = state.define(atom(Origin::Read, pc, 0x20));
-                            state.set(place, named);
+                        if state.values[place].is_unknown() {
+                            state.values[place] = state.define(atom(Origin::Read, pc, 0x20));
                         }
-                        state.get(place)
+                        state.values[place]
                     }
                     _ => Form::of(TOP),
                 };
@@ -760,7 +769,7 @@ impl Checker<'_> {
                 } else {
                     insn.imm as u32 as i64
                 };
-                state.registers[opcode_register as usize] = Form::constant(value);
+                state.values[opcode_register as usize] = Form::constant(value);
             }
             0xc7 if register_form && insn.opsize >= 4 => {
                 let value = if wide {
@@ -768,11 +777,11 @@ impl Checker<'_> {
                 } else {
                     insn.imm as u32 as i64
                 };
-                state.registers[insn.rm as usize] = Form::constant(value);
+                state.values[insn.rm as usize] = Form::constant(value);
             }
             0xc7 if wide => {
                 if let Some(place) = place {
-                    state.set(place, Form::constant(insn.imm));
+                    state.values[place] = Form::constant(insn.imm);
                 }
             }
             0x8d => {
@@ -830,16 +839,16 @@ impl Checker<'_> {
                 }
             }
             0x31 | 0x33 if register_form && insn.rm == insn.reg && insn.opsize >= 4 => {
-                state.registers[insn.rm as usize] = Form::constant(0);
+                state.values[insn.rm as usize] = Form::constant(0);
             }
             0x33 if wide && insn.reg == TLB_BASE => {
-                let active_base = Place::Memory(CPU_POINTER, TLB_ACTIVE_BASE as i64);
+                let active_base = (CPU_POINTER, TLB_ACTIVE_BASE as i64);
                 let biased = self.read(pc, state, insn.reg).as_constant() == Some(HOST_BIAS as i64)
-                    && place == Some(active_base);
+                    && accessed == Some(active_base);
                 if !biased {
                     self.fail(pc, "the TLB base is not a biased one");
                 }
-                state.registers[TLB_BASE as usize] = Form::of(TLB_POINTER);
+                state.values[TLB_BASE as usize] = Form::of(TLB_POINTER);
             }
             0x85 if register_form && insn.rm == insn.reg && wide => {
                 state.tested = Some(self.read(pc, state, insn.rm));
@@ -849,15 +858,15 @@ impl Checker<'_> {
                     self.read(pc, state, insn.rm),
                     self.read(pc, state, insn.reg),
                 );
-                state.registers[insn.rm as usize] = second;
-                state.registers[insn.reg as usize] = first;
+                state.values[insn.rm as usize] = second;
+                state.values[insn.reg as usize] = first;
             }
             0x1b6 => self.write(pc, state, insn.reg, None, u8::MAX as u64),
             0x1b7 => self.write(pc, state, insn.reg, None, u16::MAX as u64),
             0x50..=0x57 | 0x9c => {
                 let below = self.read(pc, state, RSP).plus(-8);
                 self.access(pc, insn.len, &below, 8, true, state);
-                state.registers[RSP as usize] = below;
+                state.values[RSP as usize] = below;
             }
             0x58..=0x5f | 0x9d => {
                 let at = self.read(pc, state, RSP);
@@ -865,7 +874,7 @@ impl Checker<'_> {
                 if insn.op != 0x9d {
                     self.write(pc, state, opcode_register, None, u64::MAX);
                 }
-                state.registers[RSP as usize] = at.plus(8);
+                state.values[RSP as usize] = at.plus(8);
             }
             _ => {
                 let Some(written) = writes(insn) else {
@@ -885,7 +894,7 @@ impl Checker<'_> {
         }
         let fixed = [(RSP, FRAME_POINTER), (TLB_BASE, TLB_POINTER)];
         for (register, pointer) in fixed {
-            let value = state.registers[register as usize];
+            let value = state.values[register as usize];
             if self.checking
                 && !value.mentions(pointer)
                 && value.as_constant() != Some(HOST_BIAS as i64)
@@ -923,9 +932,7 @@ impl Checker<'_> {
         if stub != addrs.pinned_call && stub != addrs.pure_call {
             self.fail(pc, "a call of something else than the stubs");
         }
-        let function = state.registers[RAX as usize]
-            .as_constant()
-            .map(|at| at as u64);
+        let function = state.values[RAX as usize].as_constant().map(|at| at as u64);
         let accesses = [addrs.ld, addrs.st, addrs.ld_stack, addrs.st_stack];
         let arguments = match function {
             Some(function) if function == addrs.exec => 2,
@@ -940,11 +947,11 @@ impl Checker<'_> {
             _ => self.fail(pc, "a call of an unknown helper"),
         };
         for &register in &ARGS[1..][..arguments] {
-            let value = state.registers[register as usize];
-            let code = self.block.addr as i64;
+            let value = state.values[register as usize];
+            let code = self.block.addr..self.block.addr + self.block.compiled.code.len() as u64;
             let constant = value.as_constant();
             if value.terms().iter().any(|term| POINTERS.contains(&term.0))
-                || constant.is_some_and(|value| value.abs_diff(code) < SEGMENT_SIZE as u64)
+                || constant.is_some_and(|value| code.contains(&(value as u64)))
                 || value.is_unknown()
             {
                 self.fail(
@@ -953,7 +960,7 @@ impl Checker<'_> {
                 );
             }
         }
-        let instruction = state.registers[ARGS[1] as usize];
+        let instruction = state.values[ARGS[1] as usize];
         let kept = [RSP, CPU, TLB_BASE];
         for register in 0..16u8 {
             if !kept.contains(&register) && PINNED.iter().all(|pinned| pinned.1 != register) {
@@ -985,32 +992,23 @@ impl Checker<'_> {
                 continue;
             }
             let place = match PINNED.iter().find(|pinned| pinned.0 == guest) {
-                Some(&(_, host)) => Place::Register(host),
-                None => Place::Memory(CPU_POINTER, guest_slot(guest)),
+                Some(&(_, host)) => host as Place,
+                None => GUEST_PLACES + guest as Place,
             };
-            let before = state.get(place);
+            let before = state.values[place];
             let after = match step {
                 Some((stepped, step)) if stepped == guest && !before.is_unknown() => {
                     before.plus(step)
                 }
                 _ => state.define(atom(Origin::Interpreter, pc, guest as usize)),
             };
-            state.set(place, after);
+            state.values[place] = after;
         }
         if chains_after(insn) {
             // The privilege level may have changed, and with it `Cpu::tlb_active_base`.
-            state.registers[TLB_BASE as usize] = Form::constant(HOST_BIAS as i64);
+            state.values[TLB_BASE as usize] = Form::constant(HOST_BIAS as i64);
         }
     }
-}
-
-fn guest_slot(guest: u8) -> i64 {
-    register_slot(guest, false).displacement() as i64
-}
-
-fn is_guest_slot(place: Place) -> bool {
-    let first = guest_slot(0);
-    matches!(place, Place::Memory(CPU_POINTER, at) if (first..first + 16 * 8).contains(&at))
 }
 
 /// Instructions with a memory operand that `operand_access` does not list and that only read it.
