@@ -48,6 +48,9 @@
 // the same), 2 in 32-bit compatibility mode.
 #define OVERRIDE_MODE 19
 #define MODE_COMPAT32 2
+// 40 to 49 say what the replay must not compare; they mean nothing here.
+#define FIRST_LABEL_OVERRIDE 40
+#define LAST_LABEL_OVERRIDE 49
 
 
 #define PAGE_FAULT_VECTOR 14
@@ -332,7 +335,7 @@ int main(int argc, char **argv) {
             else if (reg == OVERRIDE_MXCSR) memcpy(entry.fx + 24, &value, 4);
             else if (reg == OVERRIDE_FCW) memcpy(entry.fx + 0, &value, 2);
             else if (reg == OVERRIDE_MODE) entry.compat32 = value == MODE_COMPAT32;
-            else return 3;
+            else if (reg < FIRST_LABEL_OVERRIDE || reg > LAST_LABEL_OVERRIDE) return 3;
         }
         struct entry_state initial = entry;
         memset(code, 0, probe ? PROBE_CODE_BYTES : CODE_MAP);
