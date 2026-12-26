@@ -119,6 +119,111 @@ jobs:
         UEMULATOR_TEST_HOST_VECTOR: ${{ matrix.host_vector }}
       run: cargo nextest run --release ${{ matrix.args }}
 
+  host-mmu:
+    # The JIT's code inside a KVM VM (docs/plans/53-host-mmu-vm.md), for everything that can run
+    # there: the differential corpus, and what depends on whose stores and invalidations are seen
+    # when. ubuntu-latest is x86_64; GitHub's arm64 runners have no /dev/kvm.
+    name: host mmu (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: jit
+          id: jit
+          filter: test(/^jit::/)
+        - name: smp and dirty log
+          id: machine
+          filter: test(/^cpu::(dirty_tests|smp|host_mmu)/) | test(/^machine::/)
+    steps:
+    - name: harden runner
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+      with:
+        egress-policy: audit
+
+    - name: checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: open /dev/kvm
+      # The runner has KVM but leaves the device to root and the kvm group.
+      run: |
+        sudo chmod 0666 /dev/kvm
+        test -w /dev/kvm
+
+    - name: cache cargo
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        key: host-mmu-${{ matrix.id }}
+        # Pull requests read main's cache; only main writes it, so they cannot evict it.
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+
+    - name: cache nextest
+      id: nextest-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cargo/bin/cargo-nextest
+        key: nextest-${{ runner.os }}-${{ hashFiles('hack/ci/Cargo.lock') }}
+
+    - name: install nextest
+      if: steps.nextest-cache.outputs.cache-hit != 'true'
+      # The version comes from hack/ci/Cargo.lock, which Dependabot keeps current.
+      # --force: rust-cache restores ~/.cargo/bin without cargo's install records,
+      # so after a version bump misses the nextest cache the old binary is still
+      # there and an unforced install refuses to replace it.
+      run: |
+        version=$(awk '/^name = "cargo-nextest"$/ { getline; gsub(/[^0-9.]/, "", $3); print $3 }' hack/ci/Cargo.lock)
+        test -n "${version}"
+        cargo install --locked --force cargo-nextest --version "${version}"
+
+    - name: cargo nextest
+      env:
+        # `on` for every machine and vCPU the tests make, and a failure where the VM cannot be had,
+        # so a runner without KVM does not pass by testing the soft TLB again.
+        UEMULATOR_TEST_HOST_MMU: "on"
+        UEMULATOR_TEST_REQUIRE_HOST_MMU: "1"
+      run: cargo nextest run --release -p uemulator --lib -E '${{ matrix.filter }}'
+
+  check-hosts:
+    # Nothing else here compiles the backends of the other platforms. Type checks only: they need
+    # no linker, SDK or runner of the platform, and show nothing about whether the code works.
+    name: check other hosts
+    runs-on: ubuntu-latest
+    env:
+      TARGETS: >-
+        aarch64-unknown-linux-gnu
+        aarch64-apple-darwin
+        x86_64-apple-darwin
+        aarch64-pc-windows-msvc
+        x86_64-pc-windows-msvc
+    steps:
+    - name: harden runner
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+      with:
+        egress-policy: audit
+
+    - name: checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: install targets
+      run: rustup target add ${TARGETS}
+
+    - name: cargo check the library
+      run: |
+        for target in ${TARGETS}; do
+          cargo check --release -p uemulator --all-targets --target "${target}"
+        done
+
+    - name: cargo check the Apple app's library
+      run: |
+        for target in aarch64-apple-darwin x86_64-apple-darwin; do
+          cargo check --release -p uemulator-apple --all-targets --target "${target}"
+        done
+
   clippy:
     name: clippy
     runs-on: ubuntu-latest

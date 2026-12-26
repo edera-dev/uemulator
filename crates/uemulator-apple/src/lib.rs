@@ -19,8 +19,8 @@ use std::thread::JoinHandle;
 use uemulator::{
     BlockBackend, ConsoleHandle, ConsoleKind, Cursor, Disk, DisplayHandle, DisplayMode,
     EmulatedMachine, Error, ExitReason, FileJitCacheStore, FileKeyValueStore, FileSnapshotSink,
-    FileSnapshotSource, ImageFile, InputHandle, JitMode, MachineConfig, PointerButton, RawImage,
-    ScreenMirror, SmpMode, StopHandle, Udisk,
+    FileSnapshotSource, HostMmuMode, ImageFile, InputHandle, JitMode, MachineConfig, PointerButton,
+    RawImage, ScreenMirror, SmpMode, StopHandle, Udisk,
 };
 
 // `ua_config.options`: the web build's OPTION_* bits (crates/uemulator-web/src/lib.rs), so one set
@@ -64,6 +64,12 @@ const FIRMWARE_NONE: u32 = 0;
 const FIRMWARE_UEFI: u32 = 1;
 /// The library's BIOS boots the first disk (`MachineConfig::boot_disk`); no image.
 const FIRMWARE_BIOS: u32 = 2;
+
+// `ua_config.host_mmu`; mirrored in include/uemulator.h. Any other value is `HOST_MMU_AUTO`.
+const HOST_MMU_AUTO: u32 = 0;
+const HOST_MMU_ON: u32 = 1;
+const HOST_MMU_OFF: u32 = 2;
+
 /// Bytes in a MAC address.
 const MAC_BYTES: usize = 6;
 /// The first octet of the NIC's MAC: locally administered, unicast (bits 1 and 0 of the first
@@ -122,6 +128,7 @@ pub struct Config {
     resume_path: *const c_char,
     jit_cache_path: *const c_char,
     jit_cache_mib: u32,
+    host_mmu: u32,
 }
 
 // The header's layout on the 64-bit Apple targets: a field moved or resized here and not there
@@ -139,6 +146,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Config, resume_path) == 160);
     assert!(std::mem::offset_of!(Config, jit_cache_path) == 168);
     assert!(std::mem::offset_of!(Config, jit_cache_mib) == 176);
+    assert!(std::mem::offset_of!(Config, host_mmu) == 180);
     assert!(size_of::<Config>() == 184);
     // The header's UA_DEFAULT_JIT_CACHE_MIB.
     assert!(uemulator::DEFAULT_JIT_CACHE_MIB == 128);
@@ -204,6 +212,14 @@ impl Context {
     }
 }
 
+fn host_mmu_mode(value: u32) -> HostMmuMode {
+    match value {
+        HOST_MMU_ON => HostMmuMode::On,
+        HOST_MMU_OFF => HostMmuMode::Off,
+        _ => HostMmuMode::Auto,
+    }
+}
+
 /// The caller's buffers, copied, so a machine can be configured twice (`create`'s JIT fallback).
 struct Settings {
     kernel: Vec<u8>,
@@ -219,6 +235,7 @@ struct Settings {
     resume_path: Option<String>,
     /// The persistent JIT cache file and its cap in bytes; `None` keeps none.
     jit_cache: Option<(String, usize)>,
+    host_mmu: HostMmuMode,
     memory_mib: usize,
     cpus: usize,
     options: u32,
@@ -280,6 +297,7 @@ impl Settings {
             jit_cache: path(config.jit_cache_path)
                 .filter(|_| config.jit_cache_mib > 0)
                 .map(|path| (path, (config.jit_cache_mib as usize) << 20)),
+            host_mmu: host_mmu_mode(config.host_mmu),
             kernel: bytes(config.kernel, config.kernel_len),
             initrd: bytes(config.initrd, config.initrd_len),
             firmware: (!firmware.is_empty()).then_some(firmware),
@@ -316,6 +334,7 @@ impl Settings {
                 SmpMode::Auto
             })
             .jit(jit)
+            .host_mmu(self.host_mmu)
             .console(if has(OPTION_SERIAL_CONSOLE) {
                 ConsoleKind::Serial
             } else {
@@ -933,6 +952,7 @@ mod tests {
             resume_path: std::ptr::null(),
             jit_cache_path: std::ptr::null(),
             jit_cache_mib: 0,
+            host_mmu: HOST_MMU_AUTO,
         }
     }
 
@@ -1110,6 +1130,21 @@ mod tests {
                 .contains("machine.snapshot")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_mmu_values_are_the_headers_and_anything_else_is_auto() {
+        let kernel = waiting_kernel();
+        for (value, mode) in [
+            (HOST_MMU_AUTO, HostMmuMode::Auto),
+            (HOST_MMU_ON, HostMmuMode::On),
+            (HOST_MMU_OFF, HostMmuMode::Off),
+            (HOST_MMU_OFF + 1, HostMmuMode::Auto),
+        ] {
+            let mut config = config(&kernel);
+            config.host_mmu = value;
+            assert_eq!(unsafe { Settings::copy(&config) }.host_mmu, mode);
+        }
     }
 
     // The JIT's code goes to `jit_cache_path` when the machine ends and comes back from it at

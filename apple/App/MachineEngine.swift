@@ -123,6 +123,13 @@ struct DiskImage {
     var readOnly: Bool
 }
 
+// machine.toml's `host_mmu` (the raw values are its strings): whether the JIT's code may run in a
+// small Hypervisor.framework VM whose page tables translate guest addresses
+// (docs/plans/53-host-mmu-vm.md).
+enum HostMmuChoice: String {
+    case auto, on, off
+}
+
 struct MachineSettings {
     // Empty: no kernel, and the UEFI firmware boots the disks.
     var kernel: Data
@@ -136,6 +143,8 @@ struct MachineSettings {
     var jitCacheMib: UInt32 = 0
     // The WebKit engine's (`jit-cache-wasm.bin`), under the same size.
     var webJitCache: URL?
+    // Native engine only, and only on macOS does it change anything.
+    var hostMmu = HostMmuChoice.auto
     // Where `suspend` writes the machine's snapshot, and one to resume from instead of booting
     // (deleted by the engine once the machine runs again: its disks then move on).
     var suspendTo: URL?

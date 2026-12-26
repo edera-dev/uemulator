@@ -1,7 +1,7 @@
 //! The options every way of booting shares. They come in groups so each command takes exactly the
 //! ones that mean something to it:
 //!
-//! - `HardwareArgs`: memory, disks, NICs, consoles, display, JIT. Every command that describes a
+//! - `HardwareArgs`: memory, disks, NICs, consoles, display, JIT and its host MMU. Every command that describes a
 //!   machine.
 //! - `LinuxArgs`: command line, reboot behaviour and the hypervisor the kernel can run under. Not
 //!   on firmware boots, which have none of them.
@@ -250,6 +250,30 @@ pub enum SmpArg {
     Threads,
 }
 
+/// `--host-mmu MODE`: whether the JIT's code may run in a small VM whose page tables translate the
+/// guest's addresses (`docs/plans/53-host-mmu-vm.md`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostMmuArg {
+    /// For the guest code that gains from it, where this process may use the host's hypervisor
+    #[default]
+    Auto,
+    /// For all code that can run this way, which slows much of it down: tests and measurements
+    On,
+    /// Never: the JIT's code looks guest addresses up itself
+    Off,
+}
+
+impl HostMmuArg {
+    pub fn library(self) -> uemulator::HostMmuMode {
+        match self {
+            HostMmuArg::Auto => uemulator::HostMmuMode::Auto,
+            HostMmuArg::On => uemulator::HostMmuMode::On,
+            HostMmuArg::Off => uemulator::HostMmuMode::Off,
+        }
+    }
+}
+
 /// `--disk PATH[,ro]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskSpec {
@@ -373,6 +397,11 @@ pub struct HardwareArgs {
     /// The most compiled code the persistent JIT cache keeps, in MiB (0 keeps none) [default: 128]
     #[arg(long, value_name = "MIB")]
     pub jit_cache_size: Option<usize>,
+    /// Let the host's MMU translate guest addresses for the JIT's code, by running that code in a
+    /// small VM (KVM, Hypervisor.framework, Windows Hypervisor Platform). A host without a
+    /// hypervisor this process may use runs as with off [default: auto]
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub host_mmu: Option<HostMmuArg>,
     /// Leave out the virtio-rng device that feeds the guest's entropy pool from the host;
     /// `--disable-rng=false` turns it back on
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
@@ -824,6 +853,9 @@ pub struct Settings {
     /// MiB; `None` is `uemulator::DEFAULT_JIT_CACHE_MIB`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jit_cache_size: Option<usize>,
+    /// `None` is `auto`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_mmu: Option<HostMmuArg>,
     pub disable_rng: bool,
     pub iommu: bool,
     /// `None` is the library's default (on).
@@ -957,6 +989,9 @@ impl Settings {
         }
         if hardware.jit_cache_size.is_some() {
             self.jit_cache_size = hardware.jit_cache_size;
+        }
+        if hardware.host_mmu.is_some() {
+            self.host_mmu = hardware.host_mmu;
         }
         if let Some(disable_rng) = hardware.disable_rng {
             self.disable_rng = disable_rng;
@@ -1315,6 +1350,7 @@ mod tests {
             disable_jit: false,
             disable_jit_persist: true,
             jit_cache_size: Some(256),
+            host_mmu: Some(HostMmuArg::Off),
             disable_rng: true,
             iommu: true,
             acpi: Some(false),
@@ -1446,5 +1482,40 @@ mod tests {
         kept.add(&back_on, &LinuxArgs::default(), Vec::new());
         assert!(!kept.disable_jit_persist);
         assert_eq!(kept.jit_cache_size, Some(64));
+    }
+
+    #[test]
+    fn the_host_mmu_mode_survives_machine_toml_and_defaults_to_auto() {
+        let old: Settings = toml::from_str("memory = 1024\n").unwrap();
+        assert_eq!(old.host_mmu, None);
+        assert_eq!(
+            old.host_mmu.unwrap_or_default().library(),
+            uemulator::HostMmuMode::Auto,
+            "a machine.toml without the key"
+        );
+        assert!(
+            !toml::to_string(&old).unwrap().contains("host_mmu"),
+            "a choice nobody made is not saved"
+        );
+        for (mode, name, library) in [
+            (HostMmuArg::Auto, "auto", uemulator::HostMmuMode::Auto),
+            (HostMmuArg::On, "on", uemulator::HostMmuMode::On),
+            (HostMmuArg::Off, "off", uemulator::HostMmuMode::Off),
+        ] {
+            assert_eq!(mode.library(), library);
+            let mut settings = old.clone();
+            let chosen = HardwareArgs {
+                host_mmu: Some(mode),
+                ..HardwareArgs::default()
+            };
+            settings.add(&chosen, &LinuxArgs::default(), Vec::new());
+            let text = toml::to_string(&settings).unwrap();
+            assert!(text.contains(&format!("host_mmu = \"{name}\"")), "{text}");
+            assert_eq!(toml::from_str::<Settings>(&text).unwrap(), settings);
+            // Not given: kept.
+            let mut kept = settings.clone();
+            kept.add(&HardwareArgs::default(), &LinuxArgs::default(), Vec::new());
+            assert_eq!(kept, settings);
+        }
     }
 }

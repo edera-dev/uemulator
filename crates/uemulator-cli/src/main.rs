@@ -1268,7 +1268,9 @@ mod tests {
     use clap::error::ErrorKind;
 
     use super::*;
-    use crate::args::{ConsoleArg, DiskSpec, DiskStep, NetLink, NetModel, Nic, parse_disk_spec};
+    use crate::args::{
+        ConsoleArg, DiskSpec, DiskStep, HostMmuArg, NetLink, NetModel, Nic, parse_disk_spec,
+    };
     use crate::bootstrap::BootstrapRecord;
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -2419,6 +2421,23 @@ mod tests {
         assert_eq!(
             hardware(&["--jit-cache-size", "64"]).jit_cache_size,
             Some(64)
+        );
+        assert_eq!(hardware(&[]).host_mmu, None);
+        assert_eq!(
+            hardware(&["--host-mmu", "on"]).host_mmu,
+            Some(HostMmuArg::On)
+        );
+        assert_eq!(
+            hardware(&["--host-mmu=off"]).host_mmu,
+            Some(HostMmuArg::Off)
+        );
+        assert_eq!(
+            hardware(&["--host-mmu", "auto"]).host_mmu,
+            Some(HostMmuArg::Auto)
+        );
+        assert_eq!(
+            error_kind(&["advanced", "boot", "--kernel", "k", "--host-mmu", "yes"]),
+            ErrorKind::InvalidValue
         );
         assert_eq!(hardware(&[]).secure_boot, None);
         assert_eq!(hardware(&["--secure-boot"]).secure_boot, Some(true));

@@ -418,6 +418,7 @@ fn build_config(
     if settings.disable_jit {
         cfg = cfg.jit(JitMode::Off);
     }
+    cfg = cfg.host_mmu(settings.host_mmu.unwrap_or_default().library());
     if purpose == Purpose::Run
         && let Some((path, bytes)) = jit_cache(settings, runtime)
     {
@@ -1809,6 +1810,8 @@ mod tests {
             &["--console", "serial"],
             &["--time", "1700000000"],
             &["--debug", "--verify", "--disable-jit"],
+            &["--host-mmu", "on"],
+            &["--host-mmu", "off", "--disable-jit"],
             &["--cmdline", "console=ttyS0", "--append", "quiet"],
         ] {
             assert!(build(flags, Some(vec![1, 2, 3])).is_ok(), "{flags:?}");
