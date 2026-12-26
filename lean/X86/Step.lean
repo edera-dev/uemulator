@@ -292,6 +292,156 @@ def execString (start : Address) (op : StringOp) (rep : Repeat) (w aw : Width)
       let before := if compares then some (s.resume.getD s.flags) else none
       modify ({ · with rip := start, resume := before })
 
+def execBcd (op : BcdOp) : Exec M Unit := do
+  let f ← getFlags
+  let al ← getReg .b8 .rax
+  let ax ← getReg .b16 .rax
+  -- aam and aad define only the flags of the result
+  let binary (value : BitVec 8) : Flags := Alu.withResult { f with cf := none, of := none, af := none } value
+  match op with
+  | .daa | .das =>
+    let (r, f) := Alu.decimalAdjust f (op = .das) al (← known f.cf "CF") (← known f.af "AF")
+    setReg .b8 .rax r
+    setFlags f
+  | .aaa | .aas =>
+    let (r, f) := Alu.asciiAdjust f (op = .aas) ax (← known f.af "AF")
+    setReg .b16 .rax r
+    setFlags f
+  | .aam base =>
+    if base = 0 then raise .divide
+    setReg .b16 .rax ((al / base) ++ (al % base) : BitVec 16)
+    setFlags (binary (al % base))
+  | .aad base =>
+    let r := al + (ax >>> 8).setWidth 8 * base
+    setReg .b16 .rax (r.setWidth 16)
+    setFlags (binary r)
+
+/-! ### Vectors -/
+
+def getVec (r : VecReg) : Exec M (BitVec 256) := return ((← get).vec[r]).setWidth 256
+
+/-- Writes a result of the form's size. -/
+def setVec (form : VecForm) (dst : VecReg) (value : BitVec 256) : Exec M Unit := do
+  let s ← get
+  let mask := BitVec.twoPow 512 (8 * form.bytes) - 1
+  let above := if form.vex then 0 else s.vec[dst] &&& ~~~mask
+  set { s with vec := s.vec.set dst (above ||| value.setWidth 512 &&& mask) }
+
+/-- A misaligned operand is #GP before its pages are looked at. -/
+def vectorAddress (m : MemOperand) (access : Access) (count : Nat) (aligned : Bool) :
+    Exec M Address := do
+  let (through, a) ← addressOf m (access = .write)
+  if aligned ∧ a.toNat % count ≠ 0 then raise (.protection 0)
+  checkAccess through access a count
+  return a
+
+def readVec (src : VecOperand) (count : Nat) (aligned : Bool) : Exec M (BitVec 256) := do
+  match src with
+  | .reg r => getVec r
+  | .mem m =>
+    let a ← vectorAddress m .read count aligned
+    return readVector (← get).mem a count
+
+def writeVecMemory (m : MemOperand) (count : Nat) (aligned : Bool) (value : BitVec 256) :
+    Exec M Unit := do
+  let a ← vectorAddress m .write count aligned
+  modify fun s => { s with mem := writeVector s.mem a value count }
+
+def execVector (form : VecForm) (insn : VecInsn) : Exec M Unit := do
+  let bits := 8 * form.bytes
+  let put := setVec form
+  let full (src : VecOperand) := readVec src form.bytes (!form.vex)
+  match insn with
+  | .lanes op dst a b => put dst (op.eval256 (← getVec a) (← full b))
+  | .shift kind n dst a count =>
+    let count := (← readVec count 16 (!form.vex)).setWidth 64
+    put dst (Vec.mapElements n (Vec.shift kind · count.toNat) (← getVec a))
+  | .extend signed narrow broad dst src =>
+    let source ← readVec src (form.bytes * narrow / broad) false
+    put dst <| Vec.build 256 broad (256 / broad) fun i =>
+      let e := Vec.element narrow source i
+      if signed then e.signExtend broad else e.setWidth broad
+  | .load count aligned dst src =>
+    put dst ((← readVec src count aligned) &&& (BitVec.twoPow 256 (8 * count) - 1))
+  | .store count aligned first dst src =>
+    let value := (← getVec src) >>> (8 * count * first) &&& (BitVec.twoPow 256 (8 * count) - 1)
+    match dst with
+    -- vextracti128 has VEX.L for its source, and clears its destination above the lane as any
+    | .reg r => put r value
+    | .mem m => writeVecMemory m count aligned value
+  | .insert n to from' dst a src =>
+    let new := Vec.element n (← readVec src (n / 8) false) from'
+    let old ← getVec a
+    put dst (Vec.build 256 n (256 / n) fun i => if i = to then new else Vec.element n old i)
+  | .insertSingle imm dst a src =>
+    let from' := match src with | .reg _ => imm >>> 6 &&& 3 | .mem _ => 0
+    let new := Vec.element 32 (← readVec src 4 false) from'
+    let old ← getVec a
+    put dst (Vec.build 256 32 4 fun i =>
+      if imm.testBit i then 0 else if i = imm >>> 4 &&& 3 then new else Vec.element 32 old i)
+  | .fromGeneral w dst src => put dst ((← readOperand w src).setWidth 256)
+  | .insertGeneral w to dst a src =>
+    let new ← readOperand w src
+    let old ← getVec a
+    put dst (Vec.build 256 w.bits (256 / w.bits) fun i =>
+      if i = to then new else Vec.element w.bits old i)
+  | .toGeneral w first dst src =>
+    let value := Vec.element w.bits (← getVec src) first
+    match dst with
+    | .mem _ => writeOperand w dst value
+    -- a register is written whole
+    | _ => writeOperand .b64 dst (value.setWidth 64)
+  | .signs n dst src => setReg .b64 dst (Vec.signs n (bits / n) (← getVec src))
+  | .test signsOf a b =>
+    let x ← getVec a
+    let y ← full b
+    let looked : BitVec 256 := match signsOf with
+      | none => BitVec.twoPow 256 bits - 1
+      | some n => Vec.build 256 n (bits / n) fun _ => BitVec.twoPow n (n - 1)
+    let f ← getFlags
+    setFlags { f with zf := some (x &&& y &&& looked == 0), cf := some (~~~x &&& y &&& looked == 0)
+                      of := some false, af := some false, pf := some false, sf := some false }
+  | .blendBySign n dst a b mask =>
+    put dst (Vec.blendBySign n (← getVec a) (← full b) (← getVec mask))
+  | .broadcast n dst src =>
+    let e := Vec.element n (← readVec src (n / 8) false) 0
+    put dst (Vec.build 256 n (256 / n) fun _ => e)
+  | .permuteQwords imm dst src =>
+    let source ← full src
+    put dst (Vec.build 256 64 4 fun i => Vec.element 64 source (imm >>> (2 * i) &&& 3))
+  | .permuteDwords dst a b =>
+    let index ← getVec a
+    let source ← full b
+    put dst (Vec.build 256 32 8 fun i =>
+      Vec.element 32 source ((Vec.element 32 index i).toNat &&& 7))
+  | .permuteLanes imm dst a b =>
+    let x ← getVec a
+    let y ← full b
+    put dst (Vec.chooseLane x y (imm >>> 4) ++ Vec.chooseLane x y imm : BitVec 256)
+  | .maskedLoad n dst mask src =>
+    let mask ← getVec mask
+    let value ← (List.range (bits / n)).foldlM (init := 0#256) fun r i => do
+      if !(Vec.element n mask i).msb then return r
+      let a ← maskedAddress src .read n i
+      return r ||| readVector (← get).mem a (n / 8) <<< (n * i)
+    put dst value
+  | .maskedStore n dst mask src =>
+    let mask ← getVec mask
+    let value ← getVec src
+    let selected := (List.range (bits / n)).filter fun i => (Vec.element n mask i).msb
+    -- every element is checked before any is written
+    let addresses ← selected.mapM fun i => return (i, ← maskedAddress dst .write n i)
+    for (i, a) in addresses do
+      modify fun s => { s with mem := writeVector s.mem a (value >>> (n * i)) (n / 8) }
+  | .zero all =>
+    modify fun s => { s with vec := Vector.ofFn fun i =>
+      -- 32-bit code leaves alone the registers it cannot name
+      if i.val ≥ (if s.mode = .long64 then 16 else 8) then s.vec[i] else if all then 0 else (s.vec[i].setWidth 128).setWidth 512 }
+where
+  maskedAddress (m : MemOperand) (access : Access) (n i : Nat) : Exec M Address :=
+    vectorAddress { m with displacement := m.displacement + BitVec.ofNat 64 (n / 8 * i) } access
+      (n / 8) false
+
 /-- Runs one instruction. `start` is its address; the state's rip is already past it. -/
 def exec (start : Address) : Insn → Exec M Unit
   | .alu op w dst src => do
@@ -475,6 +625,8 @@ def exec (start : Address) : Insn → Exec M Unit
     let a := aw.truncate ((← get).reg .rbx + (← getReg .b8 .rax).setWidth 64)
     throughSegment segment false
     setReg .b8 .rax (← load .data .b8 a)
+  | .bcd op => execBcd op
+  | .vector form insn => execVector form insn
   | .nop => pure ()
   -- privileged; the recorder uses it to end a case
   | .hlt => raise (.protection 0)

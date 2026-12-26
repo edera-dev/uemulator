@@ -1,4 +1,5 @@
 import X86.State
+import X86.Vector
 
 /-! Decoded instructions: what is left once prefixes, ModRM and SIB are read. -/
 
@@ -81,6 +82,62 @@ inductive LoopKind where
   | jcxz | loop | loope | loopne
 deriving DecidableEq, Repr
 
+inductive BcdOp where
+  | daa | das | aaa | aas
+  | aam (base : BitVec 8)
+  | aad (base : BitVec 8)
+deriving DecidableEq, Repr
+
+inductive VecOperand where
+  | reg (r : VecReg)
+  | mem (m : MemOperand)
+deriving DecidableEq, Repr
+
+/-- How an instruction with a vector operand is encoded, which decides three things: a VEX one
+clears its destination above the result and a legacy one leaves that alone; only a legacy one needs
+its memory operand aligned; and only VEX has 32-byte vectors. -/
+structure VecForm where
+  vex : Bool
+  bytes : Nat
+deriving DecidableEq, Repr
+
+inductive VecInsn where
+  /-- An operation on each lane. The ones with a single source take it from `b`. -/
+  | lanes (op : Vec.Op) (dst a : VecReg) (b : VecOperand)
+  /-- A shift of every element by the low 64 bits of a vector. -/
+  | shift (kind : Vec.ShiftKind) (n : Nat) (dst a : VecReg) (count : VecOperand)
+  /-- pmovsx and pmovzx. -/
+  | extend (signed : Bool) (fromBits toBits : Nat) (dst : VecReg) (src : VecOperand)
+  /-- `count` bytes into the low end of a register, zero above. -/
+  | load (count : Nat) (aligned : Bool) (dst : VecReg) (src : VecOperand)
+  /-- `count` bytes from element `first` of that size. To a register they are zero-extended. -/
+  | store (count : Nat) (aligned : Bool) (first : Nat) (dst : VecOperand) (src : VecReg)
+  /-- Element `to` of `n` bits of `a` replaced by element `from'` of `src` (0 in memory). -/
+  | insert (n to from' : Nat) (dst a : VecReg) (src : VecOperand)
+  /-- insertps, whose immediate then clears elements. -/
+  | insertSingle (imm : Nat) (dst a : VecReg) (src : VecOperand)
+  /-- movd, movq and pinsr from a general register or memory; movd clears the rest. -/
+  | fromGeneral (w : Width) (dst : VecReg) (src : Operand)
+  | insertGeneral (w : Width) (to : Nat) (dst a : VecReg) (src : Operand)
+  /-- movd, movq and pextr. -/
+  | toGeneral (w : Width) (first : Nat) (dst : Operand) (src : VecReg)
+  | signs (n : Nat) (dst : Reg) (src : VecReg)
+  /-- ptest, or vtestps and vtestpd, which look at the signs alone. -/
+  | test (signsOf : Option Nat) (a : VecReg) (b : VecOperand)
+  | blendBySign (n : Nat) (dst a : VecReg) (b : VecOperand) (mask : VecReg)
+  | broadcast (n : Nat) (dst : VecReg) (src : VecOperand)
+  /-- vpermq and vpermpd. -/
+  | permuteQwords (imm : Nat) (dst : VecReg) (src : VecOperand)
+  /-- vpermd and vpermps: the indexes are in `a`. -/
+  | permuteDwords (dst a : VecReg) (b : VecOperand)
+  | permuteLanes (imm : Nat) (dst a : VecReg) (b : VecOperand)
+  /-- vpmaskmov and vmaskmovp. An element that is not selected cannot fault. -/
+  | maskedLoad (n : Nat) (dst mask : VecReg) (src : MemOperand)
+  | maskedStore (n : Nat) (dst : MemOperand) (mask src : VecReg)
+  /-- vzeroupper, or vzeroall. -/
+  | zero (all : Bool)
+deriving DecidableEq, Repr
+
 inductive Insn where
   | alu (op : AluOp) (w : Width) (dst src : Operand)
   | test (w : Width) (a b : Operand)
@@ -134,6 +191,9 @@ inductive Insn where
   | crc32 (w : Width) (dst : Reg) (src : Operand)
   | string (op : StringOp) (rep : Repeat) (w addressWidth : Width) (segment : Option Segment)
   | xlat (addressWidth : Width) (segment : Option Segment)
+  /-- Decimal adjustments, which 64-bit code does not have. -/
+  | bcd (op : BcdOp)
+  | vector (form : VecForm) (insn : VecInsn)
   | nop
   | hlt
   | int3

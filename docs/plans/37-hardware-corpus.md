@@ -1,6 +1,6 @@
 # Hardware corpus: instruction and program tests recorded on real silicon
 
-**Status:** implemented. 44,361 cases in 27 categories (`crates/uemulator/src/cpu/hwcorpus/`), each run on the interpreter and on the JIT, and every one matches the hardware but the three `canonical_target` cases below; and a map of which encodings are #UD over the whole opcode space. The 667 x87 and long-double cases that once failed against the f64 x87 pass on the exact 80-bit one (below).
+**Status:** implemented. 44,938 cases in 27 categories (`crates/uemulator/src/cpu/hwcorpus/`), each run on the interpreter and on the JIT, and every one matches the hardware but the three `canonical_target` cases below; and a map of which encodings are #UD over the whole opcode space. The 667 x87 and long-double cases that once failed against the f64 x87 pass on the exact 80-bit one (below).
 
 The other instruction tests take their expected values from scalar models written next to them, and the differential tests (08) compare the JIT with the interpreter. Neither catches a misreading of the manual that the model's author shares. The corpus takes its expectations from an x86 CPU instead: snippets and compiled C programs run natively, the full architectural state afterwards is recorded, and each case becomes a unit test that replays the same start on the emulator and compares everything.
 
@@ -54,9 +54,9 @@ What a sweep leaves out is listed at the top of `sweep.py`: results that are not
 | system | 1069 | privileged instructions, I/O and system registers from user mode, segment loads, far transfers, flags a program may change, the trap flag, #DE and FS and GS bases |
 | addressing | 1594 | every ModRM and SIB form with address-size and segment prefixes, 16-bit addressing, and rip-relative operands |
 | state | 424 | fxsave, xsave and their kin, x87 environment images and MXCSR |
-| sweep64, sweep32 | 13160, 6536 | every legacy encoding, in 64-bit and in 32-bit code |
+| sweep64, sweep32 | 13256, 7017 | every legacy encoding, in 64-bit and in 32-bit code |
 | sweep_vex, sweep_vex32 | 2375, 729 | every VEX encoding, and every VEX opcode in 32-bit code |
-| sweep_evex, sweep_evex32 | 4905, 650 | every EVEX encoding, and every EVEX opcode in 32-bit code |
+| sweep_evex, sweep_evex32 | 4905, 651 | every EVEX encoding, and every EVEX opcode in 32-bit code |
 | programs | 1395 | real-world C kernels (sorting, hashing, SHA-256, base64, bignums, matrix math, a bytecode VM, ...) as gcc and clang compile them at -O0 through -O3 for x86-64-v1 through v4 and znver4 |
 
 Transcendentals (fsin, fpatan, f2xm1, ...) are not recorded: Intel and AMD approximate them differently, so one vendor's results are no oracle for the other.

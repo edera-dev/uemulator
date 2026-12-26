@@ -254,7 +254,12 @@ def oneByte (c : Context) (op : Nat) : Dec Insn := do
     | 0 | 1 => let m ← c.modrm; return .alu kind w (c.rm w m) (c.reg w m)
     | 2 | 3 => let m ← c.modrm; return .alu kind w (c.reg w m) (c.rm w m)
     | 4 | 5 => return .alu kind w acc (← c.immediate w)
-    | _ => if long then undefined else unmodelled "segment push, pop or BCD"
+    | _ => if long then undefined else match op with
+      | 0x27 => return .bcd .daa
+      | 0x2f => return .bcd .das
+      | 0x37 => return .bcd .aaa
+      | 0x3f => return .bcd .aas
+      | _ => unmodelled "segment push or pop"
   else if op < 0x50 then
     -- 64-bit code has REX here
     let w := c.operandWidth
@@ -347,6 +352,8 @@ def oneByte (c : Context) (op : Nat) : Dec Insn := do
     return .enter c.stackWidth (BitVec.ofNat 64 size)
   | 0xc9 => return .leave c.stackWidth
   | 0xcc => return .int3
+  | 0xd4 => if long then undefined else return .bcd (.aam (BitVec.ofNat 8 (← byte)))
+  | 0xd5 => if long then undefined else return .bcd (.aad (BitVec.ofNat 8 (← byte)))
   | 0xd7 => return .xlat c.addressWidth c.p.segment
   | 0xe0 | 0xe1 | 0xe2 | 0xe3 =>
     let kind := match op with
@@ -365,6 +372,441 @@ def oneByte (c : Context) (op : Nat) : Dec Insn := do
   | 0xf6 | 0xf7 => group3 c op
   | 0xfe | 0xff => group5 c op
   | _ => unmodelled s!"opcode {hex2 op}"
+
+/-! ### Vector instructions -/
+
+/-- What a legacy or VEX encoding of a vector instruction says before its ModRM. -/
+structure VecContext where
+  c : Context
+  /-- The mandatory prefix as VEX numbers it: none, 66, F3, F2. -/
+  pp : Nat
+  vex : Bool := false
+  /-- VEX.L: 32-byte vectors. -/
+  long : Bool := false
+  /-- W. Outside 64-bit code it still chooses among vector instructions, but no general register
+  is 64 bits wide. -/
+  wide : Bool := false
+  /-- The first source of a VEX instruction, and whether vvvv is all ones, as it must be in one
+  that has no use for it. -/
+  source : Nat := 0
+  sourceUnused : Bool := true
+  /-- The extensions of ModRM's registers. -/
+  extension : Nat × Nat × Nat
+
+namespace VecContext
+
+def modrm (v : VecContext) : Dec ModRM :=
+  Decode.modrm v.c.mode v.c.p v.extension.1 v.extension.2.1 v.extension.2.2
+
+def form (v : VecContext) : VecForm := { vex := v.vex, bytes := if v.long then 32 else 16 }
+
+def generalWidth (v : VecContext) : Width :=
+  if v.wide ∧ v.c.mode = .long64 then .b64 else .b32
+
+end VecContext
+
+def vecReg (n : Nat) : VecReg := Fin.ofNat 32 n
+
+def vecRm (m : ModRM) : VecOperand :=
+  match m.rm with
+  | .inl n => .reg (vecReg n)
+  | .inr mem => .mem mem
+
+def generalRm (m : ModRM) : Operand :=
+  match m.rm with
+  | .inl n => .reg (reg4 n)
+  | .inr mem => .mem mem
+
+/-- The lane operations with two sources and no immediate, by map, prefix and opcode. -/
+def laneOp : (map pp op : Nat) → Option Vec.Op
+  | 1, 0, 0x14 => some (.interleaveLow 32)
+  | 1, 1, 0x14 => some (.interleaveLow 64)
+  | 1, 0, 0x15 => some (.interleaveHigh 32)
+  | 1, 1, 0x15 => some (.interleaveHigh 64)
+  | 1, 0, 0x54 | 1, 1, 0x54 | 1, 1, 0xdb => some .and
+  | 1, 0, 0x55 | 1, 1, 0x55 | 1, 1, 0xdf => some .andn
+  | 1, 0, 0x56 | 1, 1, 0x56 | 1, 1, 0xeb => some .or
+  | 1, 0, 0x57 | 1, 1, 0x57 | 1, 1, 0xef => some .xor
+  | 1, 1, 0x60 => some (.interleaveLow 8)
+  | 1, 1, 0x61 => some (.interleaveLow 16)
+  | 1, 1, 0x62 => some (.interleaveLow 32)
+  | 1, 1, 0x63 => some (.pack true 16)
+  | 1, 1, 0x64 => some (.greater 8)
+  | 1, 1, 0x65 => some (.greater 16)
+  | 1, 1, 0x66 => some (.greater 32)
+  | 1, 1, 0x67 => some (.pack false 16)
+  | 1, 1, 0x68 => some (.interleaveHigh 8)
+  | 1, 1, 0x69 => some (.interleaveHigh 16)
+  | 1, 1, 0x6a => some (.interleaveHigh 32)
+  | 1, 1, 0x6b => some (.pack true 32)
+  | 1, 1, 0x6c => some (.interleaveLow 64)
+  | 1, 1, 0x6d => some (.interleaveHigh 64)
+  | 1, 1, 0x74 => some (.equal 8)
+  | 1, 1, 0x75 => some (.equal 16)
+  | 1, 1, 0x76 => some (.equal 32)
+  | 1, 1, 0xd4 => some (.add 64)
+  | 1, 1, 0xd5 => some (.mulLow 16)
+  | 1, 1, 0xd8 => some (.subSaturated false 8)
+  | 1, 1, 0xd9 => some (.subSaturated false 16)
+  | 1, 1, 0xda => some (.min false 8)
+  | 1, 1, 0xdc => some (.addSaturated false 8)
+  | 1, 1, 0xdd => some (.addSaturated false 16)
+  | 1, 1, 0xde => some (.max false 8)
+  | 1, 1, 0xe0 => some (.average 8)
+  | 1, 1, 0xe3 => some (.average 16)
+  | 1, 1, 0xe4 => some (.mulHigh false)
+  | 1, 1, 0xe5 => some (.mulHigh true)
+  | 1, 1, 0xe8 => some (.subSaturated true 8)
+  | 1, 1, 0xe9 => some (.subSaturated true 16)
+  | 1, 1, 0xea => some (.min true 16)
+  | 1, 1, 0xec => some (.addSaturated true 8)
+  | 1, 1, 0xed => some (.addSaturated true 16)
+  | 1, 1, 0xee => some (.max true 16)
+  | 1, 1, 0xf4 => some (.mulWide false)
+  | 1, 1, 0xf5 => some .maddWords
+  | 1, 1, 0xf6 => some .sumOfDifferences
+  | 1, 1, 0xf8 => some (.sub 8)
+  | 1, 1, 0xf9 => some (.sub 16)
+  | 1, 1, 0xfa => some (.sub 32)
+  | 1, 1, 0xfb => some (.sub 64)
+  | 1, 1, 0xfc => some (.add 8)
+  | 1, 1, 0xfd => some (.add 16)
+  | 1, 1, 0xfe => some (.add 32)
+  | 2, 1, 0x00 => some .shuffleBytes
+  | 2, 1, 0x01 => some (.horizontalAdd 16)
+  | 2, 1, 0x02 => some (.horizontalAdd 32)
+  | 2, 1, 0x03 => some .horizontalAddSaturated
+  | 2, 1, 0x04 => some .maddBytes
+  | 2, 1, 0x05 => some (.horizontalSub 16)
+  | 2, 1, 0x06 => some (.horizontalSub 32)
+  | 2, 1, 0x07 => some .horizontalSubSaturated
+  | 2, 1, 0x08 => some (.sign 8)
+  | 2, 1, 0x09 => some (.sign 16)
+  | 2, 1, 0x0a => some (.sign 32)
+  | 2, 1, 0x0b => some .mulRound
+  | 2, 1, 0x28 => some (.mulWide true)
+  | 2, 1, 0x29 => some (.equal 64)
+  | 2, 1, 0x2b => some (.pack false 32)
+  | 2, 1, 0x37 => some (.greater 64)
+  | 2, 1, 0x38 => some (.min true 8)
+  | 2, 1, 0x39 => some (.min true 32)
+  | 2, 1, 0x3a => some (.min false 16)
+  | 2, 1, 0x3b => some (.min false 32)
+  | 2, 1, 0x3c => some (.max true 8)
+  | 2, 1, 0x3d => some (.max true 32)
+  | 2, 1, 0x3e => some (.max false 16)
+  | 2, 1, 0x3f => some (.max false 32)
+  | 2, 1, 0x40 => some (.mulLow 32)
+  | _, _, _ => none
+
+/-- The lane operations with one source and no immediate. -/
+def unaryLaneOp : (map pp op : Nat) → Option Vec.Op
+  | 1, 2, 0x12 => some .duplicateEvenSingles
+  | 1, 2, 0x16 => some .duplicateOddSingles
+  | 2, 1, 0x1c => some (.abs 8)
+  | 2, 1, 0x1d => some (.abs 16)
+  | 2, 1, 0x1e => some (.abs 32)
+  | 2, 1, 0x41 => some .minimumPosition
+  | _, _, _ => none
+
+/-- The element widths of pmovsx and pmovzx, by the low bits of their opcodes. -/
+def extension : Nat → Option (Nat × Nat)
+  | 0 => some (8, 16) | 1 => some (8, 32) | 2 => some (8, 64)
+  | 3 => some (16, 32) | 4 => some (16, 64) | 5 => some (32, 64)
+  | _ => none
+
+/-- psrlw, psrad, psllq and the rest: the kind of shift and the element's width. -/
+def shiftByVector : Nat → Option (Vec.ShiftKind × Nat)
+  | 0xd1 => some (.logical, 16) | 0xd2 => some (.logical, 32) | 0xd3 => some (.logical, 64)
+  | 0xe1 => some (.arithmetic, 16) | 0xe2 => some (.arithmetic, 32)
+  | 0xf1 => some (.left, 16) | 0xf2 => some (.left, 32) | 0xf3 => some (.left, 64)
+  | _ => none
+
+/-- Groups 12 to 14. -/
+def shiftGroup (op digit count : Nat) : Option Vec.Op :=
+  let n := if op = 0x71 then 16 else if op = 0x72 then 32 else 64
+  match op, digit with
+  | _, 2 => some (.shiftAll .logical n count)
+  | 0x71, 4 | 0x72, 4 => some (.shiftAll .arithmetic n count)
+  | _, 6 => some (.shiftAll .left n count)
+  | 0x73, 3 => some (.shiftBytes false count)
+  | 0x73, 7 => some (.shiftBytes true count)
+  | _, _ => none
+
+/-- The vector instructions of maps 0F (1), 0F38 (2) and 0F3A (3), legacy and VEX. The mandatory
+prefix of a legacy one is not checked against #UD: another prefix is another instruction, or not
+modelled. -/
+def vector (v : VecContext) (map op : Nat) : Dec Insn := do
+  let name := if v.vex then s!"vex {map} {hex2 op}"
+    else s!"opcode 0f{["", "", "38", "3a"][map]!}{hex2 op}"
+  let done (insn : VecInsn) : Dec Insn := return .vector v.form insn
+  -- VEX.vvvv has to be all ones where it names nothing
+  let twoOperands : Dec Unit := if v.vex ∧ !v.sourceUnused then undefined else pure ()
+  let only128 : Dec Unit := if v.long then undefined else pure ()
+  let only256 : Dec Unit := if v.long then pure () else undefined
+  let wideIs (w : Bool) : Dec Unit := if v.wide = w then pure () else undefined
+  let first (m : ModRM) : VecReg := if v.vex then vecReg v.source else vecReg m.reg
+  let isMem (m : ModRM) : Bool := m.rm matches .inr _
+  let vecMemOnly (m : ModRM) : Dec MemOperand :=
+    match m.rm with | .inr mem => return mem | .inl _ => undefined
+  let regOnly (m : ModRM) : Dec Nat := match m.rm with | .inl n => return n | .inr _ => undefined
+  let bytes := v.form.bytes
+  if let some lanes := laneOp map v.pp op then
+    let m ← v.modrm
+    return ← done (.lanes lanes (vecReg m.reg) (first m) (vecRm m))
+  if let some lanes := unaryLaneOp map v.pp op then
+    twoOperands
+    if op = 0x41 then only128
+    let m ← v.modrm
+    return ← done (.lanes lanes (vecReg m.reg) (vecReg m.reg) (vecRm m))
+  if map = 1 ∧ v.pp = 1 then
+    if let some (kind, n) := shiftByVector op then
+      let m ← v.modrm
+      return ← done (.shift kind n (vecReg m.reg) (first m) (vecRm m))
+  if map = 2 ∧ v.pp = 1 ∧ (op >>> 4 = 2 ∨ op >>> 4 = 3) then
+    if let some (narrow, broad) := extension (op &&& 15) then
+      twoOperands
+      let m ← v.modrm
+      return ← done (.extend (op >>> 4 = 2) narrow broad (vecReg m.reg) (vecRm m))
+  match map, v.pp, op with
+  -- movups, movupd, movaps, movapd, movdqa and movdqu
+  | 1, 0, 0x10 | 1, 1, 0x10 | 1, 0, 0x28 | 1, 1, 0x28 | 1, 1, 0x6f | 1, 2, 0x6f =>
+    twoOperands
+    let m ← v.modrm
+    done (.load bytes (op = 0x28 ∨ op = 0x6f ∧ v.pp = 1) (vecReg m.reg) (vecRm m))
+  | 1, 0, 0x11 | 1, 1, 0x11 | 1, 0, 0x29 | 1, 1, 0x29 | 1, 1, 0x7f | 1, 2, 0x7f =>
+    twoOperands
+    let m ← v.modrm
+    done (.store bytes (op = 0x29 ∨ op = 0x7f ∧ v.pp = 1) 0 (vecRm m) (vecReg m.reg))
+  -- movntps, movntpd, movntdq; movntdqa, lddqu
+  | 1, 0, 0x2b | 1, 1, 0x2b | 1, 1, 0xe7 =>
+    twoOperands
+    let m ← v.modrm
+    done (.store bytes true 0 (.mem (← vecMemOnly m)) (vecReg m.reg))
+  | 2, 1, 0x2a | 1, 3, 0xf0 =>
+    twoOperands
+    let m ← v.modrm
+    done (.load bytes (op = 0x2a) (vecReg m.reg) (.mem (← vecMemOnly m)))
+  -- movss and movsd: a load clears the rest of the lane, a move between registers keeps it
+  | 1, 2, 0x10 | 1, 3, 0x10 | 1, 2, 0x11 | 1, 3, 0x11 =>
+    if v.long then unmodelled "movss with VEX.L"
+    let m ← v.modrm
+    let n := if v.pp = 2 then 32 else 64
+    match m.rm, op with
+    | .inr mem, 0x10 => twoOperands; done (.load (n / 8) false (vecReg m.reg) (.mem mem))
+    | .inr mem, _ => twoOperands; done (.store (n / 8) false 0 (.mem mem) (vecReg m.reg))
+    | .inl rm, 0x10 => done (.insert n 0 0 (vecReg m.reg) (first m) (.reg (vecReg rm)))
+    | .inl rm, _ =>
+      let a := if v.vex then vecReg v.source else vecReg rm
+      done (.insert n 0 0 (vecReg rm) a (.reg (vecReg m.reg)))
+  -- movlps, movhps, movlpd, movhpd; between registers movhlps and movlhps
+  | 1, 0, 0x12 | 1, 1, 0x12 | 1, 0, 0x16 | 1, 1, 0x16 =>
+    only128
+    let m ← v.modrm
+    if v.pp = 1 ∧ !isMem m then undefined
+    let high := op = 0x16
+    done (.insert 64 (if high then 1 else 0) (if high ∨ isMem m then 0 else 1)
+      (vecReg m.reg) (first m) (vecRm m))
+  | 1, 0, 0x13 | 1, 1, 0x13 | 1, 0, 0x17 | 1, 1, 0x17 =>
+    only128
+    twoOperands
+    let m ← v.modrm
+    done (.store 8 false (if op = 0x17 then 1 else 0) (.mem (← vecMemOnly m)) (vecReg m.reg))
+  | 1, 3, 0x12 =>
+    -- movddup reads only 8 bytes for a 16-byte vector
+    twoOperands
+    let m ← v.modrm
+    if v.long then done (.lanes .duplicateEvenDoubles (vecReg m.reg) (vecReg m.reg) (vecRm m))
+    else done (.broadcast 64 (vecReg m.reg) (vecRm m))
+  | 1, 0, 0x50 | 1, 1, 0x50 | 1, 1, 0xd7 =>
+    twoOperands
+    let m ← v.modrm
+    let n := if op = 0xd7 then 8 else if v.pp = 0 then 32 else 64
+    done (.signs n (reg4 m.reg) (vecReg (← regOnly m)))
+  -- movd and movq
+  | 1, 1, 0x6e =>
+    twoOperands
+    only128
+    let m ← v.modrm
+    done (.fromGeneral v.generalWidth (vecReg m.reg) (generalRm m))
+  | 1, 1, 0x7e =>
+    twoOperands
+    only128
+    let m ← v.modrm
+    done (.toGeneral v.generalWidth 0 (generalRm m) (vecReg m.reg))
+  | 1, 2, 0x7e =>
+    twoOperands
+    only128
+    let m ← v.modrm
+    done (.load 8 false (vecReg m.reg) (vecRm m))
+  | 1, 1, 0xd6 =>
+    twoOperands
+    only128
+    let m ← v.modrm
+    done (.store 8 false 0 (vecRm m) (vecReg m.reg))
+  | 1, 1, 0x70 | 1, 2, 0x70 | 1, 3, 0x70 =>
+    twoOperands
+    let m ← v.modrm
+    let imm ← byte
+    let kind := if v.pp = 1 then Vec.Op.shuffleDwords imm
+      else if v.pp = 2 then .shuffleHighWords imm else .shuffleLowWords imm
+    done (.lanes kind (vecReg m.reg) (vecReg m.reg) (vecRm m))
+  | 1, 1, 0x71 | 1, 1, 0x72 | 1, 1, 0x73 =>
+    let m ← v.modrm
+    let rm := vecReg (← regOnly m)
+    let imm ← byte
+    let some kind := shiftGroup op m.digit imm | undefined
+    done (.lanes kind (if v.vex then vecReg v.source else rm) rm (.reg rm))
+  | 1, 0, 0x77 =>
+    if !v.vex then unmodelled "emms"
+    twoOperands
+    done (.zero v.long)
+  | 1, 0, 0xc6 | 1, 1, 0xc6 =>
+    let m ← v.modrm
+    let imm ← byte
+    done (.lanes (if v.pp = 0 then .selectSingles imm else .selectDoubles imm)
+      (vecReg m.reg) (first m) (vecRm m))
+  | 1, 1, 0xc4 =>
+    only128
+    let m ← v.modrm
+    done (.insertGeneral .b16 ((← byte) &&& 7) (vecReg m.reg) (first m) (generalRm m))
+  | 1, 1, 0xc5 =>
+    only128
+    twoOperands
+    let m ← v.modrm
+    let rm := vecReg (← regOnly m)
+    done (.toGeneral .b16 ((← byte) &&& 7) (.reg (reg4 m.reg)) rm)
+  | 2, 1, 0x10 | 2, 1, 0x14 | 2, 1, 0x15 =>
+    if v.vex then unmodelled name
+    let m ← v.modrm
+    let n := if op = 0x10 then 8 else if op = 0x14 then 32 else 64
+    done (.blendBySign n (vecReg m.reg) (vecReg m.reg) (vecRm m) (vecReg 0))
+  | 2, 1, 0x17 | 2, 1, 0x0e | 2, 1, 0x0f =>
+    if !v.vex ∧ op ≠ 0x17 then undefined
+    twoOperands
+    if op ≠ 0x17 then wideIs false
+    let m ← v.modrm
+    done (.test (if op = 0x17 then none else if op = 0x0e then some 32 else some 64)
+      (vecReg m.reg) (vecRm m))
+  | 3, 1, 0x0c | 3, 1, 0x0d | 3, 1, 0x0e | 3, 1, 0x0f =>
+    let m ← v.modrm
+    let imm ← byte
+    let kind : Vec.Op := match op with
+      | 0x0c => .blend 32 imm | 0x0d => .blend 64 imm | 0x0e => .blend 16 imm
+      | _ => .alignRight imm
+    done (.lanes kind (vecReg m.reg) (first m) (vecRm m))
+  | 3, 1, 0x42 =>
+    let m ← v.modrm
+    done (.lanes (.slidingDifferences (← byte)) (vecReg m.reg) (first m) (vecRm m))
+  | 3, 1, 0x14 | 3, 1, 0x15 | 3, 1, 0x16 | 3, 1, 0x17 =>
+    only128
+    twoOperands
+    let m ← v.modrm
+    let w := match op with
+      | 0x14 => Width.b8 | 0x15 => .b16 | 0x16 => v.generalWidth | _ => .b32
+    done (.toGeneral w ((← byte) % (16 / w.bytes)) (generalRm m) (vecReg m.reg))
+  | 3, 1, 0x20 | 3, 1, 0x22 =>
+    only128
+    let m ← v.modrm
+    let w := if op = 0x20 then Width.b8 else v.generalWidth
+    done (.insertGeneral w ((← byte) % (16 / w.bytes)) (vecReg m.reg) (first m) (generalRm m))
+  | 3, 1, 0x21 =>
+    only128
+    let m ← v.modrm
+    done (.insertSingle (← byte) (vecReg m.reg) (first m) (vecRm m))
+  | _, _, _ => if v.vex then vexOnly name done twoOperands only256 wideIs else unmodelled name
+where
+  /-- What has no legacy encoding: AVX2's and AVX's own. -/
+  vexOnly (name : String) (done : VecInsn → Dec Insn) (twoOperands only256 : Dec Unit)
+      (wideIs : Bool → Dec Unit) : Dec Insn := do
+    let source := vecReg v.source
+    let memory (m : ModRM) : Dec MemOperand :=
+      match m.rm with | .inr mem => return mem | .inl _ => undefined
+    match map, v.pp, op with
+    | 2, 1, 0x0c | 2, 1, 0x0d =>
+      wideIs false
+      let m ← v.modrm
+      let kind := if op = 0x0c then Vec.Op.permuteSingles else .permuteDoubles
+      done (.lanes kind (vecReg m.reg) source (vecRm m))
+    | 2, 1, 0x16 | 2, 1, 0x36 =>
+      only256
+      wideIs false
+      let m ← v.modrm
+      done (.permuteDwords (vecReg m.reg) source (vecRm m))
+    | 2, 1, 0x18 | 2, 1, 0x58 | 2, 1, 0x19 | 2, 1, 0x59 | 2, 1, 0x1a | 2, 1, 0x5a | 2, 1, 0x78
+    | 2, 1, 0x79 =>
+      twoOperands
+      wideIs false
+      let n := match op with
+        | 0x18 | 0x58 => 32 | 0x19 | 0x59 => 64 | 0x78 => 8 | 0x79 => 16 | _ => 128
+      if op = 0x19 ∨ n = 128 then only256
+      let m ← v.modrm
+      if n = 128 then discard (memory m)
+      done (.broadcast n (vecReg m.reg) (vecRm m))
+    | 2, 1, 0x45 | 2, 1, 0x46 | 2, 1, 0x47 =>
+      if op = 0x46 then wideIs false
+      let m ← v.modrm
+      let kind := if op = 0x45 then Vec.ShiftKind.logical else if op = 0x46 then .arithmetic else .left
+      done (.lanes (.shiftEach kind (if v.wide then 64 else 32)) (vecReg m.reg) source (vecRm m))
+    | 2, 1, 0x2c | 2, 1, 0x2d | 2, 1, 0x8c =>
+      if op ≠ 0x8c then wideIs false
+      let m ← v.modrm
+      let n := if op = 0x2d ∨ v.wide then 64 else 32
+      done (.maskedLoad n (vecReg m.reg) source (← memory m))
+    | 2, 1, 0x2e | 2, 1, 0x2f | 2, 1, 0x8e =>
+      if op ≠ 0x8e then wideIs false
+      let m ← v.modrm
+      let n := if op = 0x2f ∨ v.wide then 64 else 32
+      done (.maskedStore n (← memory m) source (vecReg m.reg))
+    | 3, 1, 0x00 | 3, 1, 0x01 =>
+      only256
+      wideIs true
+      twoOperands
+      let m ← v.modrm
+      done (.permuteQwords (← byte) (vecReg m.reg) (vecRm m))
+    | 3, 1, 0x02 =>
+      wideIs false
+      let m ← v.modrm
+      done (.lanes (.blend 32 (← byte)) (vecReg m.reg) source (vecRm m))
+    | 3, 1, 0x04 =>
+      wideIs false
+      twoOperands
+      let m ← v.modrm
+      done (.lanes (.shuffleDwords (← byte)) (vecReg m.reg) (vecReg m.reg) (vecRm m))
+    | 3, 1, 0x05 =>
+      wideIs false
+      twoOperands
+      let m ← v.modrm
+      done (.lanes (.shuffleQwords (← byte)) (vecReg m.reg) (vecReg m.reg) (vecRm m))
+    | 3, 1, 0x06 | 3, 1, 0x46 =>
+      only256
+      wideIs false
+      let m ← v.modrm
+      done (.permuteLanes (← byte) (vecReg m.reg) source (vecRm m))
+    | 3, 1, 0x18 | 3, 1, 0x38 =>
+      only256
+      wideIs false
+      let m ← v.modrm
+      done (.insert 128 ((← byte) &&& 1) 0 (vecReg m.reg) source (vecRm m))
+    | 3, 1, 0x19 | 3, 1, 0x39 =>
+      only256
+      wideIs false
+      twoOperands
+      let m ← v.modrm
+      done (.store 16 false ((← byte) &&& 1) (vecRm m) (vecReg m.reg))
+    | 3, 1, 0x4a | 3, 1, 0x4b | 3, 1, 0x4c =>
+      wideIs false
+      let m ← v.modrm
+      let selector := (← byte) >>> 4 &&& (if v.c.mode = .long64 then 15 else 7)
+      let n := if op = 0x4a then 32 else if op = 0x4b then 64 else 8
+      done (.blendBySign n (vecReg m.reg) source (vecRm m) (vecReg selector))
+    | _, _, _ => unmodelled name
+
+def legacyVector (c : Context) (map op : Nat) : Dec Insn :=
+  let pp := match c.p.rep, c.p.operandSize with
+    | .rep, _ => 2 | .repne, _ => 3 | .none, true => 1 | .none, false => 0
+  vector { c, pp, wide := c.p.wide
+           extension := (c.p.rexBit 2, c.p.rexBit 1, c.p.rexBit 0) } map op
 
 /-- The 0F map. -/
 def twoByte (c : Context) (op : Nat) : Dec Insn := do
@@ -423,7 +865,7 @@ def twoByte (c : Context) (op : Nat) : Dec Insn := do
     if c.p.rep ≠ .none ∨ c.p.operandSize then undefined
     let m ← c.modrm
     return .mov w (.mem (← memOnly (c.rm w m))) (c.reg w m)
-  | _ => unmodelled s!"opcode 0f{hex2 op}"
+  | _ => legacyVector c 1 op
 
 /-- The general-register instructions of the 0F38 map. -/
 def map38 (c : Context) (op : Nat) : Dec Insn := do
@@ -446,7 +888,7 @@ def map38 (c : Context) (op : Nat) : Dec Insn := do
     | .rep, _ => let m ← c.modrm; return .addCarryOnly true w (reg4 m.reg) (c.rm w m)
     | .none, true => let m ← c.modrm; return .addCarryOnly false w (reg4 m.reg) (c.rm w m)
     | _, _ => unmodelled "opcode 0f38f6"
-  | _ => unmodelled s!"opcode 0f38{hex2 op}"
+  | _ => legacyVector c 2 op
 
 /-- The VEX-encoded general-register instructions. `three` tells C4 from C5. -/
 def vex (mode : CodeMode) (p : Prefixes) (three : Bool) (first : Nat) : Dec Insn := do
@@ -466,7 +908,11 @@ def vex (mode : CodeMode) (p : Prefixes) (three : Bool) (first : Nat) : Dec Insn
   let name := s!"vex {map} {hex2 op}"
   let known := (map = 2 ∧ (op = 0xf2 ∨ op = 0xf3 ∨ op = 0xf5 ∨ op = 0xf6 ∨ op = 0xf7))
     ∨ (map = 3 ∧ op = 0xf0)
-  if !known then unmodelled name
+  if !known then
+    if map = 0 ∨ map > 3 then unmodelled name
+    return ← vector { c := { mode, p }, pp, vex := true, long := length = 1
+                      wide := three ∧ second >>> 7 = 1, source := vvvv
+                      sourceUnused := second >>> 3 &&& 15 = 15, extension := (r, x, b) } map op
   if length = 1 then undefined
   let m ← modrm mode p r x b
   let c : Context := { mode, p }
@@ -510,7 +956,7 @@ def insn (mode : CodeMode) : Dec Insn := do
     | 0x0f =>
       match ← byte with
       | 0x38 => map38 c (← byte)
-      | 0x3a => let op ← byte; unmodelled s!"opcode 0f3a{hex2 op}"
+      | 0x3a => legacyVector c 3 (← byte)
       | op => twoByte c op
     | 0xc4 | 0xc5 =>
       let first ← byte

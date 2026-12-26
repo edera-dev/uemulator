@@ -15,2556 +15,2561 @@ fn op_0f2a_1() {
 }
 
 #[test]
-fn op_0f7a_1() {
+fn op_0f3a0f_1() {
     CORPUS.check_range(2, 1);
 }
 
 #[test]
+fn op_0f7a_1() {
+    CORPUS.check_range(3, 1);
+}
+
+#[test]
 fn op_0f7b_1() {
-    CORPUS.check_range(3, 2);
+    CORPUS.check_range(4, 2);
 }
 
 #[test]
 fn op_0fd1_1() {
-    CORPUS.check_range(5, 1);
-}
-
-#[test]
-fn op_0fe1_1() {
     CORPUS.check_range(6, 1);
 }
 
 #[test]
-fn op_0fe6_1() {
+fn op_0fe1_1() {
     CORPUS.check_range(7, 1);
 }
 
 #[test]
-fn op_0ff1_1() {
+fn op_0fe6_1() {
     CORPUS.check_range(8, 1);
 }
 
 #[test]
-fn vaddpd() {
+fn op_0ff1_1() {
     CORPUS.check_range(9, 1);
 }
 
 #[test]
-fn vaddps() {
+fn vaddpd() {
     CORPUS.check_range(10, 1);
 }
 
 #[test]
-fn vaddsd() {
+fn vaddps() {
     CORPUS.check_range(11, 1);
 }
 
 #[test]
-fn vaddss() {
+fn vaddsd() {
     CORPUS.check_range(12, 1);
 }
 
 #[test]
+fn vaddss() {
+    CORPUS.check_range(13, 1);
+}
+
+#[test]
 fn vaesdec() {
-    CORPUS.check_range(13, 2);
+    CORPUS.check_range(14, 2);
 }
 
 #[test]
 fn vaesdeclast() {
-    CORPUS.check_range(15, 2);
+    CORPUS.check_range(16, 2);
 }
 
 #[test]
 fn vaesenc() {
-    CORPUS.check_range(17, 2);
+    CORPUS.check_range(18, 2);
 }
 
 #[test]
 fn vaesenclast() {
-    CORPUS.check_range(19, 2);
+    CORPUS.check_range(20, 2);
 }
 
 #[test]
 fn valignd() {
-    CORPUS.check_range(21, 1);
-}
-
-#[test]
-fn valignq() {
     CORPUS.check_range(22, 1);
 }
 
 #[test]
-fn vandnpd() {
+fn valignq() {
     CORPUS.check_range(23, 1);
 }
 
 #[test]
-fn vandnps() {
+fn vandnpd() {
     CORPUS.check_range(24, 1);
 }
 
 #[test]
-fn vandpd() {
+fn vandnps() {
     CORPUS.check_range(25, 1);
 }
 
 #[test]
-fn vandps() {
+fn vandpd() {
     CORPUS.check_range(26, 1);
 }
 
 #[test]
-fn vblendmpd() {
+fn vandps() {
     CORPUS.check_range(27, 1);
 }
 
 #[test]
-fn vblendmps() {
+fn vblendmpd() {
     CORPUS.check_range(28, 1);
 }
 
 #[test]
-fn vbroadcastf32x2() {
+fn vblendmps() {
     CORPUS.check_range(29, 1);
 }
 
 #[test]
+fn vbroadcastf32x2() {
+    CORPUS.check_range(30, 1);
+}
+
+#[test]
 fn vbroadcastf32x4() {
-    CORPUS.check_range(30, 2);
+    CORPUS.check_range(31, 2);
 }
 
 #[test]
 fn vbroadcastf32x8() {
-    CORPUS.check_range(32, 2);
+    CORPUS.check_range(33, 2);
 }
 
 #[test]
 fn vbroadcasti32x2() {
-    CORPUS.check_range(34, 1);
+    CORPUS.check_range(35, 1);
 }
 
 #[test]
 fn vbroadcasti32x4() {
-    CORPUS.check_range(35, 2);
+    CORPUS.check_range(36, 2);
 }
 
 #[test]
 fn vbroadcasti32x8() {
-    CORPUS.check_range(37, 2);
+    CORPUS.check_range(38, 2);
 }
 
 #[test]
 fn vbroadcastsd() {
-    CORPUS.check_range(39, 1);
-}
-
-#[test]
-fn vbroadcastss() {
     CORPUS.check_range(40, 1);
 }
 
 #[test]
-fn vcmppd() {
+fn vbroadcastss() {
     CORPUS.check_range(41, 1);
 }
 
 #[test]
-fn vcmpps() {
+fn vcmppd() {
     CORPUS.check_range(42, 1);
 }
 
 #[test]
-fn vcmpsd() {
+fn vcmpps() {
     CORPUS.check_range(43, 1);
 }
 
 #[test]
-fn vcmpss() {
+fn vcmpsd() {
     CORPUS.check_range(44, 1);
 }
 
 #[test]
-fn vcomisd() {
+fn vcmpss() {
     CORPUS.check_range(45, 1);
 }
 
 #[test]
-fn vcomiss() {
+fn vcomisd() {
     CORPUS.check_range(46, 1);
 }
 
 #[test]
-fn vcompresspd() {
+fn vcomiss() {
     CORPUS.check_range(47, 1);
 }
 
 #[test]
-fn vcompressps() {
+fn vcompresspd() {
     CORPUS.check_range(48, 1);
 }
 
 #[test]
-fn vcvtdq2pd() {
+fn vcompressps() {
     CORPUS.check_range(49, 1);
 }
 
 #[test]
-fn vcvtdq2ps() {
+fn vcvtdq2pd() {
     CORPUS.check_range(50, 1);
 }
 
 #[test]
-fn vcvtne2ps2bf16() {
+fn vcvtdq2ps() {
     CORPUS.check_range(51, 1);
 }
 
 #[test]
-fn vcvtneps2bf16() {
+fn vcvtne2ps2bf16() {
     CORPUS.check_range(52, 1);
 }
 
 #[test]
-fn vcvtpd2dq() {
+fn vcvtneps2bf16() {
     CORPUS.check_range(53, 1);
 }
 
 #[test]
-fn vcvtpd2ps() {
+fn vcvtpd2dq() {
     CORPUS.check_range(54, 1);
 }
 
 #[test]
-fn vcvtpd2qq() {
+fn vcvtpd2ps() {
     CORPUS.check_range(55, 1);
 }
 
 #[test]
-fn vcvtpd2udq() {
+fn vcvtpd2qq() {
     CORPUS.check_range(56, 1);
 }
 
 #[test]
-fn vcvtpd2uqq() {
+fn vcvtpd2udq() {
     CORPUS.check_range(57, 1);
 }
 
 #[test]
-fn vcvtph2ps() {
+fn vcvtpd2uqq() {
     CORPUS.check_range(58, 1);
 }
 
 #[test]
-fn vcvtps2dq() {
+fn vcvtph2ps() {
     CORPUS.check_range(59, 1);
 }
 
 #[test]
-fn vcvtps2pd() {
+fn vcvtps2dq() {
     CORPUS.check_range(60, 1);
 }
 
 #[test]
-fn vcvtps2ph() {
+fn vcvtps2pd() {
     CORPUS.check_range(61, 1);
 }
 
 #[test]
-fn vcvtps2qq() {
+fn vcvtps2ph() {
     CORPUS.check_range(62, 1);
 }
 
 #[test]
-fn vcvtps2udq() {
+fn vcvtps2qq() {
     CORPUS.check_range(63, 1);
 }
 
 #[test]
-fn vcvtps2uqq() {
+fn vcvtps2udq() {
     CORPUS.check_range(64, 1);
 }
 
 #[test]
-fn vcvtqq2pd() {
+fn vcvtps2uqq() {
     CORPUS.check_range(65, 1);
 }
 
 #[test]
-fn vcvtqq2ps() {
+fn vcvtqq2pd() {
     CORPUS.check_range(66, 1);
 }
 
 #[test]
+fn vcvtqq2ps() {
+    CORPUS.check_range(67, 1);
+}
+
+#[test]
 fn vcvtsd2si() {
-    CORPUS.check_range(67, 2);
+    CORPUS.check_range(68, 2);
 }
 
 #[test]
 fn vcvtsd2ss() {
-    CORPUS.check_range(69, 1);
+    CORPUS.check_range(70, 1);
 }
 
 #[test]
 fn vcvtsd2usi() {
-    CORPUS.check_range(70, 2);
+    CORPUS.check_range(71, 2);
 }
 
 #[test]
 fn vcvtsi2sd() {
-    CORPUS.check_range(72, 2);
+    CORPUS.check_range(73, 2);
 }
 
 #[test]
 fn vcvtsi2ss() {
-    CORPUS.check_range(74, 2);
+    CORPUS.check_range(75, 2);
 }
 
 #[test]
 fn vcvtss2sd() {
-    CORPUS.check_range(76, 1);
+    CORPUS.check_range(77, 1);
 }
 
 #[test]
 fn vcvtss2si() {
-    CORPUS.check_range(77, 2);
+    CORPUS.check_range(78, 2);
 }
 
 #[test]
 fn vcvtss2usi() {
-    CORPUS.check_range(79, 2);
+    CORPUS.check_range(80, 2);
 }
 
 #[test]
 fn vcvttpd2dq() {
-    CORPUS.check_range(81, 1);
-}
-
-#[test]
-fn vcvttpd2qq() {
     CORPUS.check_range(82, 1);
 }
 
 #[test]
-fn vcvttpd2udq() {
+fn vcvttpd2qq() {
     CORPUS.check_range(83, 1);
 }
 
 #[test]
-fn vcvttpd2uqq() {
+fn vcvttpd2udq() {
     CORPUS.check_range(84, 1);
 }
 
 #[test]
-fn vcvttps2dq() {
+fn vcvttpd2uqq() {
     CORPUS.check_range(85, 1);
 }
 
 #[test]
-fn vcvttps2qq() {
+fn vcvttps2dq() {
     CORPUS.check_range(86, 1);
 }
 
 #[test]
-fn vcvttps2udq() {
+fn vcvttps2qq() {
     CORPUS.check_range(87, 1);
 }
 
 #[test]
-fn vcvttps2uqq() {
+fn vcvttps2udq() {
     CORPUS.check_range(88, 1);
 }
 
 #[test]
+fn vcvttps2uqq() {
+    CORPUS.check_range(89, 1);
+}
+
+#[test]
 fn vcvttsd2si() {
-    CORPUS.check_range(89, 2);
+    CORPUS.check_range(90, 2);
 }
 
 #[test]
 fn vcvttsd2usi() {
-    CORPUS.check_range(91, 2);
+    CORPUS.check_range(92, 2);
 }
 
 #[test]
 fn vcvttss2si() {
-    CORPUS.check_range(93, 2);
+    CORPUS.check_range(94, 2);
 }
 
 #[test]
 fn vcvttss2usi() {
-    CORPUS.check_range(95, 2);
+    CORPUS.check_range(96, 2);
 }
 
 #[test]
 fn vcvtudq2pd() {
-    CORPUS.check_range(97, 1);
-}
-
-#[test]
-fn vcvtudq2ps() {
     CORPUS.check_range(98, 1);
 }
 
 #[test]
-fn vcvtuqq2pd() {
+fn vcvtudq2ps() {
     CORPUS.check_range(99, 1);
 }
 
 #[test]
-fn vcvtuqq2ps() {
+fn vcvtuqq2pd() {
     CORPUS.check_range(100, 1);
 }
 
 #[test]
+fn vcvtuqq2ps() {
+    CORPUS.check_range(101, 1);
+}
+
+#[test]
 fn vcvtusi2sd() {
-    CORPUS.check_range(101, 2);
+    CORPUS.check_range(102, 2);
 }
 
 #[test]
 fn vcvtusi2ss() {
-    CORPUS.check_range(103, 2);
+    CORPUS.check_range(104, 2);
 }
 
 #[test]
 fn vdbpsadbw() {
-    CORPUS.check_range(105, 1);
-}
-
-#[test]
-fn vdivpd() {
     CORPUS.check_range(106, 1);
 }
 
 #[test]
-fn vdivps() {
+fn vdivpd() {
     CORPUS.check_range(107, 1);
 }
 
 #[test]
-fn vdivsd() {
+fn vdivps() {
     CORPUS.check_range(108, 1);
 }
 
 #[test]
-fn vdivss() {
+fn vdivsd() {
     CORPUS.check_range(109, 1);
 }
 
 #[test]
-fn vdpbf16ps() {
+fn vdivss() {
     CORPUS.check_range(110, 1);
 }
 
 #[test]
-fn vexpandpd() {
+fn vdpbf16ps() {
     CORPUS.check_range(111, 1);
 }
 
 #[test]
-fn vexpandps() {
+fn vexpandpd() {
     CORPUS.check_range(112, 1);
 }
 
 #[test]
+fn vexpandps() {
+    CORPUS.check_range(113, 1);
+}
+
+#[test]
 fn vextractf32x4() {
-    CORPUS.check_range(113, 2);
+    CORPUS.check_range(114, 2);
 }
 
 #[test]
 fn vextractf32x8() {
-    CORPUS.check_range(115, 2);
+    CORPUS.check_range(116, 2);
 }
 
 #[test]
 fn vextracti32x4() {
-    CORPUS.check_range(117, 2);
+    CORPUS.check_range(118, 2);
 }
 
 #[test]
 fn vextracti32x8() {
-    CORPUS.check_range(119, 2);
+    CORPUS.check_range(120, 2);
 }
 
 #[test]
 fn vextractps() {
-    CORPUS.check_range(121, 2);
+    CORPUS.check_range(122, 2);
 }
 
 #[test]
 fn vfixupimmpd() {
-    CORPUS.check_range(123, 1);
-}
-
-#[test]
-fn vfixupimmps() {
     CORPUS.check_range(124, 1);
 }
 
 #[test]
-fn vfixupimmsd() {
+fn vfixupimmps() {
     CORPUS.check_range(125, 1);
 }
 
 #[test]
-fn vfixupimmss() {
+fn vfixupimmsd() {
     CORPUS.check_range(126, 1);
 }
 
 #[test]
-fn vfmadd132pd() {
+fn vfixupimmss() {
     CORPUS.check_range(127, 1);
 }
 
 #[test]
-fn vfmadd132ps() {
+fn vfmadd132pd() {
     CORPUS.check_range(128, 1);
 }
 
 #[test]
-fn vfmadd132sd() {
+fn vfmadd132ps() {
     CORPUS.check_range(129, 1);
 }
 
 #[test]
-fn vfmadd132ss() {
+fn vfmadd132sd() {
     CORPUS.check_range(130, 1);
 }
 
 #[test]
-fn vfmadd213pd() {
+fn vfmadd132ss() {
     CORPUS.check_range(131, 1);
 }
 
 #[test]
-fn vfmadd213ps() {
+fn vfmadd213pd() {
     CORPUS.check_range(132, 1);
 }
 
 #[test]
-fn vfmadd213sd() {
+fn vfmadd213ps() {
     CORPUS.check_range(133, 1);
 }
 
 #[test]
-fn vfmadd213ss() {
+fn vfmadd213sd() {
     CORPUS.check_range(134, 1);
 }
 
 #[test]
-fn vfmadd231pd() {
+fn vfmadd213ss() {
     CORPUS.check_range(135, 1);
 }
 
 #[test]
-fn vfmadd231ps() {
+fn vfmadd231pd() {
     CORPUS.check_range(136, 1);
 }
 
 #[test]
-fn vfmadd231sd() {
+fn vfmadd231ps() {
     CORPUS.check_range(137, 1);
 }
 
 #[test]
-fn vfmadd231ss() {
+fn vfmadd231sd() {
     CORPUS.check_range(138, 1);
 }
 
 #[test]
-fn vfmaddsub132pd() {
+fn vfmadd231ss() {
     CORPUS.check_range(139, 1);
 }
 
 #[test]
-fn vfmaddsub132ps() {
+fn vfmaddsub132pd() {
     CORPUS.check_range(140, 1);
 }
 
 #[test]
-fn vfmaddsub213pd() {
+fn vfmaddsub132ps() {
     CORPUS.check_range(141, 1);
 }
 
 #[test]
-fn vfmaddsub213ps() {
+fn vfmaddsub213pd() {
     CORPUS.check_range(142, 1);
 }
 
 #[test]
-fn vfmaddsub231pd() {
+fn vfmaddsub213ps() {
     CORPUS.check_range(143, 1);
 }
 
 #[test]
-fn vfmaddsub231ps() {
+fn vfmaddsub231pd() {
     CORPUS.check_range(144, 1);
 }
 
 #[test]
-fn vfmsub132pd() {
+fn vfmaddsub231ps() {
     CORPUS.check_range(145, 1);
 }
 
 #[test]
-fn vfmsub132ps() {
+fn vfmsub132pd() {
     CORPUS.check_range(146, 1);
 }
 
 #[test]
-fn vfmsub132sd() {
+fn vfmsub132ps() {
     CORPUS.check_range(147, 1);
 }
 
 #[test]
-fn vfmsub132ss() {
+fn vfmsub132sd() {
     CORPUS.check_range(148, 1);
 }
 
 #[test]
-fn vfmsub213pd() {
+fn vfmsub132ss() {
     CORPUS.check_range(149, 1);
 }
 
 #[test]
-fn vfmsub213ps() {
+fn vfmsub213pd() {
     CORPUS.check_range(150, 1);
 }
 
 #[test]
-fn vfmsub213sd() {
+fn vfmsub213ps() {
     CORPUS.check_range(151, 1);
 }
 
 #[test]
-fn vfmsub213ss() {
+fn vfmsub213sd() {
     CORPUS.check_range(152, 1);
 }
 
 #[test]
-fn vfmsub231pd() {
+fn vfmsub213ss() {
     CORPUS.check_range(153, 1);
 }
 
 #[test]
-fn vfmsub231ps() {
+fn vfmsub231pd() {
     CORPUS.check_range(154, 1);
 }
 
 #[test]
-fn vfmsub231sd() {
+fn vfmsub231ps() {
     CORPUS.check_range(155, 1);
 }
 
 #[test]
-fn vfmsub231ss() {
+fn vfmsub231sd() {
     CORPUS.check_range(156, 1);
 }
 
 #[test]
-fn vfmsubadd132pd() {
+fn vfmsub231ss() {
     CORPUS.check_range(157, 1);
 }
 
 #[test]
-fn vfmsubadd132ps() {
+fn vfmsubadd132pd() {
     CORPUS.check_range(158, 1);
 }
 
 #[test]
-fn vfmsubadd213pd() {
+fn vfmsubadd132ps() {
     CORPUS.check_range(159, 1);
 }
 
 #[test]
-fn vfmsubadd213ps() {
+fn vfmsubadd213pd() {
     CORPUS.check_range(160, 1);
 }
 
 #[test]
-fn vfmsubadd231pd() {
+fn vfmsubadd213ps() {
     CORPUS.check_range(161, 1);
 }
 
 #[test]
-fn vfmsubadd231ps() {
+fn vfmsubadd231pd() {
     CORPUS.check_range(162, 1);
 }
 
 #[test]
-fn vfnmadd132pd() {
+fn vfmsubadd231ps() {
     CORPUS.check_range(163, 1);
 }
 
 #[test]
-fn vfnmadd132ps() {
+fn vfnmadd132pd() {
     CORPUS.check_range(164, 1);
 }
 
 #[test]
-fn vfnmadd132sd() {
+fn vfnmadd132ps() {
     CORPUS.check_range(165, 1);
 }
 
 #[test]
-fn vfnmadd132ss() {
+fn vfnmadd132sd() {
     CORPUS.check_range(166, 1);
 }
 
 #[test]
-fn vfnmadd213pd() {
+fn vfnmadd132ss() {
     CORPUS.check_range(167, 1);
 }
 
 #[test]
-fn vfnmadd213ps() {
+fn vfnmadd213pd() {
     CORPUS.check_range(168, 1);
 }
 
 #[test]
-fn vfnmadd213sd() {
+fn vfnmadd213ps() {
     CORPUS.check_range(169, 1);
 }
 
 #[test]
-fn vfnmadd213ss() {
+fn vfnmadd213sd() {
     CORPUS.check_range(170, 1);
 }
 
 #[test]
-fn vfnmadd231pd() {
+fn vfnmadd213ss() {
     CORPUS.check_range(171, 1);
 }
 
 #[test]
-fn vfnmadd231ps() {
+fn vfnmadd231pd() {
     CORPUS.check_range(172, 1);
 }
 
 #[test]
-fn vfnmadd231sd() {
+fn vfnmadd231ps() {
     CORPUS.check_range(173, 1);
 }
 
 #[test]
-fn vfnmadd231ss() {
+fn vfnmadd231sd() {
     CORPUS.check_range(174, 1);
 }
 
 #[test]
-fn vfnmsub132pd() {
+fn vfnmadd231ss() {
     CORPUS.check_range(175, 1);
 }
 
 #[test]
-fn vfnmsub132ps() {
+fn vfnmsub132pd() {
     CORPUS.check_range(176, 1);
 }
 
 #[test]
-fn vfnmsub132sd() {
+fn vfnmsub132ps() {
     CORPUS.check_range(177, 1);
 }
 
 #[test]
-fn vfnmsub132ss() {
+fn vfnmsub132sd() {
     CORPUS.check_range(178, 1);
 }
 
 #[test]
-fn vfnmsub213pd() {
+fn vfnmsub132ss() {
     CORPUS.check_range(179, 1);
 }
 
 #[test]
-fn vfnmsub213ps() {
+fn vfnmsub213pd() {
     CORPUS.check_range(180, 1);
 }
 
 #[test]
-fn vfnmsub213sd() {
+fn vfnmsub213ps() {
     CORPUS.check_range(181, 1);
 }
 
 #[test]
-fn vfnmsub213ss() {
+fn vfnmsub213sd() {
     CORPUS.check_range(182, 1);
 }
 
 #[test]
-fn vfnmsub231pd() {
+fn vfnmsub213ss() {
     CORPUS.check_range(183, 1);
 }
 
 #[test]
-fn vfnmsub231ps() {
+fn vfnmsub231pd() {
     CORPUS.check_range(184, 1);
 }
 
 #[test]
-fn vfnmsub231sd() {
+fn vfnmsub231ps() {
     CORPUS.check_range(185, 1);
 }
 
 #[test]
-fn vfnmsub231ss() {
+fn vfnmsub231sd() {
     CORPUS.check_range(186, 1);
 }
 
 #[test]
-fn vfpclasspd() {
+fn vfnmsub231ss() {
     CORPUS.check_range(187, 1);
 }
 
 #[test]
-fn vfpclassps() {
+fn vfpclasspd() {
     CORPUS.check_range(188, 1);
 }
 
 #[test]
-fn vfpclasssd() {
+fn vfpclassps() {
     CORPUS.check_range(189, 1);
 }
 
 #[test]
-fn vfpclassss() {
+fn vfpclasssd() {
     CORPUS.check_range(190, 1);
 }
 
 #[test]
-fn vgatherdpd() {
+fn vfpclassss() {
     CORPUS.check_range(191, 1);
 }
 
 #[test]
-fn vgatherdps() {
+fn vgatherdpd() {
     CORPUS.check_range(192, 1);
 }
 
 #[test]
-fn vgatherqpd() {
+fn vgatherdps() {
     CORPUS.check_range(193, 1);
 }
 
 #[test]
-fn vgatherqps() {
+fn vgatherqpd() {
     CORPUS.check_range(194, 1);
 }
 
 #[test]
-fn vgetexppd() {
+fn vgatherqps() {
     CORPUS.check_range(195, 1);
 }
 
 #[test]
-fn vgetexpps() {
+fn vgetexppd() {
     CORPUS.check_range(196, 1);
 }
 
 #[test]
-fn vgetexpsd() {
+fn vgetexpps() {
     CORPUS.check_range(197, 1);
 }
 
 #[test]
-fn vgetexpss() {
+fn vgetexpsd() {
     CORPUS.check_range(198, 1);
 }
 
 #[test]
-fn vgetmantpd() {
+fn vgetexpss() {
     CORPUS.check_range(199, 1);
 }
 
 #[test]
-fn vgetmantps() {
+fn vgetmantpd() {
     CORPUS.check_range(200, 1);
 }
 
 #[test]
-fn vgetmantsd() {
+fn vgetmantps() {
     CORPUS.check_range(201, 1);
 }
 
 #[test]
-fn vgetmantss() {
+fn vgetmantsd() {
     CORPUS.check_range(202, 1);
 }
 
 #[test]
-fn vgf2p8affineinvqb() {
+fn vgetmantss() {
     CORPUS.check_range(203, 1);
 }
 
 #[test]
-fn vgf2p8affineqb() {
+fn vgf2p8affineinvqb() {
     CORPUS.check_range(204, 1);
 }
 
 #[test]
-fn vgf2p8mulb() {
+fn vgf2p8affineqb() {
     CORPUS.check_range(205, 1);
 }
 
 #[test]
+fn vgf2p8mulb() {
+    CORPUS.check_range(206, 1);
+}
+
+#[test]
 fn vinsertf32x4() {
-    CORPUS.check_range(206, 2);
+    CORPUS.check_range(207, 2);
 }
 
 #[test]
 fn vinsertf32x8() {
-    CORPUS.check_range(208, 2);
+    CORPUS.check_range(209, 2);
 }
 
 #[test]
 fn vinserti32x4() {
-    CORPUS.check_range(210, 2);
+    CORPUS.check_range(211, 2);
 }
 
 #[test]
 fn vinserti32x8() {
-    CORPUS.check_range(212, 2);
+    CORPUS.check_range(213, 2);
 }
 
 #[test]
 fn vinsertps() {
-    CORPUS.check_range(214, 1);
-}
-
-#[test]
-fn vmaxpd() {
     CORPUS.check_range(215, 1);
 }
 
 #[test]
-fn vmaxps() {
+fn vmaxpd() {
     CORPUS.check_range(216, 1);
 }
 
 #[test]
-fn vmaxsd() {
+fn vmaxps() {
     CORPUS.check_range(217, 1);
 }
 
 #[test]
-fn vmaxss() {
+fn vmaxsd() {
     CORPUS.check_range(218, 1);
 }
 
 #[test]
-fn vminpd() {
+fn vmaxss() {
     CORPUS.check_range(219, 1);
 }
 
 #[test]
-fn vminps() {
+fn vminpd() {
     CORPUS.check_range(220, 1);
 }
 
 #[test]
-fn vminsd() {
+fn vminps() {
     CORPUS.check_range(221, 1);
 }
 
 #[test]
-fn vminss() {
+fn vminsd() {
     CORPUS.check_range(222, 1);
 }
 
 #[test]
+fn vminss() {
+    CORPUS.check_range(223, 1);
+}
+
+#[test]
 fn vmovapd() {
-    CORPUS.check_range(223, 2);
+    CORPUS.check_range(224, 2);
 }
 
 #[test]
 fn vmovaps() {
-    CORPUS.check_range(225, 2);
+    CORPUS.check_range(226, 2);
 }
 
 #[test]
 fn vmovd() {
-    CORPUS.check_range(227, 4);
+    CORPUS.check_range(228, 4);
 }
 
 #[test]
 fn vmovddup() {
-    CORPUS.check_range(231, 1);
+    CORPUS.check_range(232, 1);
 }
 
 #[test]
 fn vmovdqa32() {
-    CORPUS.check_range(232, 4);
+    CORPUS.check_range(233, 4);
 }
 
 #[test]
 fn vmovdqu16() {
-    CORPUS.check_range(236, 2);
+    CORPUS.check_range(237, 2);
 }
 
 #[test]
 fn vmovdqu32() {
-    CORPUS.check_range(238, 4);
+    CORPUS.check_range(239, 4);
 }
 
 #[test]
 fn vmovdqu8() {
-    CORPUS.check_range(242, 2);
+    CORPUS.check_range(243, 2);
 }
 
 #[test]
 fn vmovhlps() {
-    CORPUS.check_range(244, 1);
+    CORPUS.check_range(245, 1);
 }
 
 #[test]
 fn vmovhpd() {
-    CORPUS.check_range(245, 2);
+    CORPUS.check_range(246, 2);
 }
 
 #[test]
 fn vmovhps() {
-    CORPUS.check_range(247, 2);
+    CORPUS.check_range(248, 2);
 }
 
 #[test]
 fn vmovlhps() {
-    CORPUS.check_range(249, 1);
+    CORPUS.check_range(250, 1);
 }
 
 #[test]
 fn vmovlpd() {
-    CORPUS.check_range(250, 2);
+    CORPUS.check_range(251, 2);
 }
 
 #[test]
 fn vmovlps() {
-    CORPUS.check_range(252, 2);
+    CORPUS.check_range(253, 2);
 }
 
 #[test]
 fn vmovntdq() {
-    CORPUS.check_range(254, 1);
-}
-
-#[test]
-fn vmovntdqa() {
     CORPUS.check_range(255, 1);
 }
 
 #[test]
-fn vmovntpd() {
+fn vmovntdqa() {
     CORPUS.check_range(256, 1);
 }
 
 #[test]
-fn vmovntps() {
+fn vmovntpd() {
     CORPUS.check_range(257, 1);
 }
 
 #[test]
+fn vmovntps() {
+    CORPUS.check_range(258, 1);
+}
+
+#[test]
 fn vmovq() {
-    CORPUS.check_range(258, 2);
+    CORPUS.check_range(259, 2);
 }
 
 #[test]
 fn vmovsd() {
-    CORPUS.check_range(260, 2);
+    CORPUS.check_range(261, 2);
 }
 
 #[test]
 fn vmovshdup() {
-    CORPUS.check_range(262, 1);
-}
-
-#[test]
-fn vmovsldup() {
     CORPUS.check_range(263, 1);
 }
 
 #[test]
+fn vmovsldup() {
+    CORPUS.check_range(264, 1);
+}
+
+#[test]
 fn vmovss() {
-    CORPUS.check_range(264, 2);
+    CORPUS.check_range(265, 2);
 }
 
 #[test]
 fn vmovupd() {
-    CORPUS.check_range(266, 2);
+    CORPUS.check_range(267, 2);
 }
 
 #[test]
 fn vmovups() {
-    CORPUS.check_range(268, 2);
+    CORPUS.check_range(269, 2);
 }
 
 #[test]
 fn vmulpd() {
-    CORPUS.check_range(270, 1);
-}
-
-#[test]
-fn vmulps() {
     CORPUS.check_range(271, 1);
 }
 
 #[test]
-fn vmulsd() {
+fn vmulps() {
     CORPUS.check_range(272, 1);
 }
 
 #[test]
-fn vmulss() {
+fn vmulsd() {
     CORPUS.check_range(273, 1);
 }
 
 #[test]
-fn vorpd() {
+fn vmulss() {
     CORPUS.check_range(274, 1);
 }
 
 #[test]
-fn vorps() {
+fn vorpd() {
     CORPUS.check_range(275, 1);
 }
 
 #[test]
+fn vorps() {
+    CORPUS.check_range(276, 1);
+}
+
+#[test]
 fn vpabsb() {
-    CORPUS.check_range(276, 2);
+    CORPUS.check_range(277, 2);
 }
 
 #[test]
 fn vpabsd() {
-    CORPUS.check_range(278, 1);
-}
-
-#[test]
-fn vpabsq() {
     CORPUS.check_range(279, 1);
 }
 
 #[test]
+fn vpabsq() {
+    CORPUS.check_range(280, 1);
+}
+
+#[test]
 fn vpabsw() {
-    CORPUS.check_range(280, 2);
+    CORPUS.check_range(281, 2);
 }
 
 #[test]
 fn vpackssdw() {
-    CORPUS.check_range(282, 1);
+    CORPUS.check_range(283, 1);
 }
 
 #[test]
 fn vpacksswb() {
-    CORPUS.check_range(283, 2);
+    CORPUS.check_range(284, 2);
 }
 
 #[test]
 fn vpackusdw() {
-    CORPUS.check_range(285, 1);
+    CORPUS.check_range(286, 1);
 }
 
 #[test]
 fn vpackuswb() {
-    CORPUS.check_range(286, 2);
+    CORPUS.check_range(287, 2);
 }
 
 #[test]
 fn vpaddb() {
-    CORPUS.check_range(288, 2);
+    CORPUS.check_range(289, 2);
 }
 
 #[test]
 fn vpaddd() {
-    CORPUS.check_range(290, 1);
-}
-
-#[test]
-fn vpaddq() {
     CORPUS.check_range(291, 1);
 }
 
 #[test]
+fn vpaddq() {
+    CORPUS.check_range(292, 1);
+}
+
+#[test]
 fn vpaddsb() {
-    CORPUS.check_range(292, 2);
+    CORPUS.check_range(293, 2);
 }
 
 #[test]
 fn vpaddsw() {
-    CORPUS.check_range(294, 2);
+    CORPUS.check_range(295, 2);
 }
 
 #[test]
 fn vpaddusb() {
-    CORPUS.check_range(296, 2);
+    CORPUS.check_range(297, 2);
 }
 
 #[test]
 fn vpaddusw() {
-    CORPUS.check_range(298, 2);
+    CORPUS.check_range(299, 2);
 }
 
 #[test]
 fn vpaddw() {
-    CORPUS.check_range(300, 2);
+    CORPUS.check_range(301, 2);
 }
 
 #[test]
 fn vpalignr() {
-    CORPUS.check_range(302, 1);
-}
-
-#[test]
-fn vpandd() {
     CORPUS.check_range(303, 1);
 }
 
 #[test]
-fn vpandnd() {
+fn vpandd() {
     CORPUS.check_range(304, 1);
 }
 
 #[test]
-fn vpandnq() {
+fn vpandnd() {
     CORPUS.check_range(305, 1);
 }
 
 #[test]
-fn vpandq() {
+fn vpandnq() {
     CORPUS.check_range(306, 1);
 }
 
 #[test]
+fn vpandq() {
+    CORPUS.check_range(307, 1);
+}
+
+#[test]
 fn vpavgb() {
-    CORPUS.check_range(307, 2);
+    CORPUS.check_range(308, 2);
 }
 
 #[test]
 fn vpavgw() {
-    CORPUS.check_range(309, 2);
+    CORPUS.check_range(310, 2);
 }
 
 #[test]
 fn vpblendmb() {
-    CORPUS.check_range(311, 1);
-}
-
-#[test]
-fn vpblendmd() {
     CORPUS.check_range(312, 1);
 }
 
 #[test]
-fn vpblendmq() {
+fn vpblendmd() {
     CORPUS.check_range(313, 1);
 }
 
 #[test]
-fn vpblendmw() {
+fn vpblendmq() {
     CORPUS.check_range(314, 1);
 }
 
 #[test]
+fn vpblendmw() {
+    CORPUS.check_range(315, 1);
+}
+
+#[test]
 fn vpbroadcastb() {
-    CORPUS.check_range(315, 2);
+    CORPUS.check_range(316, 2);
 }
 
 #[test]
 fn vpbroadcastd() {
-    CORPUS.check_range(317, 2);
+    CORPUS.check_range(318, 2);
 }
 
 #[test]
 fn vpbroadcastmb2q() {
-    CORPUS.check_range(319, 1);
-}
-
-#[test]
-fn vpbroadcastmw2d() {
     CORPUS.check_range(320, 1);
 }
 
 #[test]
+fn vpbroadcastmw2d() {
+    CORPUS.check_range(321, 1);
+}
+
+#[test]
 fn vpbroadcastq() {
-    CORPUS.check_range(321, 2);
+    CORPUS.check_range(322, 2);
 }
 
 #[test]
 fn vpbroadcastw() {
-    CORPUS.check_range(323, 2);
+    CORPUS.check_range(324, 2);
 }
 
 #[test]
 fn vpclmulqdq() {
-    CORPUS.check_range(325, 2);
+    CORPUS.check_range(326, 2);
 }
 
 #[test]
 fn vpcmpb() {
-    CORPUS.check_range(327, 1);
-}
-
-#[test]
-fn vpcmpd() {
     CORPUS.check_range(328, 1);
 }
 
 #[test]
+fn vpcmpd() {
+    CORPUS.check_range(329, 1);
+}
+
+#[test]
 fn vpcmpeqb() {
-    CORPUS.check_range(329, 2);
+    CORPUS.check_range(330, 2);
 }
 
 #[test]
 fn vpcmpeqd() {
-    CORPUS.check_range(331, 1);
-}
-
-#[test]
-fn vpcmpeqq() {
     CORPUS.check_range(332, 1);
 }
 
 #[test]
+fn vpcmpeqq() {
+    CORPUS.check_range(333, 1);
+}
+
+#[test]
 fn vpcmpeqw() {
-    CORPUS.check_range(333, 2);
+    CORPUS.check_range(334, 2);
 }
 
 #[test]
 fn vpcmpgtb() {
-    CORPUS.check_range(335, 2);
+    CORPUS.check_range(336, 2);
 }
 
 #[test]
 fn vpcmpgtd() {
-    CORPUS.check_range(337, 1);
-}
-
-#[test]
-fn vpcmpgtq() {
     CORPUS.check_range(338, 1);
 }
 
 #[test]
+fn vpcmpgtq() {
+    CORPUS.check_range(339, 1);
+}
+
+#[test]
 fn vpcmpgtw() {
-    CORPUS.check_range(339, 2);
+    CORPUS.check_range(340, 2);
 }
 
 #[test]
 fn vpcmpq() {
-    CORPUS.check_range(341, 1);
-}
-
-#[test]
-fn vpcmpub() {
     CORPUS.check_range(342, 1);
 }
 
 #[test]
-fn vpcmpud() {
+fn vpcmpub() {
     CORPUS.check_range(343, 1);
 }
 
 #[test]
-fn vpcmpuq() {
+fn vpcmpud() {
     CORPUS.check_range(344, 1);
 }
 
 #[test]
-fn vpcmpuw() {
+fn vpcmpuq() {
     CORPUS.check_range(345, 1);
 }
 
 #[test]
-fn vpcmpw() {
+fn vpcmpuw() {
     CORPUS.check_range(346, 1);
 }
 
 #[test]
-fn vpcompressb() {
+fn vpcmpw() {
     CORPUS.check_range(347, 1);
 }
 
 #[test]
-fn vpcompressd() {
+fn vpcompressb() {
     CORPUS.check_range(348, 1);
 }
 
 #[test]
-fn vpcompressq() {
+fn vpcompressd() {
     CORPUS.check_range(349, 1);
 }
 
 #[test]
-fn vpcompressw() {
+fn vpcompressq() {
     CORPUS.check_range(350, 1);
 }
 
 #[test]
-fn vpconflictd() {
+fn vpcompressw() {
     CORPUS.check_range(351, 1);
 }
 
 #[test]
-fn vpconflictq() {
+fn vpconflictd() {
     CORPUS.check_range(352, 1);
 }
 
 #[test]
-fn vpdpbusd() {
+fn vpconflictq() {
     CORPUS.check_range(353, 1);
 }
 
 #[test]
-fn vpdpbusds() {
+fn vpdpbusd() {
     CORPUS.check_range(354, 1);
 }
 
 #[test]
-fn vpdpwssd() {
+fn vpdpbusds() {
     CORPUS.check_range(355, 1);
 }
 
 #[test]
-fn vpdpwssds() {
+fn vpdpwssd() {
     CORPUS.check_range(356, 1);
 }
 
 #[test]
-fn vpermb() {
+fn vpdpwssds() {
     CORPUS.check_range(357, 1);
 }
 
 #[test]
-fn vpermd() {
+fn vpermb() {
     CORPUS.check_range(358, 1);
 }
 
 #[test]
-fn vpermi2b() {
+fn vpermd() {
     CORPUS.check_range(359, 1);
 }
 
 #[test]
-fn vpermi2d() {
+fn vpermi2b() {
     CORPUS.check_range(360, 1);
 }
 
 #[test]
-fn vpermi2pd() {
+fn vpermi2d() {
     CORPUS.check_range(361, 1);
 }
 
 #[test]
-fn vpermi2ps() {
+fn vpermi2pd() {
     CORPUS.check_range(362, 1);
 }
 
 #[test]
-fn vpermi2q() {
+fn vpermi2ps() {
     CORPUS.check_range(363, 1);
 }
 
 #[test]
-fn vpermi2w() {
+fn vpermi2q() {
     CORPUS.check_range(364, 1);
 }
 
 #[test]
+fn vpermi2w() {
+    CORPUS.check_range(365, 1);
+}
+
+#[test]
 fn vpermilpd() {
-    CORPUS.check_range(365, 2);
+    CORPUS.check_range(366, 2);
 }
 
 #[test]
 fn vpermilps() {
-    CORPUS.check_range(367, 2);
+    CORPUS.check_range(368, 2);
 }
 
 #[test]
 fn vpermpd() {
-    CORPUS.check_range(369, 2);
+    CORPUS.check_range(370, 2);
 }
 
 #[test]
 fn vpermps() {
-    CORPUS.check_range(371, 1);
+    CORPUS.check_range(372, 1);
 }
 
 #[test]
 fn vpermq() {
-    CORPUS.check_range(372, 2);
+    CORPUS.check_range(373, 2);
 }
 
 #[test]
 fn vpermt2b() {
-    CORPUS.check_range(374, 1);
-}
-
-#[test]
-fn vpermt2d() {
     CORPUS.check_range(375, 1);
 }
 
 #[test]
-fn vpermt2pd() {
+fn vpermt2d() {
     CORPUS.check_range(376, 1);
 }
 
 #[test]
-fn vpermt2ps() {
+fn vpermt2pd() {
     CORPUS.check_range(377, 1);
 }
 
 #[test]
-fn vpermt2q() {
+fn vpermt2ps() {
     CORPUS.check_range(378, 1);
 }
 
 #[test]
-fn vpermt2w() {
+fn vpermt2q() {
     CORPUS.check_range(379, 1);
 }
 
 #[test]
-fn vpermw() {
+fn vpermt2w() {
     CORPUS.check_range(380, 1);
 }
 
 #[test]
-fn vpexpandb() {
+fn vpermw() {
     CORPUS.check_range(381, 1);
 }
 
 #[test]
-fn vpexpandd() {
+fn vpexpandb() {
     CORPUS.check_range(382, 1);
 }
 
 #[test]
-fn vpexpandq() {
+fn vpexpandd() {
     CORPUS.check_range(383, 1);
 }
 
 #[test]
-fn vpexpandw() {
+fn vpexpandq() {
     CORPUS.check_range(384, 1);
 }
 
 #[test]
+fn vpexpandw() {
+    CORPUS.check_range(385, 1);
+}
+
+#[test]
 fn vpextrb() {
-    CORPUS.check_range(385, 2);
+    CORPUS.check_range(386, 2);
 }
 
 #[test]
 fn vpextrd() {
-    CORPUS.check_range(387, 1);
-}
-
-#[test]
-fn vpextrq() {
     CORPUS.check_range(388, 1);
 }
 
 #[test]
+fn vpextrq() {
+    CORPUS.check_range(389, 1);
+}
+
+#[test]
 fn vpextrw() {
-    CORPUS.check_range(389, 4);
+    CORPUS.check_range(390, 4);
 }
 
 #[test]
 fn vpgatherdd() {
-    CORPUS.check_range(393, 1);
-}
-
-#[test]
-fn vpgatherdq() {
     CORPUS.check_range(394, 1);
 }
 
 #[test]
-fn vpgatherqd() {
+fn vpgatherdq() {
     CORPUS.check_range(395, 1);
 }
 
 #[test]
-fn vpgatherqq() {
+fn vpgatherqd() {
     CORPUS.check_range(396, 1);
 }
 
 #[test]
+fn vpgatherqq() {
+    CORPUS.check_range(397, 1);
+}
+
+#[test]
 fn vpinsrb() {
-    CORPUS.check_range(397, 2);
+    CORPUS.check_range(398, 2);
 }
 
 #[test]
 fn vpinsrd() {
-    CORPUS.check_range(399, 1);
-}
-
-#[test]
-fn vpinsrq() {
     CORPUS.check_range(400, 1);
 }
 
 #[test]
+fn vpinsrq() {
+    CORPUS.check_range(401, 1);
+}
+
+#[test]
 fn vpinsrw() {
-    CORPUS.check_range(401, 2);
+    CORPUS.check_range(402, 2);
 }
 
 #[test]
 fn vplzcntd() {
-    CORPUS.check_range(403, 1);
-}
-
-#[test]
-fn vplzcntq() {
     CORPUS.check_range(404, 1);
 }
 
 #[test]
-fn vpmadd52huq() {
+fn vplzcntq() {
     CORPUS.check_range(405, 1);
 }
 
 #[test]
-fn vpmadd52luq() {
+fn vpmadd52huq() {
     CORPUS.check_range(406, 1);
 }
 
 #[test]
+fn vpmadd52luq() {
+    CORPUS.check_range(407, 1);
+}
+
+#[test]
 fn vpmaddubsw() {
-    CORPUS.check_range(407, 2);
+    CORPUS.check_range(408, 2);
 }
 
 #[test]
 fn vpmaddwd() {
-    CORPUS.check_range(409, 2);
+    CORPUS.check_range(410, 2);
 }
 
 #[test]
 fn vpmaxsb() {
-    CORPUS.check_range(411, 2);
+    CORPUS.check_range(412, 2);
 }
 
 #[test]
 fn vpmaxsd() {
-    CORPUS.check_range(413, 1);
-}
-
-#[test]
-fn vpmaxsq() {
     CORPUS.check_range(414, 1);
 }
 
 #[test]
+fn vpmaxsq() {
+    CORPUS.check_range(415, 1);
+}
+
+#[test]
 fn vpmaxsw() {
-    CORPUS.check_range(415, 2);
+    CORPUS.check_range(416, 2);
 }
 
 #[test]
 fn vpmaxub() {
-    CORPUS.check_range(417, 2);
+    CORPUS.check_range(418, 2);
 }
 
 #[test]
 fn vpmaxud() {
-    CORPUS.check_range(419, 1);
-}
-
-#[test]
-fn vpmaxuq() {
     CORPUS.check_range(420, 1);
 }
 
 #[test]
+fn vpmaxuq() {
+    CORPUS.check_range(421, 1);
+}
+
+#[test]
 fn vpmaxuw() {
-    CORPUS.check_range(421, 2);
+    CORPUS.check_range(422, 2);
 }
 
 #[test]
 fn vpminsb() {
-    CORPUS.check_range(423, 2);
+    CORPUS.check_range(424, 2);
 }
 
 #[test]
 fn vpminsd() {
-    CORPUS.check_range(425, 1);
-}
-
-#[test]
-fn vpminsq() {
     CORPUS.check_range(426, 1);
 }
 
 #[test]
+fn vpminsq() {
+    CORPUS.check_range(427, 1);
+}
+
+#[test]
 fn vpminsw() {
-    CORPUS.check_range(427, 2);
+    CORPUS.check_range(428, 2);
 }
 
 #[test]
 fn vpminub() {
-    CORPUS.check_range(429, 2);
+    CORPUS.check_range(430, 2);
 }
 
 #[test]
 fn vpminud() {
-    CORPUS.check_range(431, 1);
-}
-
-#[test]
-fn vpminuq() {
     CORPUS.check_range(432, 1);
 }
 
 #[test]
+fn vpminuq() {
+    CORPUS.check_range(433, 1);
+}
+
+#[test]
 fn vpminuw() {
-    CORPUS.check_range(433, 2);
+    CORPUS.check_range(434, 2);
 }
 
 #[test]
 fn vpmovb2m() {
-    CORPUS.check_range(435, 1);
-}
-
-#[test]
-fn vpmovd2m() {
     CORPUS.check_range(436, 1);
 }
 
 #[test]
-fn vpmovdb() {
+fn vpmovd2m() {
     CORPUS.check_range(437, 1);
 }
 
 #[test]
-fn vpmovdw() {
+fn vpmovdb() {
     CORPUS.check_range(438, 1);
 }
 
 #[test]
-fn vpmovm2b() {
+fn vpmovdw() {
     CORPUS.check_range(439, 1);
 }
 
 #[test]
-fn vpmovm2d() {
+fn vpmovm2b() {
     CORPUS.check_range(440, 1);
 }
 
 #[test]
-fn vpmovm2q() {
+fn vpmovm2d() {
     CORPUS.check_range(441, 1);
 }
 
 #[test]
-fn vpmovm2w() {
+fn vpmovm2q() {
     CORPUS.check_range(442, 1);
 }
 
 #[test]
-fn vpmovq2m() {
+fn vpmovm2w() {
     CORPUS.check_range(443, 1);
 }
 
 #[test]
-fn vpmovqb() {
+fn vpmovq2m() {
     CORPUS.check_range(444, 1);
 }
 
 #[test]
-fn vpmovqd() {
+fn vpmovqb() {
     CORPUS.check_range(445, 1);
 }
 
 #[test]
-fn vpmovqw() {
+fn vpmovqd() {
     CORPUS.check_range(446, 1);
 }
 
 #[test]
-fn vpmovsdb() {
+fn vpmovqw() {
     CORPUS.check_range(447, 1);
 }
 
 #[test]
-fn vpmovsdw() {
+fn vpmovsdb() {
     CORPUS.check_range(448, 1);
 }
 
 #[test]
-fn vpmovsqb() {
+fn vpmovsdw() {
     CORPUS.check_range(449, 1);
 }
 
 #[test]
-fn vpmovsqd() {
+fn vpmovsqb() {
     CORPUS.check_range(450, 1);
 }
 
 #[test]
-fn vpmovsqw() {
+fn vpmovsqd() {
     CORPUS.check_range(451, 1);
 }
 
 #[test]
-fn vpmovswb() {
+fn vpmovsqw() {
     CORPUS.check_range(452, 1);
 }
 
 #[test]
+fn vpmovswb() {
+    CORPUS.check_range(453, 1);
+}
+
+#[test]
 fn vpmovsxbd() {
-    CORPUS.check_range(453, 2);
+    CORPUS.check_range(454, 2);
 }
 
 #[test]
 fn vpmovsxbq() {
-    CORPUS.check_range(455, 2);
+    CORPUS.check_range(456, 2);
 }
 
 #[test]
 fn vpmovsxbw() {
-    CORPUS.check_range(457, 2);
+    CORPUS.check_range(458, 2);
 }
 
 #[test]
 fn vpmovsxdq() {
-    CORPUS.check_range(459, 1);
+    CORPUS.check_range(460, 1);
 }
 
 #[test]
 fn vpmovsxwd() {
-    CORPUS.check_range(460, 2);
+    CORPUS.check_range(461, 2);
 }
 
 #[test]
 fn vpmovsxwq() {
-    CORPUS.check_range(462, 2);
+    CORPUS.check_range(463, 2);
 }
 
 #[test]
 fn vpmovusdb() {
-    CORPUS.check_range(464, 1);
-}
-
-#[test]
-fn vpmovusdw() {
     CORPUS.check_range(465, 1);
 }
 
 #[test]
-fn vpmovusqb() {
+fn vpmovusdw() {
     CORPUS.check_range(466, 1);
 }
 
 #[test]
-fn vpmovusqd() {
+fn vpmovusqb() {
     CORPUS.check_range(467, 1);
 }
 
 #[test]
-fn vpmovusqw() {
+fn vpmovusqd() {
     CORPUS.check_range(468, 1);
 }
 
 #[test]
-fn vpmovuswb() {
+fn vpmovusqw() {
     CORPUS.check_range(469, 1);
 }
 
 #[test]
-fn vpmovw2m() {
+fn vpmovuswb() {
     CORPUS.check_range(470, 1);
 }
 
 #[test]
-fn vpmovwb() {
+fn vpmovw2m() {
     CORPUS.check_range(471, 1);
 }
 
 #[test]
+fn vpmovwb() {
+    CORPUS.check_range(472, 1);
+}
+
+#[test]
 fn vpmovzxbd() {
-    CORPUS.check_range(472, 2);
+    CORPUS.check_range(473, 2);
 }
 
 #[test]
 fn vpmovzxbq() {
-    CORPUS.check_range(474, 2);
+    CORPUS.check_range(475, 2);
 }
 
 #[test]
 fn vpmovzxbw() {
-    CORPUS.check_range(476, 2);
+    CORPUS.check_range(477, 2);
 }
 
 #[test]
 fn vpmovzxdq() {
-    CORPUS.check_range(478, 1);
+    CORPUS.check_range(479, 1);
 }
 
 #[test]
 fn vpmovzxwd() {
-    CORPUS.check_range(479, 2);
+    CORPUS.check_range(480, 2);
 }
 
 #[test]
 fn vpmovzxwq() {
-    CORPUS.check_range(481, 2);
+    CORPUS.check_range(482, 2);
 }
 
 #[test]
 fn vpmuldq() {
-    CORPUS.check_range(483, 1);
+    CORPUS.check_range(484, 1);
 }
 
 #[test]
 fn vpmulhrsw() {
-    CORPUS.check_range(484, 2);
+    CORPUS.check_range(485, 2);
 }
 
 #[test]
 fn vpmulhuw() {
-    CORPUS.check_range(486, 2);
+    CORPUS.check_range(487, 2);
 }
 
 #[test]
 fn vpmulhw() {
-    CORPUS.check_range(488, 2);
+    CORPUS.check_range(489, 2);
 }
 
 #[test]
 fn vpmulld() {
-    CORPUS.check_range(490, 1);
-}
-
-#[test]
-fn vpmullq() {
     CORPUS.check_range(491, 1);
 }
 
 #[test]
+fn vpmullq() {
+    CORPUS.check_range(492, 1);
+}
+
+#[test]
 fn vpmullw() {
-    CORPUS.check_range(492, 2);
+    CORPUS.check_range(493, 2);
 }
 
 #[test]
 fn vpmultishiftqb() {
-    CORPUS.check_range(494, 1);
-}
-
-#[test]
-fn vpmuludq() {
     CORPUS.check_range(495, 1);
 }
 
 #[test]
-fn vpopcntb() {
+fn vpmuludq() {
     CORPUS.check_range(496, 1);
 }
 
 #[test]
-fn vpopcntd() {
+fn vpopcntb() {
     CORPUS.check_range(497, 1);
 }
 
 #[test]
-fn vpopcntq() {
+fn vpopcntd() {
     CORPUS.check_range(498, 1);
 }
 
 #[test]
-fn vpopcntw() {
+fn vpopcntq() {
     CORPUS.check_range(499, 1);
 }
 
 #[test]
-fn vpord() {
+fn vpopcntw() {
     CORPUS.check_range(500, 1);
 }
 
 #[test]
-fn vporq() {
+fn vpord() {
     CORPUS.check_range(501, 1);
 }
 
 #[test]
-fn vprold() {
+fn vporq() {
     CORPUS.check_range(502, 1);
 }
 
 #[test]
-fn vprolq() {
+fn vprold() {
     CORPUS.check_range(503, 1);
 }
 
 #[test]
-fn vprolvd() {
+fn vprolq() {
     CORPUS.check_range(504, 1);
 }
 
 #[test]
-fn vprolvq() {
+fn vprolvd() {
     CORPUS.check_range(505, 1);
 }
 
 #[test]
-fn vprord() {
+fn vprolvq() {
     CORPUS.check_range(506, 1);
 }
 
 #[test]
-fn vprorq() {
+fn vprord() {
     CORPUS.check_range(507, 1);
 }
 
 #[test]
-fn vprorvd() {
+fn vprorq() {
     CORPUS.check_range(508, 1);
 }
 
 #[test]
-fn vprorvq() {
+fn vprorvd() {
     CORPUS.check_range(509, 1);
 }
 
 #[test]
+fn vprorvq() {
+    CORPUS.check_range(510, 1);
+}
+
+#[test]
 fn vpsadbw() {
-    CORPUS.check_range(510, 2);
+    CORPUS.check_range(511, 2);
 }
 
 #[test]
 fn vpscatterdd() {
-    CORPUS.check_range(512, 1);
-}
-
-#[test]
-fn vpscatterdq() {
     CORPUS.check_range(513, 1);
 }
 
 #[test]
-fn vpscatterqd() {
+fn vpscatterdq() {
     CORPUS.check_range(514, 1);
 }
 
 #[test]
-fn vpscatterqq() {
+fn vpscatterqd() {
     CORPUS.check_range(515, 1);
 }
 
 #[test]
-fn vpshldd() {
+fn vpscatterqq() {
     CORPUS.check_range(516, 1);
 }
 
 #[test]
-fn vpshldq() {
+fn vpshldd() {
     CORPUS.check_range(517, 1);
 }
 
 #[test]
-fn vpshldvd() {
+fn vpshldq() {
     CORPUS.check_range(518, 1);
 }
 
 #[test]
-fn vpshldvq() {
+fn vpshldvd() {
     CORPUS.check_range(519, 1);
 }
 
 #[test]
-fn vpshldvw() {
+fn vpshldvq() {
     CORPUS.check_range(520, 1);
 }
 
 #[test]
-fn vpshldw() {
+fn vpshldvw() {
     CORPUS.check_range(521, 1);
 }
 
 #[test]
-fn vpshrdd() {
+fn vpshldw() {
     CORPUS.check_range(522, 1);
 }
 
 #[test]
-fn vpshrdq() {
+fn vpshrdd() {
     CORPUS.check_range(523, 1);
 }
 
 #[test]
-fn vpshrdvd() {
+fn vpshrdq() {
     CORPUS.check_range(524, 1);
 }
 
 #[test]
-fn vpshrdvq() {
+fn vpshrdvd() {
     CORPUS.check_range(525, 1);
 }
 
 #[test]
-fn vpshrdvw() {
+fn vpshrdvq() {
     CORPUS.check_range(526, 1);
 }
 
 #[test]
-fn vpshrdw() {
+fn vpshrdvw() {
     CORPUS.check_range(527, 1);
 }
 
 #[test]
+fn vpshrdw() {
+    CORPUS.check_range(528, 1);
+}
+
+#[test]
 fn vpshufb() {
-    CORPUS.check_range(528, 2);
+    CORPUS.check_range(529, 2);
 }
 
 #[test]
 fn vpshufbitqmb() {
-    CORPUS.check_range(530, 1);
-}
-
-#[test]
-fn vpshufd() {
     CORPUS.check_range(531, 1);
 }
 
 #[test]
+fn vpshufd() {
+    CORPUS.check_range(532, 1);
+}
+
+#[test]
 fn vpshufhw() {
-    CORPUS.check_range(532, 2);
+    CORPUS.check_range(533, 2);
 }
 
 #[test]
 fn vpshuflw() {
-    CORPUS.check_range(534, 2);
+    CORPUS.check_range(535, 2);
 }
 
 #[test]
 fn vpslld() {
-    CORPUS.check_range(536, 2);
+    CORPUS.check_range(537, 2);
 }
 
 #[test]
 fn vpslldq() {
-    CORPUS.check_range(538, 2);
+    CORPUS.check_range(539, 2);
 }
 
 #[test]
 fn vpsllq() {
-    CORPUS.check_range(540, 2);
+    CORPUS.check_range(541, 2);
 }
 
 #[test]
 fn vpsllvd() {
-    CORPUS.check_range(542, 1);
-}
-
-#[test]
-fn vpsllvq() {
     CORPUS.check_range(543, 1);
 }
 
 #[test]
-fn vpsllvw() {
+fn vpsllvq() {
     CORPUS.check_range(544, 1);
 }
 
 #[test]
+fn vpsllvw() {
+    CORPUS.check_range(545, 1);
+}
+
+#[test]
 fn vpsllw() {
-    CORPUS.check_range(545, 3);
+    CORPUS.check_range(546, 3);
 }
 
 #[test]
 fn vpsrad() {
-    CORPUS.check_range(548, 2);
+    CORPUS.check_range(549, 2);
 }
 
 #[test]
 fn vpsraq() {
-    CORPUS.check_range(550, 2);
+    CORPUS.check_range(551, 2);
 }
 
 #[test]
 fn vpsravd() {
-    CORPUS.check_range(552, 1);
-}
-
-#[test]
-fn vpsravq() {
     CORPUS.check_range(553, 1);
 }
 
 #[test]
-fn vpsravw() {
+fn vpsravq() {
     CORPUS.check_range(554, 1);
 }
 
 #[test]
+fn vpsravw() {
+    CORPUS.check_range(555, 1);
+}
+
+#[test]
 fn vpsraw() {
-    CORPUS.check_range(555, 3);
+    CORPUS.check_range(556, 3);
 }
 
 #[test]
 fn vpsrld() {
-    CORPUS.check_range(558, 2);
+    CORPUS.check_range(559, 2);
 }
 
 #[test]
 fn vpsrldq() {
-    CORPUS.check_range(560, 2);
+    CORPUS.check_range(561, 2);
 }
 
 #[test]
 fn vpsrlq() {
-    CORPUS.check_range(562, 2);
+    CORPUS.check_range(563, 2);
 }
 
 #[test]
 fn vpsrlvd() {
-    CORPUS.check_range(564, 1);
-}
-
-#[test]
-fn vpsrlvq() {
     CORPUS.check_range(565, 1);
 }
 
 #[test]
-fn vpsrlvw() {
+fn vpsrlvq() {
     CORPUS.check_range(566, 1);
 }
 
 #[test]
+fn vpsrlvw() {
+    CORPUS.check_range(567, 1);
+}
+
+#[test]
 fn vpsrlw() {
-    CORPUS.check_range(567, 3);
+    CORPUS.check_range(568, 3);
 }
 
 #[test]
 fn vpsubb() {
-    CORPUS.check_range(570, 2);
+    CORPUS.check_range(571, 2);
 }
 
 #[test]
 fn vpsubd() {
-    CORPUS.check_range(572, 1);
-}
-
-#[test]
-fn vpsubq() {
     CORPUS.check_range(573, 1);
 }
 
 #[test]
+fn vpsubq() {
+    CORPUS.check_range(574, 1);
+}
+
+#[test]
 fn vpsubsb() {
-    CORPUS.check_range(574, 2);
+    CORPUS.check_range(575, 2);
 }
 
 #[test]
 fn vpsubsw() {
-    CORPUS.check_range(576, 2);
+    CORPUS.check_range(577, 2);
 }
 
 #[test]
 fn vpsubusb() {
-    CORPUS.check_range(578, 2);
+    CORPUS.check_range(579, 2);
 }
 
 #[test]
 fn vpsubusw() {
-    CORPUS.check_range(580, 2);
+    CORPUS.check_range(581, 2);
 }
 
 #[test]
 fn vpsubw() {
-    CORPUS.check_range(582, 2);
+    CORPUS.check_range(583, 2);
 }
 
 #[test]
 fn vpternlogd() {
-    CORPUS.check_range(584, 1);
-}
-
-#[test]
-fn vpternlogq() {
     CORPUS.check_range(585, 1);
 }
 
 #[test]
-fn vptestmb() {
+fn vpternlogq() {
     CORPUS.check_range(586, 1);
 }
 
 #[test]
-fn vptestmd() {
+fn vptestmb() {
     CORPUS.check_range(587, 1);
 }
 
 #[test]
-fn vptestmq() {
+fn vptestmd() {
     CORPUS.check_range(588, 1);
 }
 
 #[test]
-fn vptestmw() {
+fn vptestmq() {
     CORPUS.check_range(589, 1);
 }
 
 #[test]
-fn vptestnmb() {
+fn vptestmw() {
     CORPUS.check_range(590, 1);
 }
 
 #[test]
-fn vptestnmd() {
+fn vptestnmb() {
     CORPUS.check_range(591, 1);
 }
 
 #[test]
-fn vptestnmq() {
+fn vptestnmd() {
     CORPUS.check_range(592, 1);
 }
 
 #[test]
-fn vptestnmw() {
+fn vptestnmq() {
     CORPUS.check_range(593, 1);
 }
 
 #[test]
+fn vptestnmw() {
+    CORPUS.check_range(594, 1);
+}
+
+#[test]
 fn vpunpckhbw() {
-    CORPUS.check_range(594, 2);
+    CORPUS.check_range(595, 2);
 }
 
 #[test]
 fn vpunpckhdq() {
-    CORPUS.check_range(596, 1);
-}
-
-#[test]
-fn vpunpckhqdq() {
     CORPUS.check_range(597, 1);
 }
 
 #[test]
+fn vpunpckhqdq() {
+    CORPUS.check_range(598, 1);
+}
+
+#[test]
 fn vpunpckhwd() {
-    CORPUS.check_range(598, 2);
+    CORPUS.check_range(599, 2);
 }
 
 #[test]
 fn vpunpcklbw() {
-    CORPUS.check_range(600, 2);
+    CORPUS.check_range(601, 2);
 }
 
 #[test]
 fn vpunpckldq() {
-    CORPUS.check_range(602, 1);
-}
-
-#[test]
-fn vpunpcklqdq() {
     CORPUS.check_range(603, 1);
 }
 
 #[test]
+fn vpunpcklqdq() {
+    CORPUS.check_range(604, 1);
+}
+
+#[test]
 fn vpunpcklwd() {
-    CORPUS.check_range(604, 2);
+    CORPUS.check_range(605, 2);
 }
 
 #[test]
 fn vpxord() {
-    CORPUS.check_range(606, 1);
-}
-
-#[test]
-fn vpxorq() {
     CORPUS.check_range(607, 1);
 }
 
 #[test]
-fn vrangepd() {
+fn vpxorq() {
     CORPUS.check_range(608, 1);
 }
 
 #[test]
-fn vrangeps() {
+fn vrangepd() {
     CORPUS.check_range(609, 1);
 }
 
 #[test]
-fn vrangesd() {
+fn vrangeps() {
     CORPUS.check_range(610, 1);
 }
 
 #[test]
-fn vrangess() {
+fn vrangesd() {
     CORPUS.check_range(611, 1);
 }
 
 #[test]
-fn vreducepd() {
+fn vrangess() {
     CORPUS.check_range(612, 1);
 }
 
 #[test]
-fn vreduceps() {
+fn vreducepd() {
     CORPUS.check_range(613, 1);
 }
 
 #[test]
-fn vreducesd() {
+fn vreduceps() {
     CORPUS.check_range(614, 1);
 }
 
 #[test]
-fn vreducess() {
+fn vreducesd() {
     CORPUS.check_range(615, 1);
 }
 
 #[test]
-fn vrndscalepd() {
+fn vreducess() {
     CORPUS.check_range(616, 1);
 }
 
 #[test]
-fn vrndscaleps() {
+fn vrndscalepd() {
     CORPUS.check_range(617, 1);
 }
 
 #[test]
-fn vrndscalesd() {
+fn vrndscaleps() {
     CORPUS.check_range(618, 1);
 }
 
 #[test]
-fn vrndscaless() {
+fn vrndscalesd() {
     CORPUS.check_range(619, 1);
 }
 
 #[test]
-fn vscalefpd() {
+fn vrndscaless() {
     CORPUS.check_range(620, 1);
 }
 
 #[test]
-fn vscalefps() {
+fn vscalefpd() {
     CORPUS.check_range(621, 1);
 }
 
 #[test]
-fn vscalefsd() {
+fn vscalefps() {
     CORPUS.check_range(622, 1);
 }
 
 #[test]
-fn vscalefss() {
+fn vscalefsd() {
     CORPUS.check_range(623, 1);
 }
 
 #[test]
-fn vscatterdpd() {
+fn vscalefss() {
     CORPUS.check_range(624, 1);
 }
 
 #[test]
-fn vscatterdps() {
+fn vscatterdpd() {
     CORPUS.check_range(625, 1);
 }
 
 #[test]
-fn vscatterqpd() {
+fn vscatterdps() {
     CORPUS.check_range(626, 1);
 }
 
 #[test]
-fn vscatterqps() {
+fn vscatterqpd() {
     CORPUS.check_range(627, 1);
 }
 
 #[test]
+fn vscatterqps() {
+    CORPUS.check_range(628, 1);
+}
+
+#[test]
 fn vshuff32x4() {
-    CORPUS.check_range(628, 2);
+    CORPUS.check_range(629, 2);
 }
 
 #[test]
 fn vshufi32x4() {
-    CORPUS.check_range(630, 2);
+    CORPUS.check_range(631, 2);
 }
 
 #[test]
 fn vshufpd() {
-    CORPUS.check_range(632, 1);
-}
-
-#[test]
-fn vshufps() {
     CORPUS.check_range(633, 1);
 }
 
 #[test]
-fn vsqrtpd() {
+fn vshufps() {
     CORPUS.check_range(634, 1);
 }
 
 #[test]
-fn vsqrtps() {
+fn vsqrtpd() {
     CORPUS.check_range(635, 1);
 }
 
 #[test]
-fn vsqrtsd() {
+fn vsqrtps() {
     CORPUS.check_range(636, 1);
 }
 
 #[test]
-fn vsqrtss() {
+fn vsqrtsd() {
     CORPUS.check_range(637, 1);
 }
 
 #[test]
-fn vsubpd() {
+fn vsqrtss() {
     CORPUS.check_range(638, 1);
 }
 
 #[test]
-fn vsubps() {
+fn vsubpd() {
     CORPUS.check_range(639, 1);
 }
 
 #[test]
-fn vsubsd() {
+fn vsubps() {
     CORPUS.check_range(640, 1);
 }
 
 #[test]
-fn vsubss() {
+fn vsubsd() {
     CORPUS.check_range(641, 1);
 }
 
 #[test]
-fn vucomisd() {
+fn vsubss() {
     CORPUS.check_range(642, 1);
 }
 
 #[test]
-fn vucomiss() {
+fn vucomisd() {
     CORPUS.check_range(643, 1);
 }
 
 #[test]
-fn vunpckhpd() {
+fn vucomiss() {
     CORPUS.check_range(644, 1);
 }
 
 #[test]
-fn vunpckhps() {
+fn vunpckhpd() {
     CORPUS.check_range(645, 1);
 }
 
 #[test]
-fn vunpcklpd() {
+fn vunpckhps() {
     CORPUS.check_range(646, 1);
 }
 
 #[test]
-fn vunpcklps() {
+fn vunpcklpd() {
     CORPUS.check_range(647, 1);
 }
 
 #[test]
-fn vxorpd() {
+fn vunpcklps() {
     CORPUS.check_range(648, 1);
 }
 
 #[test]
-fn vxorps() {
+fn vxorpd() {
     CORPUS.check_range(649, 1);
+}
+
+#[test]
+fn vxorps() {
+    CORPUS.check_range(650, 1);
 }

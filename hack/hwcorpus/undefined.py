@@ -532,11 +532,22 @@ def check():
                     key = (kind, name, mnemonic, "+".join(n for n, f in table.FLAG_ORDER if flags & f))
                     found.setdefault(key, []).append(case.asm)
     for mnemonic in sorted(set(sweep.UNDEFINED_FLAGS) | {m for row in table.ROWS for m in row.mnemonics.split()}):
+        if mnemonic in sweep.SHIFTS:
+            continue  # by count, below
         masked, undefined = sweep.UNDEFINED_FLAGS.get(mnemonic, 0), table.undefined_by_either(mnemonic)
         for kind, flags in (("compared", undefined & ~masked), ("lost", masked & ~undefined)):
             if flags:
                 names = "+".join(n for n, f in table.FLAG_ORDER if flags & f)
                 found[kind, "sweep", mnemonic, names] = [mnemonic]
+    for mnemonic in COUNTED:
+        for bits in (16, 32, 64) if mnemonic in ("shld", "shrd") else (8, 16, 32, 64):
+            for count in range(64 if bits == 64 else 32):
+                masked = sweep.undefined_after_shift(mnemonic, bits, count)
+                undefined = table.undefined_flags(mnemonic, table.Operands(count=count, bits=bits))
+                for kind, flags in (("compared", undefined & ~masked), ("lost", masked & ~undefined)):
+                    if flags:
+                        names = "+".join(n for n, f in table.FLAG_ORDER if flags & f)
+                        found.setdefault((kind, "sweep", mnemonic, names), []).append((bits, count))
     for row in table.X87_ROWS:
         for mnemonic in row.mnemonics.split():
             defined = bool(sweep.C_DEFINED.match(mnemonic))

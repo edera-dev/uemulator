@@ -46,7 +46,7 @@ def main():
         cases = sweep.sweep(space(), mode, options.seed, options.repeats,
                             lambda forms: [form for form in forms if only.match(form.name)])
         record(cases)
-        cases = [case for case in cases if not sweep.up_to_the_processor(case)]
+        cases = [case for case in cases if not sweep.unwanted(case)]
     elif options.space == "undefined":
         cases, _blobs = categories_undefined.cases(options.seed, options.repeats)
     elif options.space in smc_categories.CATEGORIES:

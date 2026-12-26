@@ -65,11 +65,11 @@ def main():
             write_tests(name, case_names(name), doc, name in GROUPED)
             continue
         cases, blobs = generate()
-        unique_names(cases)
+        unique_names(cases, name in GROUPED)
         assemble(cases)
         run_on_host(cases, blobs)
         if name in sweep.CATEGORIES:
-            cases = [case for case in cases if not sweep.up_to_the_processor(case)]
+            cases = [case for case in cases if not sweep.unwanted(case)]
         stops = {}
         for case in cases:
             kind = case.expected[0]
