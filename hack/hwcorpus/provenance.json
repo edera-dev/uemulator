@@ -401,6 +401,8 @@
   "sweep_vex.bin": "intel-6-207-2",
   "sweep_vex32.bin": "intel-6-207-2",
   "system.bin": "intel-6-207-2",
+  "tables.bin": "intel-6-207-2",
+  "tables.txt": "intel-6-207-2",
   "undefined.bin": "intel-6-207-2",
   "undefined_state.bin": "intel-6-207-2",
   "x87.bin": "intel-6-207-2"

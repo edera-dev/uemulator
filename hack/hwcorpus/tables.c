@@ -44,6 +44,8 @@ typedef unsigned __int128 u128;
 #define MAX_OPERANDS 16
 #define MAX_AXES 8
 #define HLT 0xf4
+// Exit status when the instruction is #UD.
+#define NO_SUCH_INSTRUCTION 4
 
 // As in enter.S.
 struct entry_state {
@@ -192,6 +194,8 @@ static void run_loop(uint64_t groups) {
     entry.compat32 = compat32;
     if (!sigsetjmp(back, 1)) hw_enter(&entry);
     if (failed_signal != SIGSEGV || *(uint8_t *)failed_rip != HLT) {
+        if (failed_signal == SIGILL && failed_rip == CODE_BASE + op_offset)
+            exit(NO_SUCH_INSTRUCTION);
         fprintf(stderr, "signal %d at loop offset %#llx\n", failed_signal,
                 (unsigned long long)(failed_rip - CODE_BASE));
         exit(3);
