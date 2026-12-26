@@ -324,12 +324,13 @@ def write_tests(category, names, doc, grouped=False):
 RUST_KEYWORDS = ("in", "loop")
 
 
-def unique_names(cases):
+def unique_names(cases, grouped=True):
+    """Numbers the cases of each name. `grouped`: the bare name will be a test's too."""
     seen = {}
     for case in cases:
         base = re.sub(r"[^a-z0-9_]", "_", case.name.lower())
         base = re.sub(r"_+", "_", base).strip("_")
-        if base in RUST_KEYWORDS:
+        if grouped and base in RUST_KEYWORDS:
             base += "_instruction"
         count = seen.get(base, 0)
         seen[base] = count + 1

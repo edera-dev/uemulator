@@ -569,2546 +569,2676 @@ fn endbr64() {
 }
 
 #[test]
+fn enter() {
+    CORPUS.check_range(1365, 12);
+}
+
+#[test]
 fn extractps() {
-    CORPUS.check_range(1365, 2);
+    CORPUS.check_range(1377, 2);
 }
 
 #[test]
 fn fabs() {
-    CORPUS.check_range(1367, 6);
+    CORPUS.check_range(1379, 6);
 }
 
 #[test]
 fn fadd() {
-    CORPUS.check_range(1373, 24);
+    CORPUS.check_range(1385, 24);
 }
 
 #[test]
 fn faddp() {
-    CORPUS.check_range(1397, 6);
-}
-
-#[test]
-fn fbld() {
-    CORPUS.check_range(1403, 6);
-}
-
-#[test]
-fn fbstp() {
     CORPUS.check_range(1409, 6);
 }
 
 #[test]
-fn fchs() {
+fn fbld() {
     CORPUS.check_range(1415, 6);
 }
 
 #[test]
-fn fcmovb() {
+fn fbstp() {
     CORPUS.check_range(1421, 6);
 }
 
 #[test]
-fn fcmovbe() {
+fn fchs() {
     CORPUS.check_range(1427, 6);
 }
 
 #[test]
-fn fcmove() {
+fn fcmovb() {
     CORPUS.check_range(1433, 6);
 }
 
 #[test]
-fn fcmovnb() {
+fn fcmovbe() {
     CORPUS.check_range(1439, 6);
 }
 
 #[test]
-fn fcmovnbe() {
+fn fcmove() {
     CORPUS.check_range(1445, 6);
 }
 
 #[test]
-fn fcmovne() {
+fn fcmovnb() {
     CORPUS.check_range(1451, 6);
 }
 
 #[test]
-fn fcmovnu() {
+fn fcmovnbe() {
     CORPUS.check_range(1457, 6);
 }
 
 #[test]
-fn fcmovu() {
+fn fcmovne() {
     CORPUS.check_range(1463, 6);
 }
 
 #[test]
+fn fcmovnu() {
+    CORPUS.check_range(1469, 6);
+}
+
+#[test]
+fn fcmovu() {
+    CORPUS.check_range(1475, 6);
+}
+
+#[test]
 fn fcom() {
-    CORPUS.check_range(1469, 18);
+    CORPUS.check_range(1481, 18);
 }
 
 #[test]
 fn fcomi() {
-    CORPUS.check_range(1487, 6);
+    CORPUS.check_range(1499, 6);
 }
 
 #[test]
 fn fcomp() {
-    CORPUS.check_range(1493, 18);
+    CORPUS.check_range(1505, 18);
 }
 
 #[test]
 fn fcompi() {
-    CORPUS.check_range(1511, 6);
-}
-
-#[test]
-fn fcompp() {
-    CORPUS.check_range(1517, 6);
-}
-
-#[test]
-fn fdecstp() {
     CORPUS.check_range(1523, 6);
 }
 
 #[test]
+fn fcompp() {
+    CORPUS.check_range(1529, 6);
+}
+
+#[test]
+fn fdecstp() {
+    CORPUS.check_range(1535, 6);
+}
+
+#[test]
 fn fdiv() {
-    CORPUS.check_range(1529, 24);
+    CORPUS.check_range(1541, 24);
 }
 
 #[test]
 fn fdivp() {
-    CORPUS.check_range(1553, 6);
+    CORPUS.check_range(1565, 6);
 }
 
 #[test]
 fn fdivr() {
-    CORPUS.check_range(1559, 24);
+    CORPUS.check_range(1571, 24);
 }
 
 #[test]
 fn fdivrp() {
-    CORPUS.check_range(1583, 6);
-}
-
-#[test]
-fn ffree() {
-    CORPUS.check_range(1589, 6);
-}
-
-#[test]
-fn ffreep() {
     CORPUS.check_range(1595, 6);
 }
 
 #[test]
-fn fiadd() {
-    CORPUS.check_range(1601, 12);
+fn ffree() {
+    CORPUS.check_range(1601, 6);
 }
 
 #[test]
-fn ficom() {
+fn ffreep() {
+    CORPUS.check_range(1607, 6);
+}
+
+#[test]
+fn fiadd() {
     CORPUS.check_range(1613, 12);
 }
 
 #[test]
-fn ficomp() {
+fn ficom() {
     CORPUS.check_range(1625, 12);
 }
 
 #[test]
-fn fidiv() {
+fn ficomp() {
     CORPUS.check_range(1637, 12);
 }
 
 #[test]
-fn fidivr() {
+fn fidiv() {
     CORPUS.check_range(1649, 12);
 }
 
 #[test]
-fn fild() {
+fn fidivr() {
     CORPUS.check_range(1661, 12);
 }
 
 #[test]
+fn fild() {
+    CORPUS.check_range(1673, 18);
+}
+
+#[test]
 fn fimul() {
-    CORPUS.check_range(1673, 12);
-}
-
-#[test]
-fn fincstp() {
-    CORPUS.check_range(1685, 6);
-}
-
-#[test]
-fn fist() {
     CORPUS.check_range(1691, 12);
 }
 
 #[test]
+fn fincstp() {
+    CORPUS.check_range(1703, 6);
+}
+
+#[test]
+fn fist() {
+    CORPUS.check_range(1709, 12);
+}
+
+#[test]
 fn fistp() {
-    CORPUS.check_range(1703, 12);
+    CORPUS.check_range(1721, 18);
 }
 
 #[test]
 fn fisttp() {
-    CORPUS.check_range(1715, 18);
+    CORPUS.check_range(1739, 18);
 }
 
 #[test]
 fn fisub() {
-    CORPUS.check_range(1733, 12);
+    CORPUS.check_range(1757, 12);
 }
 
 #[test]
 fn fisubr() {
-    CORPUS.check_range(1745, 12);
+    CORPUS.check_range(1769, 12);
 }
 
 #[test]
 fn fld() {
-    CORPUS.check_range(1757, 24);
+    CORPUS.check_range(1781, 24);
 }
 
 #[test]
 fn fld1() {
-    CORPUS.check_range(1781, 6);
-}
-
-#[test]
-fn fldcw() {
-    CORPUS.check_range(1787, 6);
-}
-
-#[test]
-fn fldl2e() {
-    CORPUS.check_range(1793, 6);
-}
-
-#[test]
-fn fldl2t() {
-    CORPUS.check_range(1799, 6);
-}
-
-#[test]
-fn fldlg2() {
     CORPUS.check_range(1805, 6);
 }
 
 #[test]
-fn fldln2() {
+fn fldcw() {
     CORPUS.check_range(1811, 6);
 }
 
 #[test]
-fn fldpi() {
+fn fldl2e() {
     CORPUS.check_range(1817, 6);
 }
 
 #[test]
-fn fldz() {
+fn fldl2t() {
     CORPUS.check_range(1823, 6);
 }
 
 #[test]
+fn fldlg2() {
+    CORPUS.check_range(1829, 6);
+}
+
+#[test]
+fn fldln2() {
+    CORPUS.check_range(1835, 6);
+}
+
+#[test]
+fn fldpi() {
+    CORPUS.check_range(1841, 6);
+}
+
+#[test]
+fn fldz() {
+    CORPUS.check_range(1847, 6);
+}
+
+#[test]
 fn fmul() {
-    CORPUS.check_range(1829, 24);
+    CORPUS.check_range(1853, 24);
 }
 
 #[test]
 fn fmulp() {
-    CORPUS.check_range(1853, 6);
-}
-
-#[test]
-fn fnclex() {
-    CORPUS.check_range(1859, 6);
-}
-
-#[test]
-fn fninit() {
-    CORPUS.check_range(1865, 6);
-}
-
-#[test]
-fn fnop() {
-    CORPUS.check_range(1871, 6);
-}
-
-#[test]
-fn fnstcw() {
     CORPUS.check_range(1877, 6);
 }
 
 #[test]
-fn fnstsw() {
-    CORPUS.check_range(1883, 12);
+fn fnclex() {
+    CORPUS.check_range(1883, 6);
 }
 
 #[test]
-fn fprem() {
+fn fninit() {
+    CORPUS.check_range(1889, 6);
+}
+
+#[test]
+fn fnop() {
     CORPUS.check_range(1895, 6);
 }
 
 #[test]
-fn fprem1() {
+fn fnstcw() {
     CORPUS.check_range(1901, 6);
 }
 
 #[test]
-fn frndint() {
-    CORPUS.check_range(1907, 6);
+fn fnstsw() {
+    CORPUS.check_range(1907, 12);
 }
 
 #[test]
-fn fscale() {
-    CORPUS.check_range(1913, 6);
-}
-
-#[test]
-fn fsqrt() {
+fn fprem() {
     CORPUS.check_range(1919, 6);
 }
 
 #[test]
+fn fprem1() {
+    CORPUS.check_range(1925, 6);
+}
+
+#[test]
+fn frndint() {
+    CORPUS.check_range(1931, 6);
+}
+
+#[test]
+fn fscale() {
+    CORPUS.check_range(1937, 6);
+}
+
+#[test]
+fn fsqrt() {
+    CORPUS.check_range(1943, 6);
+}
+
+#[test]
 fn fst() {
-    CORPUS.check_range(1925, 18);
+    CORPUS.check_range(1949, 18);
 }
 
 #[test]
 fn fstp() {
-    CORPUS.check_range(1943, 24);
-}
-
-#[test]
-fn fsub() {
     CORPUS.check_range(1967, 24);
 }
 
 #[test]
+fn fsub() {
+    CORPUS.check_range(1991, 24);
+}
+
+#[test]
 fn fsubp() {
-    CORPUS.check_range(1991, 6);
+    CORPUS.check_range(2015, 6);
 }
 
 #[test]
 fn fsubr() {
-    CORPUS.check_range(1997, 24);
+    CORPUS.check_range(2021, 24);
 }
 
 #[test]
 fn fsubrp() {
-    CORPUS.check_range(2021, 6);
-}
-
-#[test]
-fn ftst() {
-    CORPUS.check_range(2027, 6);
-}
-
-#[test]
-fn fucom() {
-    CORPUS.check_range(2033, 6);
-}
-
-#[test]
-fn fucomi() {
-    CORPUS.check_range(2039, 6);
-}
-
-#[test]
-fn fucomp() {
     CORPUS.check_range(2045, 6);
 }
 
 #[test]
-fn fucompi() {
+fn ftst() {
     CORPUS.check_range(2051, 6);
 }
 
 #[test]
-fn fucompp() {
+fn fucom() {
     CORPUS.check_range(2057, 6);
 }
 
 #[test]
-fn fxam() {
+fn fucomi() {
     CORPUS.check_range(2063, 6);
 }
 
 #[test]
-fn fxch() {
+fn fucomp() {
     CORPUS.check_range(2069, 6);
 }
 
 #[test]
-fn fxtract() {
+fn fucompi() {
     CORPUS.check_range(2075, 6);
 }
 
 #[test]
+fn fucompp() {
+    CORPUS.check_range(2081, 6);
+}
+
+#[test]
+fn fxam() {
+    CORPUS.check_range(2087, 6);
+}
+
+#[test]
+fn fxch() {
+    CORPUS.check_range(2093, 6);
+}
+
+#[test]
+fn fxtract() {
+    CORPUS.check_range(2099, 6);
+}
+
+#[test]
 fn gf2p8affineinvqb() {
-    CORPUS.check_range(2081, 2);
-}
-
-#[test]
-fn gf2p8affineqb() {
-    CORPUS.check_range(2083, 2);
-}
-
-#[test]
-fn gf2p8mulb() {
-    CORPUS.check_range(2085, 2);
-}
-
-#[test]
-fn haddpd() {
-    CORPUS.check_range(2087, 2);
-}
-
-#[test]
-fn haddps() {
-    CORPUS.check_range(2089, 4);
-}
-
-#[test]
-fn hlt() {
-    CORPUS.check_range(2093, 12);
-}
-
-#[test]
-fn hsubpd() {
     CORPUS.check_range(2105, 2);
 }
 
 #[test]
+fn gf2p8affineqb() {
+    CORPUS.check_range(2107, 2);
+}
+
+#[test]
+fn gf2p8mulb() {
+    CORPUS.check_range(2109, 2);
+}
+
+#[test]
+fn haddpd() {
+    CORPUS.check_range(2111, 2);
+}
+
+#[test]
+fn haddps() {
+    CORPUS.check_range(2113, 4);
+}
+
+#[test]
+fn hlt() {
+    CORPUS.check_range(2117, 12);
+}
+
+#[test]
+fn hsubpd() {
+    CORPUS.check_range(2129, 2);
+}
+
+#[test]
 fn hsubps() {
-    CORPUS.check_range(2107, 4);
+    CORPUS.check_range(2131, 4);
 }
 
 #[test]
 fn idiv() {
-    CORPUS.check_range(2111, 24);
+    CORPUS.check_range(2135, 24);
 }
 
 #[test]
 fn imul() {
-    CORPUS.check_range(2135, 60);
+    CORPUS.check_range(2159, 60);
 }
 
 #[test]
 fn in_instruction() {
-    CORPUS.check_range(2195, 48);
+    CORPUS.check_range(2219, 48);
 }
 
 #[test]
 fn inc() {
-    CORPUS.check_range(2243, 120);
+    CORPUS.check_range(2267, 120);
 }
 
 #[test]
 fn insb() {
-    CORPUS.check_range(2363, 12);
+    CORPUS.check_range(2387, 12);
 }
 
 #[test]
 fn insd() {
-    CORPUS.check_range(2375, 6);
+    CORPUS.check_range(2399, 6);
 }
 
 #[test]
 fn insertps() {
-    CORPUS.check_range(2381, 2);
+    CORPUS.check_range(2405, 2);
 }
 
 #[test]
 fn insw() {
-    CORPUS.check_range(2383, 6);
+    CORPUS.check_range(2407, 6);
 }
 
 #[test]
 fn invd() {
-    CORPUS.check_range(2389, 12);
+    CORPUS.check_range(2413, 12);
 }
 
 #[test]
 fn invlpg() {
-    CORPUS.check_range(2401, 6);
+    CORPUS.check_range(2425, 6);
 }
 
 #[test]
 fn invpcid() {
-    CORPUS.check_range(2407, 1);
+    CORPUS.check_range(2431, 1);
 }
 
 #[test]
 fn ja() {
-    CORPUS.check_range(2408, 12);
-}
-
-#[test]
-fn jae() {
-    CORPUS.check_range(2420, 12);
-}
-
-#[test]
-fn jb() {
     CORPUS.check_range(2432, 12);
 }
 
 #[test]
-fn jbe() {
+fn jae() {
     CORPUS.check_range(2444, 12);
 }
 
 #[test]
-fn je() {
+fn jb() {
     CORPUS.check_range(2456, 12);
 }
 
 #[test]
+fn jbe() {
+    CORPUS.check_range(2468, 12);
+}
+
+#[test]
+fn je() {
+    CORPUS.check_range(2480, 12);
+}
+
+#[test]
 fn jecxz() {
-    CORPUS.check_range(2468, 6);
+    CORPUS.check_range(2492, 6);
 }
 
 #[test]
 fn jg() {
-    CORPUS.check_range(2474, 12);
-}
-
-#[test]
-fn jge() {
-    CORPUS.check_range(2486, 12);
-}
-
-#[test]
-fn jl() {
     CORPUS.check_range(2498, 12);
 }
 
 #[test]
-fn jle() {
+fn jge() {
     CORPUS.check_range(2510, 12);
 }
 
 #[test]
-fn jne() {
+fn jl() {
     CORPUS.check_range(2522, 12);
 }
 
 #[test]
-fn jno() {
+fn jle() {
     CORPUS.check_range(2534, 12);
 }
 
 #[test]
-fn jnp() {
+fn jne() {
     CORPUS.check_range(2546, 12);
 }
 
 #[test]
-fn jns() {
+fn jno() {
     CORPUS.check_range(2558, 12);
 }
 
 #[test]
-fn jo() {
+fn jnp() {
     CORPUS.check_range(2570, 12);
 }
 
 #[test]
-fn jp() {
+fn jns() {
     CORPUS.check_range(2582, 12);
 }
 
 #[test]
-fn js() {
+fn jo() {
     CORPUS.check_range(2594, 12);
 }
 
 #[test]
-fn lahf() {
+fn jp() {
     CORPUS.check_range(2606, 12);
 }
 
 #[test]
+fn js() {
+    CORPUS.check_range(2618, 12);
+}
+
+#[test]
+fn lahf() {
+    CORPUS.check_range(2630, 12);
+}
+
+#[test]
 fn lddqu() {
-    CORPUS.check_range(2618, 2);
+    CORPUS.check_range(2642, 2);
 }
 
 #[test]
 fn ldmxcsr() {
-    CORPUS.check_range(2620, 1);
+    CORPUS.check_range(2644, 1);
 }
 
 #[test]
 fn lea() {
-    CORPUS.check_range(2621, 6);
+    CORPUS.check_range(2645, 6);
 }
 
 #[test]
 fn leave() {
-    CORPUS.check_range(2627, 12);
+    CORPUS.check_range(2651, 12);
 }
 
 #[test]
 fn lfence() {
-    CORPUS.check_range(2639, 1);
+    CORPUS.check_range(2663, 1);
 }
 
 #[test]
 fn lgdtd() {
-    CORPUS.check_range(2640, 5);
+    CORPUS.check_range(2664, 5);
 }
 
 #[test]
 fn lgdtw() {
-    CORPUS.check_range(2645, 1);
+    CORPUS.check_range(2669, 1);
 }
 
 #[test]
 fn lidtd() {
-    CORPUS.check_range(2646, 5);
+    CORPUS.check_range(2670, 5);
 }
 
 #[test]
 fn lidtw() {
-    CORPUS.check_range(2651, 1);
+    CORPUS.check_range(2675, 1);
 }
 
 #[test]
 fn lldt() {
-    CORPUS.check_range(2652, 12);
+    CORPUS.check_range(2676, 12);
 }
 
 #[test]
 fn lmsw() {
-    CORPUS.check_range(2664, 12);
+    CORPUS.check_range(2688, 12);
 }
 
 #[test]
-fn lock() {
-    CORPUS.check_range(2676, 28);
+fn lock_adc() {
+    CORPUS.check_range(2700, 6);
+}
+
+#[test]
+fn lock_add() {
+    CORPUS.check_range(2706, 6);
+}
+
+#[test]
+fn lock_and() {
+    CORPUS.check_range(2712, 6);
+}
+
+#[test]
+fn lock_btc() {
+    CORPUS.check_range(2718, 2);
+}
+
+#[test]
+fn lock_btr() {
+    CORPUS.check_range(2720, 2);
+}
+
+#[test]
+fn lock_bts() {
+    CORPUS.check_range(2722, 2);
+}
+
+#[test]
+fn lock_cmpxchg() {
+    CORPUS.check_range(2724, 2);
+}
+
+#[test]
+fn lock_cmpxchg8b() {
+    CORPUS.check_range(2726, 1);
+}
+
+#[test]
+fn lock_dec() {
+    CORPUS.check_range(2727, 2);
+}
+
+#[test]
+fn lock_inc() {
+    CORPUS.check_range(2729, 2);
+}
+
+#[test]
+fn lock_neg() {
+    CORPUS.check_range(2731, 2);
+}
+
+#[test]
+fn lock_not() {
+    CORPUS.check_range(2733, 2);
+}
+
+#[test]
+fn lock_or() {
+    CORPUS.check_range(2735, 6);
+}
+
+#[test]
+fn lock_sbb() {
+    CORPUS.check_range(2741, 6);
+}
+
+#[test]
+fn lock_sub() {
+    CORPUS.check_range(2747, 6);
+}
+
+#[test]
+fn lock_xadd() {
+    CORPUS.check_range(2753, 2);
+}
+
+#[test]
+fn lock_xchg() {
+    CORPUS.check_range(2755, 2);
+}
+
+#[test]
+fn lock_xor() {
+    CORPUS.check_range(2757, 6);
 }
 
 #[test]
 fn lodsb() {
-    CORPUS.check_range(2704, 12);
+    CORPUS.check_range(2763, 12);
 }
 
 #[test]
 fn lodsd() {
-    CORPUS.check_range(2716, 6);
+    CORPUS.check_range(2775, 6);
 }
 
 #[test]
 fn lodsw() {
-    CORPUS.check_range(2722, 6);
+    CORPUS.check_range(2781, 6);
 }
 
 #[test]
 fn loop_instruction() {
-    CORPUS.check_range(2728, 6);
+    CORPUS.check_range(2787, 6);
 }
 
 #[test]
 fn loope() {
-    CORPUS.check_range(2734, 6);
+    CORPUS.check_range(2793, 6);
 }
 
 #[test]
 fn loopne() {
-    CORPUS.check_range(2740, 6);
+    CORPUS.check_range(2799, 6);
 }
 
 #[test]
 fn ltr() {
-    CORPUS.check_range(2746, 12);
+    CORPUS.check_range(2805, 12);
 }
 
 #[test]
 fn lzcnt() {
-    CORPUS.check_range(2758, 4);
+    CORPUS.check_range(2817, 4);
 }
 
 #[test]
 fn maskmovdqu() {
-    CORPUS.check_range(2762, 1);
+    CORPUS.check_range(2821, 1);
 }
 
 #[test]
 fn maskmovq() {
-    CORPUS.check_range(2763, 1);
+    CORPUS.check_range(2822, 1);
 }
 
 #[test]
 fn maxpd() {
-    CORPUS.check_range(2764, 2);
+    CORPUS.check_range(2823, 2);
 }
 
 #[test]
 fn maxps() {
-    CORPUS.check_range(2766, 2);
+    CORPUS.check_range(2825, 2);
 }
 
 #[test]
 fn maxsd() {
-    CORPUS.check_range(2768, 4);
+    CORPUS.check_range(2827, 4);
 }
 
 #[test]
 fn maxss() {
-    CORPUS.check_range(2772, 4);
+    CORPUS.check_range(2831, 4);
 }
 
 #[test]
 fn mfence() {
-    CORPUS.check_range(2776, 1);
+    CORPUS.check_range(2835, 1);
 }
 
 #[test]
 fn minpd() {
-    CORPUS.check_range(2777, 2);
+    CORPUS.check_range(2836, 2);
 }
 
 #[test]
 fn minps() {
-    CORPUS.check_range(2779, 2);
+    CORPUS.check_range(2838, 2);
 }
 
 #[test]
 fn minsd() {
-    CORPUS.check_range(2781, 4);
+    CORPUS.check_range(2840, 4);
 }
 
 #[test]
 fn minss() {
-    CORPUS.check_range(2785, 4);
+    CORPUS.check_range(2844, 4);
 }
 
 #[test]
 fn mov() {
-    CORPUS.check_range(2789, 344);
+    CORPUS.check_range(2848, 344);
 }
 
 #[test]
 fn movapd() {
-    CORPUS.check_range(3133, 4);
+    CORPUS.check_range(3192, 4);
 }
 
 #[test]
 fn movaps() {
-    CORPUS.check_range(3137, 4);
+    CORPUS.check_range(3196, 4);
 }
 
 #[test]
 fn movbe() {
-    CORPUS.check_range(3141, 4);
+    CORPUS.check_range(3200, 4);
 }
 
 #[test]
 fn movd() {
-    CORPUS.check_range(3145, 8);
+    CORPUS.check_range(3204, 8);
 }
 
 #[test]
 fn movddup() {
-    CORPUS.check_range(3153, 4);
+    CORPUS.check_range(3212, 4);
 }
 
 #[test]
 fn movdir64b() {
-    CORPUS.check_range(3157, 1);
+    CORPUS.check_range(3216, 1);
 }
 
 #[test]
 fn movdiri() {
-    CORPUS.check_range(3158, 1);
+    CORPUS.check_range(3217, 1);
 }
 
 #[test]
 fn movdq2q() {
-    CORPUS.check_range(3159, 2);
+    CORPUS.check_range(3218, 2);
 }
 
 #[test]
 fn movdqa() {
-    CORPUS.check_range(3161, 4);
+    CORPUS.check_range(3220, 4);
 }
 
 #[test]
 fn movdqu() {
-    CORPUS.check_range(3165, 8);
+    CORPUS.check_range(3224, 8);
 }
 
 #[test]
 fn movhlps() {
-    CORPUS.check_range(3173, 1);
+    CORPUS.check_range(3232, 1);
 }
 
 #[test]
 fn movhpd() {
-    CORPUS.check_range(3174, 2);
+    CORPUS.check_range(3233, 2);
 }
 
 #[test]
 fn movhps() {
-    CORPUS.check_range(3176, 2);
+    CORPUS.check_range(3235, 2);
 }
 
 #[test]
 fn movlhps() {
-    CORPUS.check_range(3178, 1);
+    CORPUS.check_range(3237, 1);
 }
 
 #[test]
 fn movlpd() {
-    CORPUS.check_range(3179, 2);
+    CORPUS.check_range(3238, 2);
 }
 
 #[test]
 fn movlps() {
-    CORPUS.check_range(3181, 2);
+    CORPUS.check_range(3240, 2);
 }
 
 #[test]
 fn movmskpd() {
-    CORPUS.check_range(3183, 1);
+    CORPUS.check_range(3242, 1);
 }
 
 #[test]
 fn movmskps() {
-    CORPUS.check_range(3184, 1);
+    CORPUS.check_range(3243, 1);
 }
 
 #[test]
 fn movntdq() {
-    CORPUS.check_range(3185, 1);
+    CORPUS.check_range(3244, 1);
 }
 
 #[test]
 fn movntdqa() {
-    CORPUS.check_range(3186, 1);
+    CORPUS.check_range(3245, 1);
 }
 
 #[test]
 fn movnti() {
-    CORPUS.check_range(3187, 1);
+    CORPUS.check_range(3246, 1);
 }
 
 #[test]
 fn movntpd() {
-    CORPUS.check_range(3188, 1);
+    CORPUS.check_range(3247, 1);
 }
 
 #[test]
 fn movntps() {
-    CORPUS.check_range(3189, 1);
+    CORPUS.check_range(3248, 1);
 }
 
 #[test]
 fn movntq() {
-    CORPUS.check_range(3190, 1);
+    CORPUS.check_range(3249, 1);
 }
 
 #[test]
 fn movq() {
-    CORPUS.check_range(3191, 10);
+    CORPUS.check_range(3250, 10);
 }
 
 #[test]
 fn movq2dq() {
-    CORPUS.check_range(3201, 2);
+    CORPUS.check_range(3260, 2);
 }
 
 #[test]
 fn movsb() {
-    CORPUS.check_range(3203, 12);
+    CORPUS.check_range(3262, 12);
 }
 
 #[test]
 fn movsd() {
-    CORPUS.check_range(3215, 14);
+    CORPUS.check_range(3274, 14);
 }
 
 #[test]
 fn movshdup() {
-    CORPUS.check_range(3229, 4);
+    CORPUS.check_range(3288, 4);
 }
 
 #[test]
 fn movsldup() {
-    CORPUS.check_range(3233, 4);
+    CORPUS.check_range(3292, 4);
 }
 
 #[test]
 fn movss() {
-    CORPUS.check_range(3237, 8);
+    CORPUS.check_range(3296, 8);
 }
 
 #[test]
 fn movsw() {
-    CORPUS.check_range(3245, 6);
+    CORPUS.check_range(3304, 6);
 }
 
 #[test]
 fn movsx() {
-    CORPUS.check_range(3251, 24);
+    CORPUS.check_range(3310, 24);
 }
 
 #[test]
 fn movupd() {
-    CORPUS.check_range(3275, 4);
+    CORPUS.check_range(3334, 4);
 }
 
 #[test]
 fn movups() {
-    CORPUS.check_range(3279, 4);
+    CORPUS.check_range(3338, 4);
 }
 
 #[test]
 fn movzx() {
-    CORPUS.check_range(3283, 24);
+    CORPUS.check_range(3342, 24);
 }
 
 #[test]
 fn mpsadbw() {
-    CORPUS.check_range(3307, 2);
+    CORPUS.check_range(3366, 2);
 }
 
 #[test]
 fn mul() {
-    CORPUS.check_range(3309, 24);
+    CORPUS.check_range(3368, 24);
 }
 
 #[test]
 fn mulpd() {
-    CORPUS.check_range(3333, 2);
+    CORPUS.check_range(3392, 2);
 }
 
 #[test]
 fn mulps() {
-    CORPUS.check_range(3335, 2);
+    CORPUS.check_range(3394, 2);
 }
 
 #[test]
 fn mulsd() {
-    CORPUS.check_range(3337, 4);
+    CORPUS.check_range(3396, 4);
 }
 
 #[test]
 fn mulss() {
-    CORPUS.check_range(3341, 4);
+    CORPUS.check_range(3400, 4);
 }
 
 #[test]
 fn neg() {
-    CORPUS.check_range(3345, 24);
+    CORPUS.check_range(3404, 24);
 }
 
 #[test]
 fn nop() {
-    CORPUS.check_range(3369, 16);
+    CORPUS.check_range(3428, 16);
 }
 
 #[test]
 fn not() {
-    CORPUS.check_range(3385, 24);
+    CORPUS.check_range(3444, 24);
 }
 
 #[test]
 fn op_0f09() {
-    CORPUS.check_range(3409, 6);
+    CORPUS.check_range(3468, 6);
 }
 
 #[test]
 fn op_0f0d_0() {
-    CORPUS.check_range(3415, 6);
+    CORPUS.check_range(3474, 6);
 }
 
 #[test]
 fn op_0f0d_1() {
-    CORPUS.check_range(3421, 6);
+    CORPUS.check_range(3480, 6);
 }
 
 #[test]
 fn op_0f0d_2() {
-    CORPUS.check_range(3427, 6);
+    CORPUS.check_range(3486, 6);
 }
 
 #[test]
 fn op_0f0d_3() {
-    CORPUS.check_range(3433, 12);
+    CORPUS.check_range(3492, 12);
 }
 
 #[test]
 fn op_0f0d_4() {
-    CORPUS.check_range(3445, 12);
+    CORPUS.check_range(3504, 12);
 }
 
 #[test]
 fn op_0f0d_5() {
-    CORPUS.check_range(3457, 12);
+    CORPUS.check_range(3516, 12);
 }
 
 #[test]
 fn op_0f0d_6() {
-    CORPUS.check_range(3469, 12);
+    CORPUS.check_range(3528, 12);
 }
 
 #[test]
 fn op_0f0d_7() {
-    CORPUS.check_range(3481, 12);
+    CORPUS.check_range(3540, 12);
 }
 
 #[test]
 fn op_0f18_0() {
-    CORPUS.check_range(3493, 6);
+    CORPUS.check_range(3552, 6);
 }
 
 #[test]
 fn op_0f18_1() {
-    CORPUS.check_range(3499, 6);
+    CORPUS.check_range(3558, 6);
 }
 
 #[test]
 fn op_0f18_2() {
-    CORPUS.check_range(3505, 6);
+    CORPUS.check_range(3564, 6);
 }
 
 #[test]
 fn op_0f18_3() {
-    CORPUS.check_range(3511, 6);
+    CORPUS.check_range(3570, 6);
 }
 
 #[test]
 fn op_0f18_4() {
-    CORPUS.check_range(3517, 12);
+    CORPUS.check_range(3576, 12);
 }
 
 #[test]
 fn op_0f18_5() {
-    CORPUS.check_range(3529, 12);
+    CORPUS.check_range(3588, 12);
 }
 
 #[test]
 fn op_0f18_6() {
-    CORPUS.check_range(3541, 12);
+    CORPUS.check_range(3600, 12);
 }
 
 #[test]
 fn op_0f18_7() {
-    CORPUS.check_range(3553, 12);
+    CORPUS.check_range(3612, 12);
 }
 
 #[test]
 fn op_0f19_0() {
-    CORPUS.check_range(3565, 12);
+    CORPUS.check_range(3624, 12);
 }
 
 #[test]
 fn op_0f19_1() {
-    CORPUS.check_range(3577, 12);
+    CORPUS.check_range(3636, 12);
 }
 
 #[test]
 fn op_0f19_2() {
-    CORPUS.check_range(3589, 12);
+    CORPUS.check_range(3648, 12);
 }
 
 #[test]
 fn op_0f19_3() {
-    CORPUS.check_range(3601, 12);
+    CORPUS.check_range(3660, 12);
 }
 
 #[test]
 fn op_0f19_4() {
-    CORPUS.check_range(3613, 12);
+    CORPUS.check_range(3672, 12);
 }
 
 #[test]
 fn op_0f19_5() {
-    CORPUS.check_range(3625, 12);
+    CORPUS.check_range(3684, 12);
 }
 
 #[test]
 fn op_0f19_6() {
-    CORPUS.check_range(3637, 12);
+    CORPUS.check_range(3696, 12);
 }
 
 #[test]
 fn op_0f19_7() {
-    CORPUS.check_range(3649, 12);
+    CORPUS.check_range(3708, 12);
 }
 
 #[test]
 fn op_0f1a_0() {
-    CORPUS.check_range(3661, 12);
+    CORPUS.check_range(3720, 12);
 }
 
 #[test]
 fn op_0f1a_1() {
-    CORPUS.check_range(3673, 12);
+    CORPUS.check_range(3732, 12);
 }
 
 #[test]
 fn op_0f1a_2() {
-    CORPUS.check_range(3685, 12);
+    CORPUS.check_range(3744, 12);
 }
 
 #[test]
 fn op_0f1a_3() {
-    CORPUS.check_range(3697, 12);
+    CORPUS.check_range(3756, 12);
 }
 
 #[test]
 fn op_0f1a_4() {
-    CORPUS.check_range(3709, 12);
+    CORPUS.check_range(3768, 12);
 }
 
 #[test]
 fn op_0f1a_5() {
-    CORPUS.check_range(3721, 12);
+    CORPUS.check_range(3780, 12);
 }
 
 #[test]
 fn op_0f1a_6() {
-    CORPUS.check_range(3733, 12);
+    CORPUS.check_range(3792, 12);
 }
 
 #[test]
 fn op_0f1a_7() {
-    CORPUS.check_range(3745, 12);
+    CORPUS.check_range(3804, 12);
 }
 
 #[test]
 fn op_0f1b_0() {
-    CORPUS.check_range(3757, 12);
+    CORPUS.check_range(3816, 12);
 }
 
 #[test]
 fn op_0f1b_1() {
-    CORPUS.check_range(3769, 12);
+    CORPUS.check_range(3828, 12);
 }
 
 #[test]
 fn op_0f1b_2() {
-    CORPUS.check_range(3781, 12);
+    CORPUS.check_range(3840, 12);
 }
 
 #[test]
 fn op_0f1b_3() {
-    CORPUS.check_range(3793, 12);
+    CORPUS.check_range(3852, 12);
 }
 
 #[test]
 fn op_0f1b_4() {
-    CORPUS.check_range(3805, 12);
+    CORPUS.check_range(3864, 12);
 }
 
 #[test]
 fn op_0f1b_5() {
-    CORPUS.check_range(3817, 12);
+    CORPUS.check_range(3876, 12);
 }
 
 #[test]
 fn op_0f1b_6() {
-    CORPUS.check_range(3829, 12);
+    CORPUS.check_range(3888, 12);
 }
 
 #[test]
 fn op_0f1b_7() {
-    CORPUS.check_range(3841, 12);
+    CORPUS.check_range(3900, 12);
 }
 
 #[test]
 fn op_0f1c_0() {
-    CORPUS.check_range(3853, 6);
+    CORPUS.check_range(3912, 6);
 }
 
 #[test]
 fn op_0f1c_1() {
-    CORPUS.check_range(3859, 12);
+    CORPUS.check_range(3918, 12);
 }
 
 #[test]
 fn op_0f1c_2() {
-    CORPUS.check_range(3871, 12);
+    CORPUS.check_range(3930, 12);
 }
 
 #[test]
 fn op_0f1c_3() {
-    CORPUS.check_range(3883, 12);
+    CORPUS.check_range(3942, 12);
 }
 
 #[test]
 fn op_0f1c_4() {
-    CORPUS.check_range(3895, 12);
+    CORPUS.check_range(3954, 12);
 }
 
 #[test]
 fn op_0f1c_5() {
-    CORPUS.check_range(3907, 12);
+    CORPUS.check_range(3966, 12);
 }
 
 #[test]
 fn op_0f1c_6() {
-    CORPUS.check_range(3919, 12);
+    CORPUS.check_range(3978, 12);
 }
 
 #[test]
 fn op_0f1c_7() {
-    CORPUS.check_range(3931, 12);
+    CORPUS.check_range(3990, 12);
 }
 
 #[test]
 fn op_0f1d_0() {
-    CORPUS.check_range(3943, 12);
+    CORPUS.check_range(4002, 12);
 }
 
 #[test]
 fn op_0f1d_1() {
-    CORPUS.check_range(3955, 12);
+    CORPUS.check_range(4014, 12);
 }
 
 #[test]
 fn op_0f1d_2() {
-    CORPUS.check_range(3967, 12);
+    CORPUS.check_range(4026, 12);
 }
 
 #[test]
 fn op_0f1d_3() {
-    CORPUS.check_range(3979, 12);
+    CORPUS.check_range(4038, 12);
 }
 
 #[test]
 fn op_0f1d_4() {
-    CORPUS.check_range(3991, 12);
+    CORPUS.check_range(4050, 12);
 }
 
 #[test]
 fn op_0f1d_5() {
-    CORPUS.check_range(4003, 12);
+    CORPUS.check_range(4062, 12);
 }
 
 #[test]
 fn op_0f1d_6() {
-    CORPUS.check_range(4015, 12);
+    CORPUS.check_range(4074, 12);
 }
 
 #[test]
 fn op_0f1d_7() {
-    CORPUS.check_range(4027, 12);
+    CORPUS.check_range(4086, 12);
 }
 
 #[test]
 fn op_0f1e_0() {
-    CORPUS.check_range(4039, 12);
+    CORPUS.check_range(4098, 12);
 }
 
 #[test]
 fn op_0f1e_1() {
-    CORPUS.check_range(4051, 10);
+    CORPUS.check_range(4110, 10);
 }
 
 #[test]
 fn op_0f1e_2() {
-    CORPUS.check_range(4061, 12);
+    CORPUS.check_range(4120, 12);
 }
 
 #[test]
 fn op_0f1e_3() {
-    CORPUS.check_range(4073, 12);
+    CORPUS.check_range(4132, 12);
 }
 
 #[test]
 fn op_0f1e_4() {
-    CORPUS.check_range(4085, 12);
+    CORPUS.check_range(4144, 12);
 }
 
 #[test]
 fn op_0f1e_5() {
-    CORPUS.check_range(4097, 12);
+    CORPUS.check_range(4156, 12);
 }
 
 #[test]
 fn op_0f1e_6() {
-    CORPUS.check_range(4109, 12);
+    CORPUS.check_range(4168, 12);
 }
 
 #[test]
 fn op_0f1e_7() {
-    CORPUS.check_range(4121, 12);
+    CORPUS.check_range(4180, 12);
 }
 
 #[test]
 fn op_0f20_0() {
-    CORPUS.check_range(4133, 6);
+    CORPUS.check_range(4192, 6);
 }
 
 #[test]
 fn op_0f20_2() {
-    CORPUS.check_range(4139, 6);
+    CORPUS.check_range(4198, 6);
 }
 
 #[test]
 fn op_0f20_3() {
-    CORPUS.check_range(4145, 6);
+    CORPUS.check_range(4204, 6);
 }
 
 #[test]
 fn op_0f20_4() {
-    CORPUS.check_range(4151, 6);
+    CORPUS.check_range(4210, 6);
 }
 
 #[test]
 fn op_0f21_0() {
-    CORPUS.check_range(4157, 6);
+    CORPUS.check_range(4216, 6);
 }
 
 #[test]
 fn op_0f21_1() {
-    CORPUS.check_range(4163, 6);
+    CORPUS.check_range(4222, 6);
 }
 
 #[test]
 fn op_0f21_2() {
-    CORPUS.check_range(4169, 6);
+    CORPUS.check_range(4228, 6);
 }
 
 #[test]
 fn op_0f21_3() {
-    CORPUS.check_range(4175, 6);
+    CORPUS.check_range(4234, 6);
 }
 
 #[test]
 fn op_0f21_4() {
-    CORPUS.check_range(4181, 6);
+    CORPUS.check_range(4240, 6);
 }
 
 #[test]
 fn op_0f21_5() {
-    CORPUS.check_range(4187, 6);
+    CORPUS.check_range(4246, 6);
 }
 
 #[test]
 fn op_0f21_6() {
-    CORPUS.check_range(4193, 6);
+    CORPUS.check_range(4252, 6);
 }
 
 #[test]
 fn op_0f21_7() {
-    CORPUS.check_range(4199, 6);
+    CORPUS.check_range(4258, 6);
 }
 
 #[test]
 fn op_0f22_0() {
-    CORPUS.check_range(4205, 6);
+    CORPUS.check_range(4264, 6);
 }
 
 #[test]
 fn op_0f22_2() {
-    CORPUS.check_range(4211, 6);
+    CORPUS.check_range(4270, 6);
 }
 
 #[test]
 fn op_0f22_3() {
-    CORPUS.check_range(4217, 6);
+    CORPUS.check_range(4276, 6);
 }
 
 #[test]
 fn op_0f22_4() {
-    CORPUS.check_range(4223, 6);
+    CORPUS.check_range(4282, 6);
 }
 
 #[test]
 fn op_0f23_0() {
-    CORPUS.check_range(4229, 6);
+    CORPUS.check_range(4288, 6);
 }
 
 #[test]
 fn op_0f23_1() {
-    CORPUS.check_range(4235, 6);
+    CORPUS.check_range(4294, 6);
 }
 
 #[test]
 fn op_0f23_2() {
-    CORPUS.check_range(4241, 6);
+    CORPUS.check_range(4300, 6);
 }
 
 #[test]
 fn op_0f23_3() {
-    CORPUS.check_range(4247, 6);
+    CORPUS.check_range(4306, 6);
 }
 
 #[test]
 fn op_0f23_4() {
-    CORPUS.check_range(4253, 6);
+    CORPUS.check_range(4312, 6);
 }
 
 #[test]
 fn op_0f23_5() {
-    CORPUS.check_range(4259, 6);
+    CORPUS.check_range(4318, 6);
 }
 
 #[test]
 fn op_0f23_6() {
-    CORPUS.check_range(4265, 6);
+    CORPUS.check_range(4324, 6);
 }
 
 #[test]
 fn op_0f23_7() {
-    CORPUS.check_range(4271, 6);
+    CORPUS.check_range(4330, 6);
 }
 
 #[test]
 fn op_90() {
-    CORPUS.check_range(4277, 2);
+    CORPUS.check_range(4336, 2);
 }
 
 #[test]
 fn op_d9_3() {
-    CORPUS.check_range(4279, 6);
+    CORPUS.check_range(4338, 6);
 }
 
 #[test]
 fn op_db_4() {
-    CORPUS.check_range(4285, 6);
+    CORPUS.check_range(4344, 6);
 }
 
 #[test]
 fn op_dc_2() {
-    CORPUS.check_range(4291, 6);
+    CORPUS.check_range(4350, 6);
 }
 
 #[test]
 fn op_dc_3() {
-    CORPUS.check_range(4297, 6);
+    CORPUS.check_range(4356, 6);
 }
 
 #[test]
 fn op_dd_1() {
-    CORPUS.check_range(4303, 6);
+    CORPUS.check_range(4362, 6);
 }
 
 #[test]
 fn op_de_2() {
-    CORPUS.check_range(4309, 6);
+    CORPUS.check_range(4368, 6);
 }
 
 #[test]
 fn op_df_1() {
-    CORPUS.check_range(4315, 6);
+    CORPUS.check_range(4374, 6);
 }
 
 #[test]
 fn op_df_2() {
-    CORPUS.check_range(4321, 6);
+    CORPUS.check_range(4380, 6);
 }
 
 #[test]
 fn op_df_3() {
-    CORPUS.check_range(4327, 6);
+    CORPUS.check_range(4386, 6);
 }
 
 #[test]
 fn or() {
-    CORPUS.check_range(4333, 120);
+    CORPUS.check_range(4392, 120);
 }
 
 #[test]
 fn orpd() {
-    CORPUS.check_range(4453, 2);
+    CORPUS.check_range(4512, 2);
 }
 
 #[test]
 fn orps() {
-    CORPUS.check_range(4455, 2);
+    CORPUS.check_range(4514, 2);
 }
 
 #[test]
 fn out() {
-    CORPUS.check_range(4457, 48);
+    CORPUS.check_range(4516, 48);
 }
 
 #[test]
 fn outsb() {
-    CORPUS.check_range(4505, 12);
+    CORPUS.check_range(4564, 12);
 }
 
 #[test]
 fn outsd() {
-    CORPUS.check_range(4517, 6);
+    CORPUS.check_range(4576, 6);
 }
 
 #[test]
 fn outsw() {
-    CORPUS.check_range(4523, 6);
+    CORPUS.check_range(4582, 6);
 }
 
 #[test]
 fn pabsb() {
-    CORPUS.check_range(4529, 4);
+    CORPUS.check_range(4588, 4);
 }
 
 #[test]
 fn pabsd() {
-    CORPUS.check_range(4533, 4);
+    CORPUS.check_range(4592, 4);
 }
 
 #[test]
 fn pabsw() {
-    CORPUS.check_range(4537, 4);
+    CORPUS.check_range(4596, 4);
 }
 
 #[test]
 fn packssdw() {
-    CORPUS.check_range(4541, 4);
+    CORPUS.check_range(4600, 4);
 }
 
 #[test]
 fn packsswb() {
-    CORPUS.check_range(4545, 4);
+    CORPUS.check_range(4604, 4);
 }
 
 #[test]
 fn packusdw() {
-    CORPUS.check_range(4549, 2);
+    CORPUS.check_range(4608, 2);
 }
 
 #[test]
 fn packuswb() {
-    CORPUS.check_range(4551, 4);
+    CORPUS.check_range(4610, 4);
 }
 
 #[test]
 fn paddb() {
-    CORPUS.check_range(4555, 4);
+    CORPUS.check_range(4614, 4);
 }
 
 #[test]
 fn paddd() {
-    CORPUS.check_range(4559, 4);
+    CORPUS.check_range(4618, 4);
 }
 
 #[test]
 fn paddq() {
-    CORPUS.check_range(4563, 4);
+    CORPUS.check_range(4622, 4);
 }
 
 #[test]
 fn paddsb() {
-    CORPUS.check_range(4567, 4);
+    CORPUS.check_range(4626, 4);
 }
 
 #[test]
 fn paddsw() {
-    CORPUS.check_range(4571, 4);
+    CORPUS.check_range(4630, 4);
 }
 
 #[test]
 fn paddusb() {
-    CORPUS.check_range(4575, 4);
+    CORPUS.check_range(4634, 4);
 }
 
 #[test]
 fn paddusw() {
-    CORPUS.check_range(4579, 4);
+    CORPUS.check_range(4638, 4);
 }
 
 #[test]
 fn paddw() {
-    CORPUS.check_range(4583, 4);
+    CORPUS.check_range(4642, 4);
 }
 
 #[test]
 fn palignr() {
-    CORPUS.check_range(4587, 4);
+    CORPUS.check_range(4646, 4);
 }
 
 #[test]
 fn pand() {
-    CORPUS.check_range(4591, 4);
+    CORPUS.check_range(4650, 4);
 }
 
 #[test]
 fn pandn() {
-    CORPUS.check_range(4595, 4);
+    CORPUS.check_range(4654, 4);
 }
 
 #[test]
 fn pause() {
-    CORPUS.check_range(4599, 2);
+    CORPUS.check_range(4658, 2);
 }
 
 #[test]
 fn pavgb() {
-    CORPUS.check_range(4601, 4);
+    CORPUS.check_range(4660, 4);
 }
 
 #[test]
 fn pavgw() {
-    CORPUS.check_range(4605, 4);
+    CORPUS.check_range(4664, 4);
 }
 
 #[test]
 fn pblendvb() {
-    CORPUS.check_range(4609, 2);
+    CORPUS.check_range(4668, 2);
 }
 
 #[test]
 fn pblendw() {
-    CORPUS.check_range(4611, 2);
+    CORPUS.check_range(4670, 2);
 }
 
 #[test]
 fn pclmulqdq() {
-    CORPUS.check_range(4613, 2);
+    CORPUS.check_range(4672, 2);
 }
 
 #[test]
 fn pcmpeqb() {
-    CORPUS.check_range(4615, 4);
+    CORPUS.check_range(4674, 4);
 }
 
 #[test]
 fn pcmpeqd() {
-    CORPUS.check_range(4619, 4);
+    CORPUS.check_range(4678, 4);
 }
 
 #[test]
 fn pcmpeqq() {
-    CORPUS.check_range(4623, 2);
+    CORPUS.check_range(4682, 2);
 }
 
 #[test]
 fn pcmpeqw() {
-    CORPUS.check_range(4625, 4);
+    CORPUS.check_range(4684, 4);
 }
 
 #[test]
 fn pcmpestri() {
-    CORPUS.check_range(4629, 2);
+    CORPUS.check_range(4688, 2);
 }
 
 #[test]
 fn pcmpestrm() {
-    CORPUS.check_range(4631, 2);
+    CORPUS.check_range(4690, 2);
 }
 
 #[test]
 fn pcmpgtb() {
-    CORPUS.check_range(4633, 4);
+    CORPUS.check_range(4692, 4);
 }
 
 #[test]
 fn pcmpgtd() {
-    CORPUS.check_range(4637, 4);
+    CORPUS.check_range(4696, 4);
 }
 
 #[test]
 fn pcmpgtq() {
-    CORPUS.check_range(4641, 2);
+    CORPUS.check_range(4700, 2);
 }
 
 #[test]
 fn pcmpgtw() {
-    CORPUS.check_range(4643, 4);
+    CORPUS.check_range(4702, 4);
 }
 
 #[test]
 fn pcmpistri() {
-    CORPUS.check_range(4647, 2);
+    CORPUS.check_range(4706, 2);
 }
 
 #[test]
 fn pcmpistrm() {
-    CORPUS.check_range(4649, 2);
+    CORPUS.check_range(4708, 2);
 }
 
 #[test]
 fn pextrb() {
-    CORPUS.check_range(4651, 2);
+    CORPUS.check_range(4710, 2);
 }
 
 #[test]
 fn pextrd() {
-    CORPUS.check_range(4653, 2);
+    CORPUS.check_range(4712, 2);
 }
 
 #[test]
 fn pextrw() {
-    CORPUS.check_range(4655, 4);
+    CORPUS.check_range(4714, 4);
 }
 
 #[test]
 fn phaddd() {
-    CORPUS.check_range(4659, 4);
+    CORPUS.check_range(4718, 4);
 }
 
 #[test]
 fn phaddsw() {
-    CORPUS.check_range(4663, 4);
+    CORPUS.check_range(4722, 4);
 }
 
 #[test]
 fn phaddw() {
-    CORPUS.check_range(4667, 4);
+    CORPUS.check_range(4726, 4);
 }
 
 #[test]
 fn phminposuw() {
-    CORPUS.check_range(4671, 2);
+    CORPUS.check_range(4730, 2);
 }
 
 #[test]
 fn phsubd() {
-    CORPUS.check_range(4673, 4);
+    CORPUS.check_range(4732, 4);
 }
 
 #[test]
 fn phsubsw() {
-    CORPUS.check_range(4677, 4);
+    CORPUS.check_range(4736, 4);
 }
 
 #[test]
 fn phsubw() {
-    CORPUS.check_range(4681, 4);
+    CORPUS.check_range(4740, 4);
 }
 
 #[test]
 fn pinsrb() {
-    CORPUS.check_range(4685, 2);
+    CORPUS.check_range(4744, 2);
 }
 
 #[test]
 fn pinsrd() {
-    CORPUS.check_range(4687, 2);
+    CORPUS.check_range(4746, 2);
 }
 
 #[test]
 fn pinsrw() {
-    CORPUS.check_range(4689, 4);
+    CORPUS.check_range(4748, 4);
 }
 
 #[test]
 fn pmaddubsw() {
-    CORPUS.check_range(4693, 4);
+    CORPUS.check_range(4752, 4);
 }
 
 #[test]
 fn pmaddwd() {
-    CORPUS.check_range(4697, 4);
+    CORPUS.check_range(4756, 4);
 }
 
 #[test]
 fn pmaxsb() {
-    CORPUS.check_range(4701, 2);
+    CORPUS.check_range(4760, 2);
 }
 
 #[test]
 fn pmaxsd() {
-    CORPUS.check_range(4703, 2);
+    CORPUS.check_range(4762, 2);
 }
 
 #[test]
 fn pmaxsw() {
-    CORPUS.check_range(4705, 4);
+    CORPUS.check_range(4764, 4);
 }
 
 #[test]
 fn pmaxub() {
-    CORPUS.check_range(4709, 4);
+    CORPUS.check_range(4768, 4);
 }
 
 #[test]
 fn pmaxud() {
-    CORPUS.check_range(4713, 2);
+    CORPUS.check_range(4772, 2);
 }
 
 #[test]
 fn pmaxuw() {
-    CORPUS.check_range(4715, 2);
+    CORPUS.check_range(4774, 2);
 }
 
 #[test]
 fn pminsb() {
-    CORPUS.check_range(4717, 2);
+    CORPUS.check_range(4776, 2);
 }
 
 #[test]
 fn pminsd() {
-    CORPUS.check_range(4719, 2);
+    CORPUS.check_range(4778, 2);
 }
 
 #[test]
 fn pminsw() {
-    CORPUS.check_range(4721, 4);
+    CORPUS.check_range(4780, 4);
 }
 
 #[test]
 fn pminub() {
-    CORPUS.check_range(4725, 4);
+    CORPUS.check_range(4784, 4);
 }
 
 #[test]
 fn pminud() {
-    CORPUS.check_range(4729, 2);
+    CORPUS.check_range(4788, 2);
 }
 
 #[test]
 fn pminuw() {
-    CORPUS.check_range(4731, 2);
+    CORPUS.check_range(4790, 2);
 }
 
 #[test]
 fn pmovmskb() {
-    CORPUS.check_range(4733, 2);
+    CORPUS.check_range(4792, 2);
 }
 
 #[test]
 fn pmovsxbd() {
-    CORPUS.check_range(4735, 2);
+    CORPUS.check_range(4794, 2);
 }
 
 #[test]
 fn pmovsxbq() {
-    CORPUS.check_range(4737, 2);
+    CORPUS.check_range(4796, 2);
 }
 
 #[test]
 fn pmovsxbw() {
-    CORPUS.check_range(4739, 2);
+    CORPUS.check_range(4798, 2);
 }
 
 #[test]
 fn pmovsxdq() {
-    CORPUS.check_range(4741, 2);
+    CORPUS.check_range(4800, 2);
 }
 
 #[test]
 fn pmovsxwd() {
-    CORPUS.check_range(4743, 2);
+    CORPUS.check_range(4802, 2);
 }
 
 #[test]
 fn pmovsxwq() {
-    CORPUS.check_range(4745, 2);
+    CORPUS.check_range(4804, 2);
 }
 
 #[test]
 fn pmovzxbd() {
-    CORPUS.check_range(4747, 2);
+    CORPUS.check_range(4806, 2);
 }
 
 #[test]
 fn pmovzxbq() {
-    CORPUS.check_range(4749, 2);
+    CORPUS.check_range(4808, 2);
 }
 
 #[test]
 fn pmovzxbw() {
-    CORPUS.check_range(4751, 2);
+    CORPUS.check_range(4810, 2);
 }
 
 #[test]
 fn pmovzxdq() {
-    CORPUS.check_range(4753, 2);
+    CORPUS.check_range(4812, 2);
 }
 
 #[test]
 fn pmovzxwd() {
-    CORPUS.check_range(4755, 2);
+    CORPUS.check_range(4814, 2);
 }
 
 #[test]
 fn pmovzxwq() {
-    CORPUS.check_range(4757, 2);
+    CORPUS.check_range(4816, 2);
 }
 
 #[test]
 fn pmuldq() {
-    CORPUS.check_range(4759, 2);
+    CORPUS.check_range(4818, 2);
 }
 
 #[test]
 fn pmulhrsw() {
-    CORPUS.check_range(4761, 4);
+    CORPUS.check_range(4820, 4);
 }
 
 #[test]
 fn pmulhuw() {
-    CORPUS.check_range(4765, 4);
+    CORPUS.check_range(4824, 4);
 }
 
 #[test]
 fn pmulhw() {
-    CORPUS.check_range(4769, 4);
+    CORPUS.check_range(4828, 4);
 }
 
 #[test]
 fn pmulld() {
-    CORPUS.check_range(4773, 2);
+    CORPUS.check_range(4832, 2);
 }
 
 #[test]
 fn pmullw() {
-    CORPUS.check_range(4775, 4);
+    CORPUS.check_range(4834, 4);
 }
 
 #[test]
 fn pmuludq() {
-    CORPUS.check_range(4779, 4);
+    CORPUS.check_range(4838, 4);
+}
+
+#[test]
+fn pop() {
+    CORPUS.check_range(4842, 168);
+}
+
+#[test]
+fn popal() {
+    CORPUS.check_range(5010, 6);
+}
+
+#[test]
+fn popaw() {
+    CORPUS.check_range(5016, 6);
 }
 
 #[test]
 fn popcnt() {
-    CORPUS.check_range(4783, 4);
+    CORPUS.check_range(5022, 4);
 }
 
 #[test]
 fn por() {
-    CORPUS.check_range(4787, 4);
+    CORPUS.check_range(5026, 4);
 }
 
 #[test]
 fn prefetch() {
-    CORPUS.check_range(4791, 6);
+    CORPUS.check_range(5030, 6);
 }
 
 #[test]
 fn prefetchnta() {
-    CORPUS.check_range(4797, 6);
+    CORPUS.check_range(5036, 6);
 }
 
 #[test]
 fn prefetcht0() {
-    CORPUS.check_range(4803, 6);
+    CORPUS.check_range(5042, 6);
 }
 
 #[test]
 fn prefetcht1() {
-    CORPUS.check_range(4809, 6);
+    CORPUS.check_range(5048, 6);
 }
 
 #[test]
 fn prefetcht2() {
-    CORPUS.check_range(4815, 6);
+    CORPUS.check_range(5054, 6);
 }
 
 #[test]
 fn prefetchw() {
-    CORPUS.check_range(4821, 6);
+    CORPUS.check_range(5060, 6);
 }
 
 #[test]
 fn prefetchwt1() {
-    CORPUS.check_range(4827, 6);
+    CORPUS.check_range(5066, 6);
 }
 
 #[test]
 fn psadbw() {
-    CORPUS.check_range(4833, 4);
+    CORPUS.check_range(5072, 4);
 }
 
 #[test]
 fn pshufb() {
-    CORPUS.check_range(4837, 4);
+    CORPUS.check_range(5076, 4);
 }
 
 #[test]
 fn pshufd() {
-    CORPUS.check_range(4841, 2);
+    CORPUS.check_range(5080, 2);
 }
 
 #[test]
 fn pshufhw() {
-    CORPUS.check_range(4843, 4);
+    CORPUS.check_range(5082, 4);
 }
 
 #[test]
 fn pshuflw() {
-    CORPUS.check_range(4847, 4);
+    CORPUS.check_range(5086, 4);
 }
 
 #[test]
 fn pshufw() {
-    CORPUS.check_range(4851, 2);
+    CORPUS.check_range(5090, 2);
 }
 
 #[test]
 fn psignb() {
-    CORPUS.check_range(4853, 4);
+    CORPUS.check_range(5092, 4);
 }
 
 #[test]
 fn psignd() {
-    CORPUS.check_range(4857, 4);
+    CORPUS.check_range(5096, 4);
 }
 
 #[test]
 fn psignw() {
-    CORPUS.check_range(4861, 4);
+    CORPUS.check_range(5100, 4);
 }
 
 #[test]
 fn pslld() {
-    CORPUS.check_range(4865, 6);
+    CORPUS.check_range(5104, 6);
 }
 
 #[test]
 fn pslldq() {
-    CORPUS.check_range(4871, 1);
+    CORPUS.check_range(5110, 1);
 }
 
 #[test]
 fn psllq() {
-    CORPUS.check_range(4872, 6);
+    CORPUS.check_range(5111, 6);
 }
 
 #[test]
 fn psllw() {
-    CORPUS.check_range(4878, 6);
+    CORPUS.check_range(5117, 6);
 }
 
 #[test]
 fn psrad() {
-    CORPUS.check_range(4884, 6);
+    CORPUS.check_range(5123, 6);
 }
 
 #[test]
 fn psraw() {
-    CORPUS.check_range(4890, 6);
+    CORPUS.check_range(5129, 6);
 }
 
 #[test]
 fn psrld() {
-    CORPUS.check_range(4896, 6);
+    CORPUS.check_range(5135, 6);
 }
 
 #[test]
 fn psrldq() {
-    CORPUS.check_range(4902, 1);
+    CORPUS.check_range(5141, 1);
 }
 
 #[test]
 fn psrlq() {
-    CORPUS.check_range(4903, 6);
+    CORPUS.check_range(5142, 6);
 }
 
 #[test]
 fn psrlw() {
-    CORPUS.check_range(4909, 6);
+    CORPUS.check_range(5148, 6);
 }
 
 #[test]
 fn psubb() {
-    CORPUS.check_range(4915, 4);
+    CORPUS.check_range(5154, 4);
 }
 
 #[test]
 fn psubd() {
-    CORPUS.check_range(4919, 4);
+    CORPUS.check_range(5158, 4);
 }
 
 #[test]
 fn psubq() {
-    CORPUS.check_range(4923, 4);
+    CORPUS.check_range(5162, 4);
 }
 
 #[test]
 fn psubsb() {
-    CORPUS.check_range(4927, 4);
+    CORPUS.check_range(5166, 4);
 }
 
 #[test]
 fn psubsw() {
-    CORPUS.check_range(4931, 4);
+    CORPUS.check_range(5170, 4);
 }
 
 #[test]
 fn psubusb() {
-    CORPUS.check_range(4935, 4);
+    CORPUS.check_range(5174, 4);
 }
 
 #[test]
 fn psubusw() {
-    CORPUS.check_range(4939, 4);
+    CORPUS.check_range(5178, 4);
 }
 
 #[test]
 fn psubw() {
-    CORPUS.check_range(4943, 4);
+    CORPUS.check_range(5182, 4);
 }
 
 #[test]
 fn ptest() {
-    CORPUS.check_range(4947, 2);
+    CORPUS.check_range(5186, 2);
 }
 
 #[test]
 fn punpckhbw() {
-    CORPUS.check_range(4949, 4);
+    CORPUS.check_range(5188, 4);
 }
 
 #[test]
 fn punpckhdq() {
-    CORPUS.check_range(4953, 4);
+    CORPUS.check_range(5192, 4);
 }
 
 #[test]
 fn punpckhqdq() {
-    CORPUS.check_range(4957, 2);
+    CORPUS.check_range(5196, 2);
 }
 
 #[test]
 fn punpckhwd() {
-    CORPUS.check_range(4959, 4);
+    CORPUS.check_range(5198, 4);
 }
 
 #[test]
 fn punpcklbw() {
-    CORPUS.check_range(4963, 4);
+    CORPUS.check_range(5202, 4);
 }
 
 #[test]
 fn punpckldq() {
-    CORPUS.check_range(4967, 4);
+    CORPUS.check_range(5206, 4);
 }
 
 #[test]
 fn punpcklqdq() {
-    CORPUS.check_range(4971, 2);
+    CORPUS.check_range(5210, 2);
 }
 
 #[test]
 fn punpcklwd() {
-    CORPUS.check_range(4973, 4);
+    CORPUS.check_range(5212, 4);
+}
+
+#[test]
+fn push() {
+    CORPUS.check_range(5216, 204);
+}
+
+#[test]
+fn pushal() {
+    CORPUS.check_range(5420, 6);
+}
+
+#[test]
+fn pushaw() {
+    CORPUS.check_range(5426, 6);
+}
+
+#[test]
+fn pushf() {
+    CORPUS.check_range(5432, 6);
+}
+
+#[test]
+fn pushfd() {
+    CORPUS.check_range(5438, 6);
 }
 
 #[test]
 fn pxor() {
-    CORPUS.check_range(4977, 4);
+    CORPUS.check_range(5444, 4);
 }
 
 #[test]
 fn rcl() {
-    CORPUS.check_range(4981, 72);
+    CORPUS.check_range(5448, 72);
 }
 
 #[test]
 fn rcr() {
-    CORPUS.check_range(5053, 72);
+    CORPUS.check_range(5520, 72);
 }
 
 #[test]
 fn rdmsr() {
-    CORPUS.check_range(5125, 12);
+    CORPUS.check_range(5592, 12);
 }
 
 #[test]
 fn rdsspd() {
-    CORPUS.check_range(5137, 2);
+    CORPUS.check_range(5604, 2);
 }
 
 #[test]
 fn rol() {
-    CORPUS.check_range(5139, 72);
+    CORPUS.check_range(5606, 72);
 }
 
 #[test]
 fn ror() {
-    CORPUS.check_range(5211, 72);
+    CORPUS.check_range(5678, 72);
 }
 
 #[test]
 fn roundpd() {
-    CORPUS.check_range(5283, 2);
+    CORPUS.check_range(5750, 2);
 }
 
 #[test]
 fn roundps() {
-    CORPUS.check_range(5285, 2);
+    CORPUS.check_range(5752, 2);
 }
 
 #[test]
 fn roundsd() {
-    CORPUS.check_range(5287, 2);
+    CORPUS.check_range(5754, 2);
 }
 
 #[test]
 fn roundss() {
-    CORPUS.check_range(5289, 2);
+    CORPUS.check_range(5756, 2);
 }
 
 #[test]
 fn sahf() {
-    CORPUS.check_range(5291, 12);
+    CORPUS.check_range(5758, 12);
 }
 
 #[test]
 fn sal6() {
-    CORPUS.check_range(5303, 65);
+    CORPUS.check_range(5770, 72);
 }
 
 #[test]
 fn salc() {
-    CORPUS.check_range(5368, 12);
+    CORPUS.check_range(5842, 12);
 }
 
 #[test]
 fn sar() {
-    CORPUS.check_range(5380, 72);
+    CORPUS.check_range(5854, 72);
 }
 
 #[test]
 fn sbb() {
-    CORPUS.check_range(5452, 120);
+    CORPUS.check_range(5926, 120);
 }
 
 #[test]
 fn scasb() {
-    CORPUS.check_range(5572, 12);
+    CORPUS.check_range(6046, 12);
 }
 
 #[test]
 fn scasd() {
-    CORPUS.check_range(5584, 6);
+    CORPUS.check_range(6058, 6);
 }
 
 #[test]
 fn scasw() {
-    CORPUS.check_range(5590, 6);
+    CORPUS.check_range(6064, 6);
 }
 
 #[test]
 fn seta() {
-    CORPUS.check_range(5596, 12);
+    CORPUS.check_range(6070, 12);
 }
 
 #[test]
 fn setae() {
-    CORPUS.check_range(5608, 12);
+    CORPUS.check_range(6082, 12);
 }
 
 #[test]
 fn setb() {
-    CORPUS.check_range(5620, 12);
+    CORPUS.check_range(6094, 12);
 }
 
 #[test]
 fn setbe() {
-    CORPUS.check_range(5632, 12);
+    CORPUS.check_range(6106, 12);
 }
 
 #[test]
 fn sete() {
-    CORPUS.check_range(5644, 12);
+    CORPUS.check_range(6118, 12);
 }
 
 #[test]
 fn setg() {
-    CORPUS.check_range(5656, 12);
+    CORPUS.check_range(6130, 12);
 }
 
 #[test]
 fn setge() {
-    CORPUS.check_range(5668, 12);
+    CORPUS.check_range(6142, 12);
 }
 
 #[test]
 fn setl() {
-    CORPUS.check_range(5680, 12);
+    CORPUS.check_range(6154, 12);
 }
 
 #[test]
 fn setle() {
-    CORPUS.check_range(5692, 12);
+    CORPUS.check_range(6166, 12);
 }
 
 #[test]
 fn setne() {
-    CORPUS.check_range(5704, 12);
+    CORPUS.check_range(6178, 12);
 }
 
 #[test]
 fn setno() {
-    CORPUS.check_range(5716, 12);
+    CORPUS.check_range(6190, 12);
 }
 
 #[test]
 fn setnp() {
-    CORPUS.check_range(5728, 12);
+    CORPUS.check_range(6202, 12);
 }
 
 #[test]
 fn setns() {
-    CORPUS.check_range(5740, 12);
+    CORPUS.check_range(6214, 12);
 }
 
 #[test]
 fn seto() {
-    CORPUS.check_range(5752, 12);
+    CORPUS.check_range(6226, 12);
 }
 
 #[test]
 fn setp() {
-    CORPUS.check_range(5764, 12);
+    CORPUS.check_range(6238, 12);
 }
 
 #[test]
 fn sets() {
-    CORPUS.check_range(5776, 12);
+    CORPUS.check_range(6250, 12);
 }
 
 #[test]
 fn sfence() {
-    CORPUS.check_range(5788, 1);
+    CORPUS.check_range(6262, 1);
 }
 
 #[test]
 fn sha1msg1() {
-    CORPUS.check_range(5789, 2);
+    CORPUS.check_range(6263, 2);
 }
 
 #[test]
 fn sha1msg2() {
-    CORPUS.check_range(5791, 2);
+    CORPUS.check_range(6265, 2);
 }
 
 #[test]
 fn sha1nexte() {
-    CORPUS.check_range(5793, 2);
+    CORPUS.check_range(6267, 2);
 }
 
 #[test]
 fn sha1rnds4() {
-    CORPUS.check_range(5795, 2);
+    CORPUS.check_range(6269, 2);
 }
 
 #[test]
 fn sha256msg1() {
-    CORPUS.check_range(5797, 2);
+    CORPUS.check_range(6271, 2);
 }
 
 #[test]
 fn sha256msg2() {
-    CORPUS.check_range(5799, 2);
+    CORPUS.check_range(6273, 2);
 }
 
 #[test]
 fn sha256rnds2() {
-    CORPUS.check_range(5801, 2);
+    CORPUS.check_range(6275, 2);
 }
 
 #[test]
 fn shl() {
-    CORPUS.check_range(5803, 72);
+    CORPUS.check_range(6277, 72);
 }
 
 #[test]
 fn shld() {
-    CORPUS.check_range(5875, 24);
+    CORPUS.check_range(6349, 24);
 }
 
 #[test]
 fn shr() {
-    CORPUS.check_range(5899, 72);
+    CORPUS.check_range(6373, 72);
 }
 
 #[test]
 fn shrd() {
-    CORPUS.check_range(5971, 24);
+    CORPUS.check_range(6445, 24);
 }
 
 #[test]
 fn shufpd() {
-    CORPUS.check_range(5995, 2);
+    CORPUS.check_range(6469, 2);
 }
 
 #[test]
 fn shufps() {
-    CORPUS.check_range(5997, 2);
+    CORPUS.check_range(6471, 2);
 }
 
 #[test]
 fn sqrtpd() {
-    CORPUS.check_range(5999, 2);
+    CORPUS.check_range(6473, 2);
 }
 
 #[test]
 fn sqrtps() {
-    CORPUS.check_range(6001, 2);
+    CORPUS.check_range(6475, 2);
 }
 
 #[test]
 fn sqrtsd() {
-    CORPUS.check_range(6003, 4);
+    CORPUS.check_range(6477, 4);
 }
 
 #[test]
 fn sqrtss() {
-    CORPUS.check_range(6007, 4);
+    CORPUS.check_range(6481, 4);
 }
 
 #[test]
 fn stc() {
-    CORPUS.check_range(6011, 12);
+    CORPUS.check_range(6485, 12);
 }
 
 #[test]
 fn std() {
-    CORPUS.check_range(6023, 12);
+    CORPUS.check_range(6497, 12);
 }
 
 #[test]
 fn sti() {
-    CORPUS.check_range(6035, 12);
+    CORPUS.check_range(6509, 12);
 }
 
 #[test]
 fn stmxcsr() {
-    CORPUS.check_range(6047, 1);
+    CORPUS.check_range(6521, 1);
 }
 
 #[test]
 fn stosb() {
-    CORPUS.check_range(6048, 12);
+    CORPUS.check_range(6522, 12);
 }
 
 #[test]
 fn stosd() {
-    CORPUS.check_range(6060, 6);
+    CORPUS.check_range(6534, 6);
 }
 
 #[test]
 fn stosw() {
-    CORPUS.check_range(6066, 6);
+    CORPUS.check_range(6540, 6);
 }
 
 #[test]
 fn sub() {
-    CORPUS.check_range(6072, 120);
+    CORPUS.check_range(6546, 120);
 }
 
 #[test]
 fn subpd() {
-    CORPUS.check_range(6192, 2);
+    CORPUS.check_range(6666, 2);
 }
 
 #[test]
 fn subps() {
-    CORPUS.check_range(6194, 2);
+    CORPUS.check_range(6668, 2);
 }
 
 #[test]
 fn subsd() {
-    CORPUS.check_range(6196, 4);
+    CORPUS.check_range(6670, 4);
 }
 
 #[test]
 fn subss() {
-    CORPUS.check_range(6200, 4);
+    CORPUS.check_range(6674, 4);
 }
 
 #[test]
 fn test() {
-    CORPUS.check_range(6204, 72);
+    CORPUS.check_range(6678, 72);
 }
 
 #[test]
 fn test1() {
-    CORPUS.check_range(6276, 17);
+    CORPUS.check_range(6750, 24);
 }
 
 #[test]
 fn tzcnt() {
-    CORPUS.check_range(6293, 4);
+    CORPUS.check_range(6774, 4);
 }
 
 #[test]
 fn ucomisd() {
-    CORPUS.check_range(6297, 2);
+    CORPUS.check_range(6778, 2);
 }
 
 #[test]
 fn ucomiss() {
-    CORPUS.check_range(6299, 2);
+    CORPUS.check_range(6780, 2);
 }
 
 #[test]
 fn unpckhpd() {
-    CORPUS.check_range(6301, 2);
+    CORPUS.check_range(6782, 2);
 }
 
 #[test]
 fn unpckhps() {
-    CORPUS.check_range(6303, 2);
+    CORPUS.check_range(6784, 2);
 }
 
 #[test]
 fn unpcklpd() {
-    CORPUS.check_range(6305, 2);
+    CORPUS.check_range(6786, 2);
 }
 
 #[test]
 fn unpcklps() {
-    CORPUS.check_range(6307, 2);
+    CORPUS.check_range(6788, 2);
 }
 
 #[test]
 fn wait() {
-    CORPUS.check_range(6309, 12);
+    CORPUS.check_range(6790, 12);
 }
 
 #[test]
 fn wbinvd() {
-    CORPUS.check_range(6321, 2);
+    CORPUS.check_range(6802, 2);
 }
 
 #[test]
 fn wbnoinvd() {
-    CORPUS.check_range(6323, 4);
+    CORPUS.check_range(6804, 4);
 }
 
 #[test]
 fn wrmsr() {
-    CORPUS.check_range(6327, 12);
+    CORPUS.check_range(6808, 12);
 }
 
 #[test]
 fn xadd() {
-    CORPUS.check_range(6339, 24);
+    CORPUS.check_range(6820, 24);
 }
 
 #[test]
 fn xchg() {
-    CORPUS.check_range(6363, 36);
+    CORPUS.check_range(6844, 36);
 }
 
 #[test]
 fn xlatb() {
-    CORPUS.check_range(6399, 12);
+    CORPUS.check_range(6880, 12);
 }
 
 #[test]
 fn xor() {
-    CORPUS.check_range(6411, 120);
+    CORPUS.check_range(6892, 120);
 }
 
 #[test]
 fn xorpd() {
-    CORPUS.check_range(6531, 2);
+    CORPUS.check_range(7012, 2);
 }
 
 #[test]
 fn xorps() {
-    CORPUS.check_range(6533, 2);
+    CORPUS.check_range(7014, 2);
 }
 
 #[test]
 fn xsetbv() {
-    CORPUS.check_range(6535, 1);
+    CORPUS.check_range(7016, 1);
 }

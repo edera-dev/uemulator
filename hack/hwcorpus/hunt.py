@@ -43,7 +43,7 @@ def main():
         cases = sweep.sweep(space(), mode, options.seed, options.repeats,
                             lambda forms: [form for form in forms if only.match(form.name)])
         record(cases)
-        cases = [case for case in cases if not sweep.up_to_the_processor(case)]
+        cases = [case for case in cases if not sweep.unwanted(case)]
     else:
         cases, _blobs = categories_user.CATEGORIES[options.space][1]()
         cases = [case for case in cases if only.match(case.name)]
