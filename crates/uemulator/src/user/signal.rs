@@ -618,12 +618,12 @@ impl Kernel {
             // Only `sigqueue` promises to deliver every one.
             return queued;
         }
-        let takes = |task: &&Box<Task>| {
+        let takes = |task: &&Task| {
             task.signals.awaited.contains(number) || !task.blocked_signals.contains(number)
         };
         let taker = candidates
             .iter()
-            .filter_map(|task| self.tasks.get(task))
+            .filter_map(|task| self.tasks.get(task).map(Box::as_ref))
             .find(takes)
             .map(|task| (task.id, task.signals.awaited.contains(number)));
         if let Some((task, is_awaited)) = taker {

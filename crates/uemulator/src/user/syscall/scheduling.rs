@@ -2,8 +2,6 @@
 
 use super::SyscallResult;
 use super::process::usage_bytes;
-#[cfg(freestanding)]
-use crate::prelude::*;
 use crate::user::credentials::CAP_SYS_RESOURCE;
 use crate::user::errno::Errno;
 use crate::user::exec::CLOCK_TICKS_PER_SECOND;

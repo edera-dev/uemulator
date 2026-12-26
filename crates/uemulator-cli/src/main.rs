@@ -1632,7 +1632,8 @@ mod tests {
             error_kind(&["advanced"]),
             ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
         );
-        assert_eq!(error_kind(&["run"]), ErrorKind::InvalidSubcommand);
+        assert_eq!(error_kind(&["run"]), ErrorKind::MissingRequiredArgument);
+        assert_eq!(error_kind(&["start"]), ErrorKind::InvalidSubcommand);
         assert_eq!(
             error_kind(&["advanced", "run"]),
             ErrorKind::InvalidSubcommand

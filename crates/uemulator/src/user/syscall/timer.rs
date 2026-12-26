@@ -5,8 +5,6 @@ use super::time::{
     CLOCK_PROCESS_CPUTIME, CLOCK_THREAD_CPUTIME, NS_PER_MICROSECOND, NS_PER_SECOND, TIMER_ABSTIME,
     clock_kind,
 };
-#[cfg(freestanding)]
-use crate::prelude::*;
 use crate::user::errno::Errno;
 use crate::user::host::ClockKind;
 use crate::user::kernel::Kernel;
