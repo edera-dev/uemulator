@@ -363,11 +363,12 @@ fn rounded_out(pieces: &[Region], granule: u64) -> Vec<Region> {
 /// helpers it calls reach `tables` through the `Cpu` to forget translations.
 pub(crate) struct HostMmu {
     // First, so it is dropped before the memory it maps and the space that memory is in.
-    platform: platform::Platform,
+    // It and `space` are `None` only in `without_vm`.
+    platform: Option<platform::Platform>,
     pub tables: Tables,
     /// The monitor's code, descriptors, mailbox and stacks.
     _block: Memory,
-    space: <platform::Platform as Platform>::Space,
+    space: Option<<platform::Platform as Platform>::Space>,
     mailbox: *mut Mailbox,
     /// What the last `set_regions` was given.
     given: Vec<(HostMemory, u64, u64)>,
@@ -413,10 +414,10 @@ impl HostMmu {
         platform.map(&table_place)?;
         platform.map(&block_place)?;
         let mut mmu = HostMmu {
-            platform,
+            platform: Some(platform),
             tables,
             _block: block,
-            space,
+            space: Some(space),
             mailbox: monitor.mailbox,
             given: Vec::new(),
             mapped: Vec::new(),
@@ -435,6 +436,34 @@ impl HostMmu {
         self_test::run(&mut mmu, &monitor.probes)?;
         mmu.counts = Counts::default();
         Ok(mmu)
+    }
+
+    fn platform(&mut self) -> &mut platform::Platform {
+        self.platform.as_mut().expect("a VM")
+    }
+
+    fn space(&mut self) -> &mut <platform::Platform as Platform>::Space {
+        self.space.as_mut().expect("a VM")
+    }
+
+    /// Tables to look into, for tests of what goes into them (`cpu/host_mmu_tests.rs`), which
+    /// need no hypervisor then. RAM is at `ram_physical`.
+    #[cfg(test)]
+    pub fn without_vm(ram_physical: u64) -> HostMmu {
+        HostMmu {
+            platform: None,
+            tables: Tables::new(Memory::new(Tables::BYTES), PAGE_BYTES),
+            _block: Memory::new(monitor::BLOCK_BYTES),
+            space: None,
+            mailbox: core::ptr::null_mut(),
+            given: Vec::new(),
+            mapped: Vec::new(),
+            pages: Vec::new(),
+            ram_physical,
+            last_fault: None,
+            repeated: 0,
+            counts: Counts::default(),
+        }
     }
 
     /// The host memory generated code uses, which may change between runs (a `Cpu` that moved,
@@ -467,14 +496,14 @@ impl HostMmu {
             if wanted.iter().any(|region| is(&old, region)) {
                 self.mapped.push(old);
             } else {
-                self.platform.unmap(&old)?;
-                self.space.release(old.physical, old.length);
+                self.platform().unmap(&old)?;
+                self.space().release(old.physical, old.length);
             }
         }
         for region in &wanted {
             if !self.mapped.iter().any(|old| is(old, region)) {
-                let region = placed(&mut self.space, *region)?;
-                self.platform.map(&region)?;
+                let region = placed(self.space(), *region)?;
+                self.platform().map(&region)?;
                 self.mapped.push(region);
             }
         }
@@ -590,7 +619,7 @@ impl HostMmu {
         if self.tables.take_flush() {
             unsafe { (&raw mut (*mailbox).flush).write_volatile(1) };
         }
-        self.platform.run()?;
+        self.platform().run()?;
         match unsafe { (&raw const (*mailbox).reason).read_volatile() } {
             IDLE => Ok(Ring::Idle(unsafe {
                 (&raw const (*mailbox).result).read_volatile()
