@@ -97,17 +97,6 @@ impl Tables {
         }
     }
 
-    /// The block of host memory the table pages are in, to map like any other region.
-    pub fn memory(&self) -> Region {
-        Region {
-            host: self.memory.base() as u64,
-            length: Self::BYTES as u64,
-            physical: self.physical,
-            writable: true,
-            executable: false,
-        }
-    }
-
     /// The physical address of root `index` (`format::ROOTS`).
     pub fn root(&self, index: usize) -> u64 {
         assert!(index < format::ROOTS);
