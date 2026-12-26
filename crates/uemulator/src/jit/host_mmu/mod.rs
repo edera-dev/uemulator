@@ -18,7 +18,9 @@ mod physical;
 mod policy;
 mod self_test;
 mod tables;
-#[cfg(windows)]
+// Its tests run against a fake hypervisor, on any host.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod whp;
 
 #[cfg(target_os = "macos")]
