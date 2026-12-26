@@ -229,7 +229,7 @@ mod x64 {
             let Ok(Ring::Fault(fault)) = vm.next_ring() else {
                 panic!("no fault");
             };
-            let expected = Fault {
+            let expected = super::Fault {
                 pc: access,
                 address: None,
                 write: false,
@@ -241,6 +241,10 @@ mod x64 {
         }
     }
 }
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[path = "run_tests.rs"]
+mod run;
 
 #[test]
 fn pieces_are_rounded_out_and_merged_with_the_rights_of_both() {

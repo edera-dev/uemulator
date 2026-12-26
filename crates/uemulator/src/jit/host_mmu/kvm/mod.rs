@@ -279,3 +279,56 @@ impl super::Platform for Platform {
         Err(error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::HostMemory;
+    use super::super::tests::vm_or_skip;
+
+    /// What a slot has is replaced as jump caches and the `Cpu` move; there are only so many.
+    #[test]
+    fn slots_of_regions_that_went_are_used_again() {
+        const PAGE: usize = 1 << 16;
+        let Some(mut vm) = vm_or_skip() else { return };
+        let memory = super::super::Memory::new(8 * PAGE);
+        let mut most = 0;
+        for round in 0..100 {
+            let host = memory.base() as u64 + (round % 4 * 2 * PAGE as u64);
+            let regions = [
+                (HostMemory::Cpu, host, 100),
+                (HostMemory::Tlb, host + PAGE as u64, 100),
+            ];
+            vm.set_regions(&regions).unwrap();
+            most = most.max(vm.platform().slots.len());
+        }
+        // The tables, the monitor and the two.
+        assert_eq!(most, 4);
+    }
+
+    /// Open descriptors of KVM's in this process, other tests' among them.
+    fn descriptors() -> usize {
+        let entries = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+        entries
+            .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+            .filter(|target| target.to_string_lossy().contains("kvm"))
+            .count()
+    }
+
+    #[test]
+    fn dropped_vms_close_their_descriptors() {
+        /// Far more than other tests' VMs on as many threads as there may be.
+        const VMS: usize = 60;
+        if vm_or_skip().is_none() {
+            return;
+        }
+        let before = descriptors();
+        for _ in 0..VMS {
+            drop(vm_or_skip());
+        }
+        assert!(descriptors() < before + VMS);
+        // And a VM does have some, by a name this looks for.
+        let vm = vm_or_skip();
+        assert!(descriptors() >= 2);
+        drop(vm);
+    }
+}
