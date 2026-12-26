@@ -425,6 +425,9 @@ pub(crate) struct MachineRun {
     pub exit: ExitReason,
     /// The persistent translation cache's counters, with `MachineConfig::jit_cache`.
     pub jit_cache: Option<crate::JitCacheStats>,
+    /// How often its vCPUs entered the host MMU's VM.
+    #[cfg(host_mmu)]
+    pub host_mmu_runs: u64,
 }
 
 impl MachineRun {
@@ -453,7 +456,6 @@ pub(crate) fn run_machine(
             .kernel(kernel)
             .memory_mib(64)
             .jit(jit)
-            .host_mmu(test_host_mmu_mode())
             .reboot(false),
     );
     let mut machine = EmulatedMachine::new(config).expect("config must be valid");
@@ -484,6 +486,8 @@ pub(crate) fn run_machine(
         console_output,
         exit,
         jit_cache: machine.jit_cache().map(|cache| cache.stats()),
+        #[cfg(host_mmu)]
+        host_mmu_runs: machine.host_mmu_runs(),
     }
 }
 
@@ -547,6 +551,13 @@ pub(crate) fn test_host_mmu_mode() -> HostMmuMode {
     } else {
         HostMmuMode::Off
     }
+}
+
+/// With `UEMULATOR_TEST_REQUIRE_HOST_MMU=1` a VM that cannot be had fails the test: else the tests
+/// that are there for the direct tier would pass on the soft one.
+pub(crate) fn missing_host_mmu(why: &str) {
+    let required = std::env::var("UEMULATOR_TEST_REQUIRE_HOST_MMU").as_deref() == Ok("1");
+    assert!(!required, "no host MMU: {why}");
 }
 
 /// `run_smp` with `run_threads_with`'s `prepare`.
