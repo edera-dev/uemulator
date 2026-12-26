@@ -518,6 +518,16 @@ impl SmpRun {
 /// `ExitReason::Stopped`).
 const SMP_WATCHDOG: Duration = Duration::from_secs(30);
 
+/// `SMP_WATCHDOG`, or much longer where each exit of a VM may itself be emulated
+/// (`hack/host-mmu/kvm-rig.sh`).
+fn smp_watchdog() -> Duration {
+    const NESTED_SLOWDOWN: u32 = 40;
+    match test_host_mmu_mode() {
+        HostMmuMode::On => SMP_WATCHDOG * NESTED_SLOWDOWN,
+        _ => SMP_WATCHDOG,
+    }
+}
+
 /// Runs `code` (as the bootstrap processor's 64-bit snippet, like `Harness`) on a machine with
 /// `cpus` vCPUs until it exits. `setup` may place more code and data in RAM first, typically a
 /// real-mode trampoline for the others. With `jit` the vCPUs run the host JIT where they can
@@ -596,7 +606,7 @@ pub(crate) fn run_smp_with(
     let watchdog = {
         let finished = finished.clone();
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + SMP_WATCHDOG;
+            let deadline = std::time::Instant::now() + smp_watchdog();
             while std::time::Instant::now() < deadline {
                 if finished.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
@@ -689,7 +699,7 @@ pub(crate) fn run_threads_with(
     let watchdog = {
         let finished = finished.clone();
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + SMP_WATCHDOG;
+            let deadline = std::time::Instant::now() + smp_watchdog();
             while std::time::Instant::now() < deadline {
                 if finished.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
