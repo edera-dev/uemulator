@@ -98,6 +98,9 @@ Then rsp is set to 0x800000 (its draw is discarded), and the overrides are appli
 | 17 | MXCSR (low 32 bits) |
 | 18 | the x87 control word (low 16 bits) |
 | 19 | the mode: 1 is 64-bit code, 2 is 32-bit code |
+| 40, 41 | nothing: a general register, and which of its bits are undefined at the end |
+| 42 | nothing: a bit per general register that another processor may answer differently |
+| 60 | where the code mapping is mapped a second time, for reading, writing and execution |
 
 Everything else starts the same in every case: DF, TF, NT and AC clear and IF set; MXCSR 0x1f80; the x87 as after `fninit` (control word 0x37f, status word 0, every register empty and its bits zero, last instruction and operand pointers zero); scratch above the seeded bytes, the stack and the code mapping outside the blob zero.
 
