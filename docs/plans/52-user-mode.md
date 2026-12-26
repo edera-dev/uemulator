@@ -51,22 +51,31 @@ A page fault costs about 300 ns where the host has the page already (native: 340
 
 ## Measurements
 
-`python3 hack/perf/lock.py quiet -- python3 hack/user/bench.py` prints this table: user + system CPU time in ms, medians of interleaved rounds (20 of the startup rows, 3 of the others, 9 of those marked *), with every output compared with the native run's. Same kind of host as the spike's. **It was never quiet**: other builds kept the load at 8 on 4 CPUs, half the interquartile range was up to 50% of a cell, and only the startup and `getppid` differences between the two uemulator columns are real. "Before" is the foundation.
+`python3 hack/perf/lock.py quiet -- python3 hack/user/bench.py --rounds 5` prints this table: user + system CPU time in ms, medians of interleaved rounds, with every output compared with the native run's. x86-64 Linux host, 4 CPUs, load 1, everything merged. Half the interquartile range is 7% or less of a cell, 13% for `sort`.
 
-| Row | native | qemu-user | before | now |
-|---|---:|---:|---:|---:|
-| startup, static (`busybox true`) | 0.8 | 11.8 | 13.5 | **5.3** |
-| startup, dynamic (`/bin/true`) | 0.9 | 19.2 | 25.4 | **9.3** |
-| 1M `getppid` | 79 | 208 | 88 | **62** |
-| awk (shorter than the spike's) | 168 | 3354 | 1918 | 1479 |
-| sort | 34 | 220 | 159 | 145 |
-| sha256sum* | 23 | 334 | 58 | 45 |
-| tree | 606 | 706 | 865 | 971 |
-| matrix* | 32 | 2153 | 112 | 109 |
-| integer* | 92 | 455 | 382 | 379 |
-| calls* | 108 | 845 | 442 | 436 |
+| Row | native | qemu-user | uemulator |
+|---|---:|---:|---:|
+| startup, static (`busybox true`) | 0.9 | 11.8 | 5.8 |
+| startup, dynamic (`/bin/true`) | 1.0 | 18.2 | 9.2 |
+| gzip | 975 | 1925 | 2497 |
+| awk | 167 | 2444 | 1220 |
+| sort | 36 | 229 | 107 |
+| sha256sum | 21 | 274 | 36 |
+| spawn: 200 times `fork`, `exec`, `wait` | 172 | 370 | **75** |
+| tree | 297 | 443 | 586 |
+| matrix | 32 | 1642 | 108 |
+| integer | 93 | 315 | 375 |
+| calls | 108 | 744 | 413 |
+| 1M `getppid` | 85 | 223 | 192 |
+| ping-pong through two pipes | 1097 | 1284 | **215** |
 
-Host instructions, counted by callgrind, do not depend on the load: matrix 1821M before and 1809M now, integer 5186M and 5173M, calls 6352M and 6339M. So long runs cost the same. Not measured: an aarch64 host, and gzip, which needs `dup2`.
+- **`fork`, `exec` and switching between processes take less than native**: they are table changes in one host process. This host is a virtual machine with slow page faults, which makes native look worse than on bare metal.
+- **A system call costs 0.19 µs**, of which 0.06 were there before signals, terminals and timers: each looks for something to do after every call, behind a lock of its own (callgrind: 1,400 instructions a call). One flag for all of them would get most of it back.
+- **Building real projects**: `configure && make && make test` of zlib 1.3.1 takes 24 s against 3 s native, `configure && make` of jq 1.7.1 with oniguruma 244 s against 44 s (wall time, one vCPU, once each). The logs and the programs built are the same byte for byte.
+
+The rest of this section was measured on the speed work alone, on a machine that was never quiet; "before" is the foundation. Startup went from 13.5 to 5.3 ms static and from 25.4 to 9.3 dynamic there.
+
+Host instructions, counted by callgrind, do not depend on the load: matrix 1821M before and 1809M now, integer 5186M and 5173M, calls 6352M and 6339M. So long runs cost the same. Not measured: an aarch64 host.
 
 **Where startup went.** `busybox true` compiled 491 regions at some 20 µs each and ran most of them once. Threshold against CPU ms, on the binary before the other cuts:
 
@@ -85,7 +94,7 @@ The rest, about 2 ms, was memory touched for the first time (a page fault is 2 �
 **Between tasks.** Measured on a scratch merge with the branch that has `fork` and pipes:
 - 50,000 round trips through two pipes (100,000 switches): 166 ms, native 220, qemu-user 488. A switch and the read and write around it are 1.7 µs. Emptying the TLB is 12% of the profile and the walks after it about 8%.
 - So **tagging the TLB by address space is not worth it**: it would save at most a fifth of a program that does nothing but switch, and each parked TLB would have to follow translated-code marks and unmapping.
-- 200 times `fork`, `exec` and `wait` of `busybox true`: 926 ms, native 124, qemu-user 273. That is 4.6 ms each, as much as a new `uemulator run`, because every `exec` read the program into new pages, and code is found by physical address: all of it was cold and then compiled again. **When `exec` maps the pages of a page cache, both the translations and the counts carry over.** Measure `bench.py --rows spawn` again then, before anything else here.
+- 200 times `fork`, `exec` and `wait` of `busybox true` took 926 ms before the page cache, because every `exec` read the program into new pages, and code is found by physical address: all of it was cold and then compiled again. Now `exec` maps the pages of the cache, and both the translations and the counts carry over: 75 ms.
 
 ## What the spike showed
 
@@ -287,7 +296,7 @@ Each ends with something that runs. M0 decides whether to go on.
 - **M0, measure on Apple silicon.** Not done, and no longer a gate: what is built uses the soft TLB. It decides whether direct memory is worth adding.
 - **M1, static programs on Linux hosts.** Done on x86-64; arm64 in QEMU only.
 - **M2, dynamic programs, threads, signals.** Done: Python with threads, `asyncio` and `multiprocessing`, and node.
-- **M3, processes.** `fork`, `execve`, pipes, `wait4` and job control are done, and gcc compiles and links. Left: its exit, a `configure` script and `make` on a small C project.
+- **M3, processes.** Done: `fork`, `execve`, pipes, `wait4`, job control, and `configure` and `make` of zlib and jq with the same bytes as natively.
 - **M4, macOS.** The host code is written and type-checked. Left: running it on a Mac, a sysroot, signals there.
 - **M5, Windows.** The host code is written and runs busybox in Wine. Left: a real Windows, sockets, symbolic links seen to work.
 
