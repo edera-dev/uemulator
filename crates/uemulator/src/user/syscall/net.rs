@@ -909,7 +909,7 @@ impl Kernel {
                     }
                     _ => None,
                 };
-                let credentials = outgoing.credentials.unwrap_or_else(|| Credentials {
+                let credentials = outgoing.credentials.unwrap_or(Credentials {
                     process: task.process,
                     user: task.credentials.user.real,
                     group: task.credentials.group.real,

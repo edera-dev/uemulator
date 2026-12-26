@@ -28,6 +28,7 @@ How it runs:
 - `Kernel::run` (`user/kernel.rs`) takes tasks in turn on one vCPU: `Context` holds a task's registers, CR3 picks its memory. Guest threads on several host threads are a later step.
 - **A system call that has to sleep returns `SyscallEnd::Sleep` and is executed again when it wakes**, from the start, with `Task::resumed` saying why. It must have had no effect before it sleeps. Nothing else blocks: when no task can run, `UserHost::wait` does.
 - `UserHost` and `HostFile` (`user/host.rs`) are what the embedder provides, in Linux's terms (error numbers, poll bits) but with no numbers that differ between hosts. `FileObject` (`user/file.rs`) is anything a descriptor leads to.
+- **Sockets** (`user/socket/`, `user/syscall/net*.rs`): internet sockets are the host's, through `HostSocket` (`user/network.rs`), which are never blocking; Unix sockets live in the kernel, except that connecting to a path where a host's program listens goes to the host; netlink answers only what lists interfaces and addresses. A call that sleeps after it moved some bytes counts them in `Task::transferred`. `--network none` refuses every socket of the host.
 
 ## What the spike showed
 

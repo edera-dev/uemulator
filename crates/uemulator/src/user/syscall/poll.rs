@@ -178,7 +178,7 @@ impl Kernel {
         self.read(task, at, &mut entries)?;
         let mut ready = 0;
         let mut files = Vec::new();
-        for entry in entries.chunks_exact_mut(POLL_ENTRY_BYTES) {
+        for entry in entries.as_chunks_mut::<POLL_ENTRY_BYTES>().0 {
             let number = i32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
             let wanted = PollEvents(u16::from_le_bytes([entry[4], entry[5]]));
             let found = if number < 0 {
@@ -200,7 +200,7 @@ impl Kernel {
             return Err(end);
         }
         // Only `revents`: another thread may be changing the rest.
-        for (index, entry) in entries.chunks_exact(POLL_ENTRY_BYTES).enumerate() {
+        for (index, entry) in entries.as_chunks::<POLL_ENTRY_BYTES>().0.iter().enumerate() {
             let revents = at.wrapping_add((index * POLL_ENTRY_BYTES + 6) as u64);
             self.write(task, revents, &entry[6..])?;
         }

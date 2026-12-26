@@ -24,8 +24,6 @@ use super::errno::Errno;
 use super::kernel::Kernel;
 use super::process::{CLONE_VFORK, CLONE_VM};
 use super::task::{Task, Wait};
-#[cfg(freestanding)]
-use crate::prelude::*;
 
 /// How a system call ends other than by returning a value.
 pub(crate) enum SyscallEnd {
