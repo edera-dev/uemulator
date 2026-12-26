@@ -20,12 +20,17 @@ use crate::cpu::sys::{CR4_OSFXSR, CR4_OSXMMEXCPT, CR4_OSXSAVE};
 use crate::cpu::xsave::XCR0_SUPPORTED;
 use crate::testkit::{CODE_BASE, HLT, Harness, SCRATCH, SCRATCH_BYTES, STACK_TOP, Stop};
 
+use segment_state::{
+    NOT_COMPARED, OVERRIDE_LAST, OVERRIDE_SELECTORS, SegmentEnd, SegmentStart, linear_rip,
+};
+
 mod addressing;
 mod alu;
 mod avx;
 mod avx512;
 mod bits;
 mod bmi;
+mod code16;
 mod crypto;
 mod environment;
 mod faults;
@@ -37,6 +42,8 @@ mod moves;
 mod muldiv;
 mod opcode_map;
 mod programs;
+mod segment_state;
+mod segments;
 mod shifts;
 mod sse_fp;
 mod sse_int;
@@ -95,6 +102,7 @@ pub(crate) static CORPORA: &[&Corpus] = &[
     &avx512::CORPUS,
     &bits::CORPUS,
     &bmi::CORPUS,
+    &code16::CORPUS,
     &crypto::CORPUS,
     &faults::CORPUS,
     &flow::CORPUS,
@@ -103,6 +111,7 @@ pub(crate) static CORPORA: &[&Corpus] = &[
     &moves::CORPUS,
     &muldiv::CORPUS,
     &programs::CORPUS,
+    &segments::CORPUS,
     &shifts::CORPUS,
     &sse_fp::CORPUS,
     &sse_int::CORPUS,
@@ -170,6 +179,8 @@ struct Expected {
     regions: Vec<Region>,
     /// Recorded for page faults only.
     cr2: Option<u64>,
+    /// Recorded for segmented cases only.
+    segments: Option<SegmentEnd>,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -240,11 +251,12 @@ fn parse(bytes: &'static [u8]) -> Parsed {
         let entry = r.u32();
         let seed = r.u64();
         let override_count = r.u8();
-        let overrides = (0..override_count).map(|_| (r.u8(), r.u64())).collect();
+        let overrides: Vec<(u8, u64)> = (0..override_count).map(|_| (r.u8(), r.u64())).collect();
+        let segmented = overrides.iter().any(|&(o, _)| o == OVERRIDE_SELECTORS);
         let flags_mask = r.u32() as u64;
         let expected_len = r.u32() as usize;
         let end = r.at + expected_len;
-        let expected = parse_expected(&mut r);
+        let expected = parse_expected(&mut r, segmented);
         assert_eq!(r.at, end, "{name}: expected-state record length");
         cases.push(Case {
             name,
@@ -261,7 +273,7 @@ fn parse(bytes: &'static [u8]) -> Parsed {
     Parsed { blobs, cases }
 }
 
-fn parse_expected(r: &mut Reader) -> Expected {
+fn parse_expected(r: &mut Reader, segmented: bool) -> Expected {
     let stop = r.u8();
     let vector = r.u8();
     let error_code = r.u32();
@@ -307,6 +319,7 @@ fn parse_expected(r: &mut Reader) -> Expected {
         })
         .collect();
     let cr2 = (stop == STOP_FAULT && vector == VECTOR_PAGE_FAULT).then(|| r.u64());
+    let segments = segmented.then(|| SegmentEnd::parse(r));
     Expected {
         stop,
         vector,
@@ -320,6 +333,7 @@ fn parse_expected(r: &mut Reader) -> Expected {
         opmask,
         regions,
         cr2,
+        segments,
     }
 }
 
@@ -451,6 +465,7 @@ struct State {
     mxcsr: u32,
     fcw: u16,
     mode: Option<u64>,
+    segments: Option<SegmentStart>,
     scratch: Vec<u8>,
 }
 
@@ -475,6 +490,7 @@ impl State {
         let mut mxcsr = MXCSR_RESET;
         let mut fcw = FCW_RESET;
         let mut mode = None;
+        let mut segments = None;
         for &(register, value) in overrides {
             match register {
                 0..16 => gpr[register as usize] = value,
@@ -482,6 +498,9 @@ impl State {
                 OVERRIDE_MXCSR => mxcsr = value as u32,
                 OVERRIDE_FCW => fcw = value as u16,
                 OVERRIDE_MODE => mode = Some(value),
+                OVERRIDE_SELECTORS..=OVERRIDE_LAST => segments
+                    .get_or_insert_with(SegmentStart::default)
+                    .apply(register, value),
                 _ => panic!("unknown override {register}"),
             }
         }
@@ -493,6 +512,7 @@ impl State {
             mxcsr,
             fcw,
             mode,
+            segments,
             scratch,
         }
     }
@@ -695,9 +715,13 @@ impl Corpus {
     fn failure(&self, index: usize) -> Option<String> {
         let parsed = self.parsed();
         let case = &parsed.cases[index];
+        if case.source.starts_with(NOT_COMPARED) {
+            return None;
+        }
+        let state = State::derive(case.seed, &case.overrides);
         let mut report = String::new();
         for engine in [Engine::Interpreter, Engine::Jit] {
-            if let Some(differences) = self.replay(parsed, case, engine)
+            if let Some(differences) = Self::replay(parsed, case, &state, engine)
                 && !differences.is_empty()
             {
                 let _ = writeln!(report, "  {engine:?}:");
@@ -709,7 +733,6 @@ impl Corpus {
         if report.is_empty() {
             return None;
         }
-        let state = State::derive(case.seed, &case.overrides);
         Some(format!(
             "{}/{} differs from hardware (seed {:#x}):\n{}\ninitial operands:\n{}{report}",
             self.category,
@@ -751,6 +774,9 @@ impl Corpus {
             }
             Some(mode) => panic!("unknown mode {mode}"),
         }
+        if let Some(segments) = &state.segments {
+            segments.enter(&mut h);
+        }
         Some(h)
     }
 
@@ -774,7 +800,7 @@ impl Corpus {
             let mut interpreted = Self::harness(parsed, case, &state, Engine::Interpreter).unwrap();
             let mut retired = 0;
             while retired < INSTRUCTION_LIMIT {
-                let at = interpreted.cpu.rip as usize;
+                let at = linear_rip(&interpreted);
                 let Some(bytes) = interpreted.cpu.ram.get(at..at + MAX_INSN_BYTES) else {
                     break;
                 };
@@ -797,14 +823,13 @@ impl Corpus {
 
     /// The differences between one engine's run and the hardware's, or `None` when the engine
     /// is not available on this host.
-    fn replay(&self, parsed: &Parsed, case: &Case, engine: Engine) -> Option<Vec<String>> {
-        let state = State::derive(case.seed, &case.overrides);
-        let mut h = Self::harness(parsed, case, &state, engine)?;
+    fn replay(parsed: &Parsed, case: &Case, state: &State, engine: Engine) -> Option<Vec<String>> {
+        let mut h = Self::harness(parsed, case, state, engine)?;
         let mut stop = h.run(INSTRUCTION_LIMIT);
         // In ring 3 the hlt that ends a case is a #GP; the recorder reports it as the end too.
         if state.mode.is_some()
             && matches!(stop, Stop::Fault { vector, .. } if vector == VECTOR_GENERAL_PROTECTION)
-            && h.cpu.ram.get(h.cpu.rip as usize..h.cpu.rip as usize + 1) == Some(&[HLT])
+            && h.cpu.ram.get(linear_rip(&h)..linear_rip(&h) + 1) == Some(&[HLT])
         {
             h.cpu.rip += 1;
             stop = Stop::Halted;
@@ -847,6 +872,9 @@ impl Corpus {
             && h.cpu.cr2 != cr2
         {
             differences.push(format!("cr2: hardware {cr2:#x}, emulator {:#x}", h.cpu.cr2));
+        }
+        if let Some(segments) = &expected.segments {
+            segments.compare(&h, &mut differences);
         }
         for (i, name) in GPR_NAMES.iter().enumerate() {
             let want = expected.gpr[i].unwrap_or(state.gpr[i]);

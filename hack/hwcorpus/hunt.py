@@ -13,6 +13,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 from hwcorpus import BUILD, REPO, assemble, corpus_bytes, run_on_host, runner_path
 import categories_user
+import code16
+import segment_state
+import segments
 import sweep
 
 HUNT = os.path.join(BUILD, "hunt")
@@ -30,7 +33,8 @@ def record(cases):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("space", choices=[*sweep.SPACES, *categories_user.CATEGORIES])
+    parser.add_argument("space", choices=[*sweep.SPACES, *categories_user.CATEGORIES,
+                                          *code16.CATEGORIES, *segments.CATEGORIES])
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=2)
     parser.add_argument("--only", default="", help="regular expression over mnemonics")
@@ -44,6 +48,17 @@ def main():
                             lambda forms: [form for form in forms if only.match(form.name)])
         record(cases)
         cases = [case for case in cases if not sweep.up_to_the_processor(case)]
+    elif options.space in code16.CATEGORIES:
+        cases, _blobs = code16.code16_cases(
+            options.seed, options.repeats, lambda forms: [form for form in forms if only.match(form.name)],
+            most=None)
+        record(cases)
+        cases = [case for case in cases if not sweep.up_to_the_processor(case)]
+    elif options.space in segments.CATEGORIES:
+        cases, _blobs = segments.segment_cases(options.seed, most=None)
+        cases = [case for case in cases if only.match(case.name)]
+        record(cases)
+        segment_state.mark_uncompared(cases)
     else:
         cases, _blobs = categories_user.CATEGORIES[options.space][1]()
         cases = [case for case in cases if only.match(case.name)]

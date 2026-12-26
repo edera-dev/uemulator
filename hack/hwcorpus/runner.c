@@ -40,6 +40,7 @@
 #define STACK_WINDOW 0x10000ull
 #define MAX_RUN_BYTES 4096
 #define PROBE_CODE_BYTES 4096
+#define INT3 0xcc
 
 #define OVERRIDE_RFLAGS 16
 #define OVERRIDE_MXCSR 17
@@ -48,7 +49,10 @@
 // the same), 2 in 32-bit compatibility mode.
 #define OVERRIDE_MODE 19
 #define MODE_COMPAT32 2
-
+// Segmented cases (segments.h): the starting selectors and the LDT.
+#define OVERRIDE_SELECTORS 20
+#define OVERRIDE_FS_GS 21
+#define OVERRIDE_LDT 22
 
 #define PAGE_FAULT_VECTOR 14
 
@@ -64,6 +68,9 @@ struct entry_state {
     uint64_t k[8];
     uint64_t target;
     uint64_t compat32;
+    // cs, ss, ds, es, fs, gs of a segmented case; `segmented` is 0 for every other one.
+    uint16_t selectors[6];
+    uint32_t segmented;
 } __attribute__((aligned(64)));
 
 _Static_assert(__builtin_offsetof(struct entry_state, rflags) == 128, "layout");
@@ -72,8 +79,12 @@ _Static_assert(__builtin_offsetof(struct entry_state, zmm) == 704, "layout");
 _Static_assert(__builtin_offsetof(struct entry_state, k) == 2752, "layout");
 _Static_assert(__builtin_offsetof(struct entry_state, target) == 2816, "layout");
 _Static_assert(__builtin_offsetof(struct entry_state, compat32) == 2824, "layout");
+_Static_assert(__builtin_offsetof(struct entry_state, selectors) == 2832, "layout");
+_Static_assert(__builtin_offsetof(struct entry_state, segmented) == 2844, "layout");
 
 void hw_enter(struct entry_state *state) __attribute__((noreturn));
+
+#include "segments.h"
 
 static uint64_t rng;
 static uint64_t next(void) {
@@ -177,11 +188,13 @@ static uint64_t host_fs_base;
 // make every misaligned access of memcpy raise #AC), the segment registers and their bases.
 // Runs first in the handler, which must not touch thread-local data before it.
 static inline __attribute__((always_inline)) void restore_host_state(void) {
+    capture_segments();
     __asm__ volatile("pushfq\n andq $~0x40000, (%%rsp)\n popfq\n"
+                     "movl %3, %%ss\n"
                      "movl %0, %%ds\n movl %0, %%es\n movl %0, %%fs\n movl %0, %%gs\n"
                      "wrfsbase %1\n wrgsbase %2\n"
                      :
-                     : "r"(0), "r"(host_fs_base), "r"(0ull)
+                     : "r"(0), "r"(host_fs_base), "r"(0ull), "r"(USER_DS)
                      : "memory", "cc");
 }
 
@@ -326,17 +339,22 @@ int main(int argc, char **argv) {
             else if (reg == OVERRIDE_MXCSR) memcpy(entry.fx + 24, &value, 4);
             else if (reg == OVERRIDE_FCW) memcpy(entry.fx + 0, &value, 2);
             else if (reg == OVERRIDE_MODE) entry.compat32 = value == MODE_COMPAT32;
+            else if (reg >= OVERRIDE_SELECTORS && reg < OVERRIDE_LDT + CASE_LDT_ENTRIES)
+                segment_override(&entry, reg, value);
             else return 3;
         }
+        if (entry.segmented) install_ldt();
         struct entry_state initial = entry;
-        memset(code, 0, probe ? PROBE_CODE_BYTES : CODE_MAP);
+        // A segmented probe that branches backwards would run through zeroes (add [bx+si], al) and
+        // around again for ever; int3 ends it.
+        memset(code, probe && entry.segmented ? INT3 : 0, probe ? PROBE_CODE_BYTES : CODE_MAP);
         memcpy(code + (CODE_BASE - CODE_PAGE), blob, code_len);
         memcpy(initial_code, blob, code_len);
         if (!probe) {
             memcpy(scratch, initial_scratch, SCRATCH_BYTES);
             memset(stack, 0, STACK_MAP_BYTES);
         }
-        entry.target = CODE_BASE + entry_offset;
+        entry.target = CODE_BASE + entry_offset - code_base(&entry, entry.selectors[0]);
         __builtin___clear_cache((char *)code, (char *)code + CODE_MAP);
 
         memset(&cap, 0, sizeof cap);
@@ -351,11 +369,14 @@ int main(int argc, char **argv) {
 
         uint8_t *cursor = record;
         uint64_t rip = cap.gregs[REG_RIP];
+        uint64_t cs_base = code_base(&entry, cap.gregs[REG_CSGSFS]);
+        uint64_t linear_rip = cs_base ? (uint32_t)(rip + cs_base) : rip;
         uint8_t stop, vector = cap.gregs[REG_TRAPNO];
         uint32_t error_code = cap.gregs[REG_ERR];
-        if (cap.signal == SIGSEGV && vector == 13 && rip >= CODE_BASE &&
-            rip < CODE_PAGE + CODE_MAP && code[rip - CODE_PAGE] == 0xf4) {
+        if (cap.signal == SIGSEGV && vector == 13 && linear_rip >= CODE_BASE &&
+            linear_rip < CODE_PAGE + CODE_MAP && code[linear_rip - CODE_PAGE] == 0xf4) {
             stop = 0;
+            linear_rip += 1;
             rip += 1; // the emulator retires hlt; the host faulted on it
         } else if (cap.signal == SIGPROF) {
             stop = 2;
@@ -365,7 +386,7 @@ int main(int argc, char **argv) {
         if (probe) {
             fwrite(&stop, 1, 1, stdout);
             fwrite(&vector, 1, 1, stdout);
-            fwrite(&rip, 8, 1, stdout);
+            fwrite(&linear_rip, 8, 1, stdout);
             continue;
         }
         out(&stop, 1, &cursor);
@@ -442,6 +463,7 @@ int main(int argc, char **argv) {
                zero_stack, STACK_WINDOW, &cursor);
         region(CODE_BASE, code + (CODE_BASE - CODE_PAGE), initial_code, code_len, &cursor);
         if (stop == 1 && vector == PAGE_FAULT_VECTOR) out(&cap.gregs[REG_CR2], 8, &cursor);
+        if (entry.segmented) out_segments(cap.gregs[REG_CSGSFS], &cursor);
 
         uint32_t len = cursor - record;
         fwrite(&len, 4, 1, stdout);
