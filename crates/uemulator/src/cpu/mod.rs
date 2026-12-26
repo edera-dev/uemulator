@@ -26,6 +26,7 @@ pub(crate) mod exec;
 pub(crate) mod flags;
 mod fpu;
 pub(crate) mod gdb;
+mod hosted;
 #[cfg(test)]
 pub(crate) mod hwcorpus;
 pub(crate) mod invlpgb;

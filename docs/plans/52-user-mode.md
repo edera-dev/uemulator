@@ -1,16 +1,33 @@
 # User-mode translation
 
-**Status:** proposal, with a measured spike on an x86-64 Linux host (2026-12-26). Nothing here is built. No number below is from an aarch64 host.
+**Status:** in progress (2026-12-26). The foundation of `crates/uemulator/src/user/` and `uemulator run` exist and run static and dynamically linked glibc programs on an x86-64 Linux host; "As built" says how, and where it departs from the proposal below it. No number here is from an aarch64 host.
 
 Run one x86-64 program on a macOS, Windows or Linux host with no guest kernel: `uemulator run ./program args`. The CPU and the JIT are the ones the machine emulator has; the operating system under the program is host code.
 
 ## Recommendation
 
 - **Guest: x86-64 Linux programs, on all three hosts.** Not x86-64 macOS programs, and Windows programs only later, as a CPU backend for Wine ("Which guests").
-- **Memory: the host MMU, not the soft TLB.** User mode removes most of what made this unattractive in `47-host-mmu.md`, and the spike measured 1.3 to 1.5x on the rows that touch memory. The soft TLB stays as the fallback.
+- **Memory: real x86 page tables in emulated RAM and the soft TLB first ("As built"), the host MMU later as an accelerator.** User mode removes most of what made this unattractive in `47-host-mmu.md`, and the spike measured 1.3 to 1.5x on the rows that touch memory. The soft TLB stays as the fallback.
 - **System calls: implemented in the library over provider traits**, as devices are, not passed through to the host. A pass-through for Linux hosts can come later, if running under `binfmt_misc` or in containers is a goal.
 - **On macOS, get Apple's cross-architecture entitlement first.** Since macOS 26 it gives a translator 4 KiB pages, low addresses, and x86 memory ordering. It decides how much of the macOS work is needed at all, and it helps the machine emulator too.
 - **Before starting, compare with the cheap alternative**: resuming a snapshot of a small Linux machine with the host's directory shared into it ("The alternative").
+
+## As built
+
+The kernel is host code, but it manages memory as a kernel does: a pool of emulated physical RAM (`GuestRam`), x86 page tables in it (`user/memory.rs`), and programs at CPL 3 on the ordinary `Cpu`.
+
+Why not one host mapping per address space, as proposed below:
+- **It does not depend on the host's page size or on `fork`.** A 16 KiB host, Windows and even WebAssembly run the same code, with exact 4 KiB permissions.
+- **Page faults are the emulator's own**: `cr2` and the error code are right, so demand paging, copy-on-write `fork`, `PROT_NONE` guards and SIGSEGV with `si_addr` need no host signal handler.
+- **The JIT needs no change.** Blocks are keyed by physical address, so processes that share a file's pages share its code, and stores into translated pages already invalidate it.
+- **The program cannot reach host memory**, unlike with direct addressing without a mask.
+- The price is the soft TLB, 1.1 to 1.5x in the table below. Mapping the pool with the host MMU behind the same page tables can come later without changing the kernel.
+
+How it runs:
+- `Cpu::enter_hosted_user_mode` (`cpu/hosted.rs`) leaves the CPU at CPL 3 with EFER.SCE clear, so `syscall` raises #UD with RIP still at it. The kernel checks for the `syscall` bytes and handles it. An exception is returned to the kernel and never delivered through an IDT.
+- `Kernel::run` (`user/kernel.rs`) takes tasks in turn on one vCPU: `Context` holds a task's registers, CR3 picks its memory. Guest threads on several host threads are a later step.
+- **A system call that has to sleep returns `SyscallEnd::Sleep` and is executed again when it wakes**, from the start, with `Task::resumed` saying why. It must have had no effect before it sleeps. Nothing else blocks: when no task can run, `UserHost::wait` does.
+- `UserHost` and `HostFile` (`user/host.rs`) are what the embedder provides, in Linux's terms (error numbers, poll bits) but with no numbers that differ between hosts. `FileObject` (`user/file.rs`) is anything a descriptor leads to.
 
 ## What the spike showed
 
@@ -71,6 +88,8 @@ Rosetta for Linux virtual machines is reported to survive macOS 28 (press report
 If the goal is "run this Linux tool on my Mac or PC", the snapshot gets there with far less work and no compatibility tail. User mode is worth its cost for speed, for many short processes, and for embedding. **Which of these the mode is for is the first open question.**
 
 ## Memory
+
+The proposal for direct addressing, which is now the later accelerator and not what the first version does ("As built").
 
 `47-host-mmu.md` lists six constraints. In user mode:
 

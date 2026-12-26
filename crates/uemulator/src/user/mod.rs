@@ -1,0 +1,104 @@
+//! User mode: runs an x86-64 Linux program with no guest kernel (`docs/plans/52-user-mode.md`).
+//! The kernel is host code. It keeps real x86 page tables in emulated RAM and runs the program at
+//! CPL 3 on the same `Cpu` and JIT a machine uses, so page permissions, precise faults,
+//! copy-on-write and self-modifying code are the emulator's own and do not depend on the host's
+//! page size.
+//!
+//! One vCPU runs every task in turn (`kernel.rs`). What the program sees of the host goes through
+//! `UserHost` (`host.rs`), which the embedder implements.
+
+// TODO(user): goes once processes and signals use what is there for them.
+#![allow(dead_code)]
+
+pub(crate) mod address_space;
+pub(crate) mod context;
+pub(crate) mod elf;
+pub(crate) mod errno;
+pub(crate) mod exec;
+pub(crate) mod file;
+pub mod host;
+pub(crate) mod kernel;
+pub(crate) mod memory;
+pub(crate) mod signal;
+pub(crate) mod syscall;
+pub(crate) mod task;
+#[cfg(test)]
+pub(crate) mod testkit;
+#[cfg(test)]
+mod tests;
+
+#[cfg(freestanding)]
+use crate::prelude::*;
+use crate::{Error, JitMode};
+
+pub use errno::Errno;
+pub use host::{
+    ClockKind, FileKind, HostFile, HostToken, Metadata, OpenOptions, PollEvents, PollRequest,
+    UserHost,
+};
+
+/// How the program ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserExit {
+    /// `exit` or `exit_group`, with the low eight bits of the status.
+    Exited(u8),
+    /// A signal ended it.
+    Signaled(u8),
+}
+
+/// A program to run, and what it gets.
+pub struct UserConfig {
+    pub(crate) host: Box<dyn UserHost>,
+    pub(crate) path: Vec<u8>,
+    pub(crate) arguments: Vec<Vec<u8>>,
+    pub(crate) environment: Vec<Vec<u8>>,
+    pub(crate) working_directory: Vec<u8>,
+    pub(crate) memory_mib: u32,
+    pub(crate) jit: JitMode,
+}
+
+const DEFAULT_MEMORY_MIB: u32 = 2048;
+
+impl UserConfig {
+    /// `path` is the program's path as the host's filesystem (`UserHost::open`) knows it;
+    /// `arguments` starts with `argv[0]`.
+    pub fn new(host: Box<dyn UserHost>, path: &[u8], arguments: Vec<Vec<u8>>) -> Self {
+        UserConfig {
+            host,
+            path: path.to_vec(),
+            arguments,
+            environment: Vec::new(),
+            working_directory: b"/".to_vec(),
+            memory_mib: DEFAULT_MEMORY_MIB,
+            jit: JitMode::Auto,
+        }
+    }
+
+    /// `NAME=value` strings.
+    pub fn environment(mut self, environment: Vec<Vec<u8>>) -> Self {
+        self.environment = environment;
+        self
+    }
+
+    pub fn working_directory(mut self, directory: &[u8]) -> Self {
+        self.working_directory = directory.to_vec();
+        self
+    }
+
+    /// The most memory all processes together may use. The host commits it as it is touched.
+    pub fn memory_mib(mut self, memory_mib: u32) -> Self {
+        self.memory_mib = memory_mib;
+        self
+    }
+
+    pub fn jit(mut self, mode: JitMode) -> Self {
+        self.jit = mode;
+        self
+    }
+}
+
+/// Loads the program and runs it, and every process it starts, until the first one ends.
+pub fn run_user_program(config: UserConfig) -> Result<UserExit, Error> {
+    let mut kernel = kernel::Kernel::new(config)?;
+    Ok(kernel.run())
+}

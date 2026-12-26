@@ -39,6 +39,7 @@ mod sync;
 mod sys;
 #[cfg(test)]
 mod testkit;
+mod user;
 mod wisp;
 
 pub use boot::{BootMode, BootState};
@@ -87,6 +88,10 @@ pub use segment::{SegmentAgent, SegmentDestination, SegmentStatus};
 pub use snapshot::{FileSnapshotSink, FileSnapshotSource};
 pub use snapshot::{
     MemorySnapshot, SnapshotError, SnapshotId, SnapshotInfo, SnapshotSink, SnapshotSource,
+};
+pub use user::{
+    ClockKind, Errno, FileKind, HostFile, HostToken, Metadata, OpenOptions, PollEvents,
+    PollRequest, UserConfig, UserExit, UserHost, run_user_program,
 };
 pub use wisp::{WispClient, WispState, WispStatus};
 

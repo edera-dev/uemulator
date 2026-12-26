@@ -1,0 +1,185 @@
+//! Test support: a one-segment ELF around hand-assembled code, and a host whose files are in
+//! memory and whose clock moves only when the program sleeps.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use super::errno::Errno;
+use super::host::{ClockKind, FileKind, HostFile, Metadata, OpenOptions, PollRequest, UserHost};
+use super::{UserConfig, UserExit, run_user_program};
+use crate::JitMode;
+
+pub(crate) const PROGRAM_BASE: u64 = 0x40_0000;
+/// Headers come first in the segment; the code is right behind them.
+const CODE_OFFSET: u64 = 0x78;
+const TEST_MEMORY_MIB: u32 = 32;
+/// 2020-01-01.
+const TEST_EPOCH_NS: u64 = 1_577_836_800_000_000_000;
+
+type Contents = Arc<Mutex<Vec<u8>>>;
+
+/// A static executable whose entry point is `code`, in one readable, writable and executable
+/// segment with `bss` zero bytes behind it.
+pub(crate) fn elf_program(code: &[u8], bss: u64) -> Vec<u8> {
+    let size = CODE_OFFSET + code.len() as u64;
+    let mut file = Vec::new();
+    file.extend_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+    file.extend_from_slice(&[2, 0, 62, 0, 1, 0, 0, 0]);
+    for word in [PROGRAM_BASE + CODE_OFFSET, 64, 0] {
+        file.extend_from_slice(&word.to_le_bytes());
+    }
+    file.extend_from_slice(&[0, 0, 0, 0, 64, 0, 56, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    file.extend_from_slice(&[1, 0, 0, 0, 7, 0, 0, 0]);
+    for word in [0, PROGRAM_BASE, PROGRAM_BASE, size, size + bss, 0x1000] {
+        file.extend_from_slice(&word.to_le_bytes());
+    }
+    file.extend_from_slice(code);
+    file
+}
+
+struct MemoryFile {
+    contents: Contents,
+    stream: bool,
+}
+
+impl HostFile for MemoryFile {
+    fn read(&self, _buffer: &mut [u8]) -> Result<usize, Errno> {
+        Ok(0)
+    }
+    fn write(&self, bytes: &[u8]) -> Result<usize, Errno> {
+        self.contents.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> Result<usize, Errno> {
+        let contents = self.contents.lock().unwrap();
+        let rest = contents.get(offset as usize..).unwrap_or_default();
+        let count = rest.len().min(buffer.len());
+        buffer[..count].copy_from_slice(&rest[..count]);
+        Ok(count)
+    }
+    fn write_at(&self, bytes: &[u8], offset: u64) -> Result<usize, Errno> {
+        let mut contents = self.contents.lock().unwrap();
+        let end = offset as usize + bytes.len();
+        let length = contents.len().max(end);
+        contents.resize(length, 0);
+        contents[offset as usize..end].copy_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn is_seekable(&self) -> bool {
+        !self.stream
+    }
+    fn metadata(&self) -> Result<Metadata, Errno> {
+        Ok(Metadata {
+            kind: if self.stream {
+                FileKind::Fifo
+            } else {
+                FileKind::Regular
+            },
+            permissions: 0o755,
+            links: 1,
+            size: self.contents.lock().unwrap().len() as u64,
+            ..Default::default()
+        })
+    }
+    fn set_size(&self, size: u64) -> Result<(), Errno> {
+        self.contents.lock().unwrap().resize(size as usize, 0);
+        Ok(())
+    }
+}
+
+/// Clones share everything, so a test keeps one to look at afterwards.
+#[derive(Clone, Default)]
+pub(crate) struct MemoryHost {
+    pub files: Arc<Mutex<BTreeMap<Vec<u8>, Contents>>>,
+    /// What went to descriptors 1 and 2.
+    pub output: Contents,
+    pub log: Arc<Mutex<Vec<String>>>,
+    slept_ns: Arc<Mutex<u64>>,
+}
+
+impl MemoryHost {
+    pub fn add_file(&self, path: &str, contents: &[u8]) {
+        let contents = Arc::new(Mutex::new(contents.to_vec()));
+        let mut files = self.files.lock().unwrap();
+        files.insert(path.as_bytes().to_vec(), contents);
+    }
+
+    pub fn output(&self) -> String {
+        String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+    }
+}
+
+impl UserHost for MemoryHost {
+    fn now_ns(&self, clock: ClockKind) -> u64 {
+        let slept = *self.slept_ns.lock().unwrap();
+        match clock {
+            ClockKind::Realtime => TEST_EPOCH_NS + slept,
+            ClockKind::Monotonic => slept,
+        }
+    }
+    fn random(&mut self, buffer: &mut [u8]) {
+        buffer.fill(0x5a);
+    }
+    fn standard_stream(&mut self, _number: u32) -> Option<Box<dyn HostFile>> {
+        Some(Box::new(MemoryFile {
+            contents: self.output.clone(),
+            stream: true,
+        }))
+    }
+    fn open(&mut self, path: &[u8], options: &OpenOptions) -> Result<Box<dyn HostFile>, Errno> {
+        let mut files = self.files.lock().unwrap();
+        let contents = match files.get(path) {
+            Some(_) if options.create && options.exclusive => return Err(Errno::EEXIST),
+            Some(contents) => contents.clone(),
+            None if options.create => files.entry(path.to_vec()).or_default().clone(),
+            None => return Err(Errno::ENOENT),
+        };
+        if options.truncate {
+            contents.lock().unwrap().clear();
+        }
+        Ok(Box::new(MemoryFile {
+            contents,
+            stream: false,
+        }))
+    }
+    fn metadata(&mut self, path: &[u8], _follow: bool) -> Result<Metadata, Errno> {
+        self.open(path, &OpenOptions::default())?.metadata()
+    }
+    fn read_link(&mut self, _path: &[u8]) -> Result<Vec<u8>, Errno> {
+        Err(Errno::EINVAL)
+    }
+    fn wait(&mut self, _requests: &[PollRequest], timeout_ns: Option<u64>) {
+        *self.slept_ns.lock().unwrap() += timeout_ns.unwrap_or(0);
+    }
+    fn log(&mut self, message: &str) {
+        self.log.lock().unwrap().push(message.into());
+    }
+}
+
+/// Runs `code` as `/program` with `arguments` behind its name, on the interpreter and then on the
+/// JIT, each on a fresh copy of what `prepare` sets up, and checks that they agree.
+pub(crate) fn run_code(
+    code: &[u8],
+    arguments: &[&str],
+    prepare: impl Fn(&MemoryHost),
+) -> (UserExit, MemoryHost) {
+    let run = |jit| {
+        let host = MemoryHost::default();
+        host.add_file("/program", &elf_program(code, 0x2000));
+        prepare(&host);
+        let mut all = vec![b"/program".to_vec()];
+        all.extend(arguments.iter().map(|text| text.as_bytes().to_vec()));
+        let config = UserConfig::new(Box::new(host.clone()), b"/program", all)
+            .memory_mib(TEST_MEMORY_MIB)
+            .jit(jit);
+        let exit = run_user_program(config).expect("the program loads");
+        (exit, host)
+    };
+    let interpreted = run(JitMode::Off);
+    let compiled = run(JitMode::Auto);
+    assert_eq!(interpreted.0, compiled.0);
+    assert_eq!(interpreted.1.output(), compiled.1.output());
+    interpreted
+}
