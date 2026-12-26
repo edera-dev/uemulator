@@ -1,5 +1,6 @@
 //! The `Platform` of the Windows Hypervisor Platform.
 
+use super::physical::PhysicalSpace;
 use super::{Region, Unavailable, VcpuState};
 
 pub(crate) struct Platform {}
@@ -9,7 +10,9 @@ impl super::Platform for Platform {
     #[cfg(target_arch = "aarch64")]
     const DOORBELL: super::monitor::Doorbell = super::monitor::Doorbell::Hvc;
 
-    fn physical_bits() -> Result<u32, Unavailable> {
+    type Space = PhysicalSpace;
+
+    fn space() -> Result<PhysicalSpace, Unavailable> {
         Err(Unavailable("not implemented".into()))
     }
 

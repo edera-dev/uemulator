@@ -122,8 +122,11 @@ mod vcpu {
     const HV_REG_CPSR: u32 = 34;
 
     unsafe extern "C" {
-        fn hv_vcpu_create(vcpu: *mut u64, exit: *mut *mut Exit, configuration: *mut c_void)
-        -> Return;
+        fn hv_vcpu_create(
+            vcpu: *mut u64,
+            exit: *mut *mut Exit,
+            configuration: *mut c_void,
+        ) -> Return;
         fn hv_vcpu_destroy(vcpu: u64) -> Return;
         fn hv_vcpu_get_reg(vcpu: u64, register: u32, value: *mut u64) -> Return;
         fn hv_vcpu_set_reg(vcpu: u64, register: u32, value: u64) -> Return;

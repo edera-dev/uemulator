@@ -424,12 +424,18 @@ mod vcpu {
 
         fn write(&self, field: u32, value: u64) -> Result<(), Unavailable> {
             let result = unsafe { hv_vmx_vcpu_write_vmcs(self.id, field, value) };
-            check(result, &format!("writing {value:#x} to VMCS field {field:#x}"))
+            check(
+                result,
+                &format!("writing {value:#x} to VMCS field {field:#x}"),
+            )
         }
 
         fn write_register(&self, register: u32, value: u64) -> Result<(), Unavailable> {
             let result = unsafe { hv_vcpu_write_register(self.id, register, value) };
-            check(result, &format!("writing {value:#x} to register {register}"))
+            check(
+                result,
+                &format!("writing {value:#x} to register {register}"),
+            )
         }
 
         fn skip_instruction(&self) -> Result<(), Unavailable> {
@@ -468,7 +474,11 @@ mod vcpu {
                             self.read(GUEST_PHYSICAL_ADDRESS)?,
                             self.read(field::GUEST_RIP)?,
                         );
-                        times_missing = if this == missing { times_missing + 1 } else { 0 };
+                        times_missing = if this == missing {
+                            times_missing + 1
+                        } else {
+                            0
+                        };
                         missing = this;
                         if times_missing >= SAME_PAGE_MISSING {
                             return Err(Unavailable(format!(

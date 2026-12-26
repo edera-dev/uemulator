@@ -85,7 +85,9 @@ pub(super) fn refusal(
     }
     let known_tag = entry.user_tag == TAG_NONE
         || entry.user_tag == TAG_STACK
-        || TAGS_MALLOC.iter().any(|tags| tags.contains(&entry.user_tag));
+        || TAGS_MALLOC
+            .iter()
+            .any(|tags| tags.contains(&entry.user_tag));
     if !known_tag {
         return Some("not from the system allocator, a stack or an anonymous mapping");
     }
@@ -388,7 +390,22 @@ mod tests {
     #[test]
     fn unknown_tags_are_refused() {
         // Unused, a dylib's, dyld's, JavaScriptCore's JIT, graphics, Rosetta, an application's.
-        for user_tag in [5, 10, 20, 21, 31, 33, 35, 60, 63, 64, 100, 230, 240, u32::MAX] {
+        for user_tag in [
+            5,
+            10,
+            20,
+            21,
+            31,
+            33,
+            35,
+            60,
+            63,
+            64,
+            100,
+            230,
+            240,
+            u32::MAX,
+        ] {
             assert!(is_refused(Entry { user_tag, ..HEAP }), "{user_tag}");
         }
     }

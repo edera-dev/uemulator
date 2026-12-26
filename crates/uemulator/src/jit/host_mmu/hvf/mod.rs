@@ -80,10 +80,7 @@ mod platform {
             if thread::current().id() != self.thread {
                 return Err("a vCPU runs only on the thread that made it".into());
             }
-            self.vcpu
-                .as_mut()
-                .ok_or("the vCPU is gone")?
-                .run()
+            self.vcpu.as_mut().ok_or("the vCPU is gone")?.run()
         }
     }
 
