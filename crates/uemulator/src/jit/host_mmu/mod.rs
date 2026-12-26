@@ -398,8 +398,7 @@ impl HostMmu {
         let block_place = place(&block, monitor::BLOCK_BYTES, true)?;
         let mut tables = Tables::new(table_memory, table_place.physical);
         // SAFETY: the block has that size, and is zeroed.
-        let monitor =
-            unsafe { monitor::build(block.base(), block_place.physical, &mut tables) }?;
+        let monitor = unsafe { monitor::build(block.base(), block_place.physical, &mut tables) }?;
         tables.take_flush();
         let mut platform = <platform::Platform as Platform>::new(&monitor.state)?;
         platform.map(&table_place)?;

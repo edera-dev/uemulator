@@ -151,6 +151,7 @@ mod processor {
     use super::super::{Partition, Region, Unavailable, VcpuState};
     use super::*;
     use crate::jit::host_mmu::monitor::DOORBELL_PORT;
+    use alloc::{vec, vec::Vec};
 
     /// CPUID leaf with the bits of a physical address in the low byte of eax.
     const CPUID_ADDRESS_SIZES: u32 = 0x8000_0008;
@@ -181,7 +182,7 @@ mod processor {
         Ok(())
     }
 
-    pub fn initial_registers(state: &VcpuState) -> [(u32, RegisterValue); 17] {
+    pub fn initial_registers(state: &VcpuState) -> Vec<(u32, RegisterValue)> {
         let data = |base| segment(base, FLAT_LIMIT, state.data_selector, DATA);
         let code = segment(0, FLAT_LIMIT, state.code_selector, CODE_64_BIT);
         let task = segment(
@@ -190,7 +191,7 @@ mod processor {
             state.task_selector,
             BUSY_TASK,
         );
-        [
+        let mut registers = vec![
             (RIP, state.rip.into()),
             (RSP, state.rsp.into()),
             (RFLAGS, state.rflags.into()),
@@ -207,8 +208,12 @@ mod processor {
             (CR3, state.cr3.into()),
             (CR4, state.cr4.into()),
             (EFER, state.efer.into()),
-            (XCR0, state.xcr0.into()),
-        ]
+        ];
+        // 0 for a CPU without XSAVE. No CPU takes a 0 there.
+        if state.xcr0 != 0 {
+            registers.push((XCR0, state.xcr0.into()));
+        }
+        registers
     }
 
     /// After a reset the MTRRs are off, which on a real processor makes all memory uncached.
