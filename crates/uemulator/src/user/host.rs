@@ -125,11 +125,24 @@ pub trait HostFile: Send + Sync {
     }
 }
 
+/// Whom the program runs as.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub user: u32,
+    pub group: u32,
+    /// Supplementary groups.
+    pub groups: Vec<u32>,
+}
+
 /// The operating system under the program.
 pub trait UserHost: Send {
     fn now_ns(&self, clock: ClockKind) -> u64;
     /// Good random bytes: programs make keys from them.
     fn random(&mut self, buffer: &mut [u8]);
+    /// The first process's user and groups. Root by default, for hosts without numeric users.
+    fn identity(&self) -> Identity {
+        Identity::default()
+    }
     /// The program's descriptors 0 to 2.
     fn standard_stream(&mut self, number: u32) -> Option<Box<dyn HostFile>>;
     fn open(&mut self, path: &[u8], options: &OpenOptions) -> Result<Box<dyn HostFile>, Errno>;

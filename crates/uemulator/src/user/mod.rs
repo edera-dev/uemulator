@@ -12,6 +12,7 @@
 
 pub(crate) mod address_space;
 pub(crate) mod context;
+pub(crate) mod credentials;
 pub(crate) mod elf;
 pub(crate) mod errno;
 pub(crate) mod exec;
@@ -19,6 +20,7 @@ pub(crate) mod file;
 pub mod host;
 pub(crate) mod kernel;
 pub(crate) mod memory;
+pub(crate) mod process;
 pub(crate) mod signal;
 pub(crate) mod syscall;
 pub(crate) mod task;
@@ -33,8 +35,8 @@ use crate::{Error, JitMode};
 
 pub use errno::Errno;
 pub use host::{
-    ClockKind, FileKind, HostFile, HostToken, Metadata, OpenOptions, PollEvents, PollRequest,
-    UserHost,
+    ClockKind, FileKind, HostFile, HostToken, Identity, Metadata, OpenOptions, PollEvents,
+    PollRequest, UserHost,
 };
 
 /// How the program ended.

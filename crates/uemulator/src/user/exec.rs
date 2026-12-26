@@ -4,24 +4,30 @@ use super::address_space::{
     AddressSpace, Backing, LOWEST_ADDRESS, MapRequest, Protection, USER_END, page_up,
 };
 use super::context::Context;
+use super::credentials::Credentials;
 use super::elf::{Elf, PROGRAM_HEADER_BYTES};
 use super::errno::Errno;
 use super::file::OpenFile;
-use super::host::OpenOptions;
+use super::host::{FileKind, OpenOptions};
 use super::kernel::Kernel;
 use super::memory::{Memory, PAGE_BYTES, PAGE_MASK};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::sync::Arc;
 
-const STACK_BYTES: u64 = 8 << 20;
+pub(crate) const STACK_BYTES: u64 = 8 << 20;
 const STACK_TOP: u64 = USER_END - PAGE_BYTES;
 /// Two thirds up the address space, where Linux puts position-independent programs, which leaves
 /// their heap room to grow.
 const RELOCATABLE_BASE: u64 = 0x5555_5555_4000;
-/// Linux allows a quarter of the stack for the strings.
-const MAX_ARGUMENT_BYTES: usize = STACK_BYTES as usize / 4;
+/// Linux allows a quarter of the stack for the strings and the pointers to them.
+pub(crate) const MAX_ARGUMENT_BYTES: usize = STACK_BYTES as usize / 4;
 const MAX_INTERPRETER_PATH: u64 = 4096;
+/// How much of a script Linux reads for its first line.
+const SCRIPT_LINE_BYTES: usize = 256;
+/// Scripts whose interpreter is a script, and so on.
+const MAX_SCRIPT_DEPTH: usize = 5;
+const EXECUTE_PERMISSIONS: u16 = 0o111;
 
 const AT_NULL: u64 = 0;
 const AT_PHDR: u64 = 3;
@@ -36,22 +42,42 @@ const AT_EUID: u64 = 12;
 const AT_GID: u64 = 13;
 const AT_EGID: u64 = 14;
 const AT_PLATFORM: u64 = 15;
+const AT_HWCAP: u64 = 16;
 const AT_CLKTCK: u64 = 17;
 const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
+const AT_HWCAP2: u64 = 26;
 const AT_EXECFN: u64 = 31;
-const CLOCK_TICKS_PER_SECOND: u64 = 100;
+const AT_MINSIGSTKSZ: u64 = 51;
+/// RDFSBASE and its relatives work at CPL 3.
+const HWCAP2_FSGSBASE: u64 = 1 << 1;
+/// What Linux puts on the stack for a signal besides the extended state: `rt_sigframe` with its
+/// alignment, and FP_XSTATE_MAGIC2.
+const SIGNAL_FRAME_BYTES: u64 = 1024;
+const CPUID_FEATURES: u32 = 1;
+const CPUID_EXTENDED_STATE: u32 = 0xd;
+pub(crate) const CLOCK_TICKS_PER_SECOND: u64 = 100;
 const RANDOM_BYTES: usize = 16;
+
+/// What `execve` is asked for.
+pub(crate) struct ProgramRequest<'a> {
+    pub path: &'a [u8],
+    pub arguments: &'a [Vec<u8>],
+    pub environment: &'a [Vec<u8>],
+    /// Where a script's interpreter is looked for if its path is relative.
+    pub working_directory: &'a [u8],
+    pub credentials: &'a Credentials,
+}
 
 /// What `execve` starts a program with.
 pub(crate) struct Image {
     pub address_space: AddressSpace,
     pub context: Context,
+    /// The file that runs: a script's interpreter, not the script.
+    pub executable: Vec<u8>,
+    /// Every argument with its terminating zero, as in `/proc/PID/cmdline`.
+    pub command_line: Vec<u8>,
 }
-
-/// The identity a program sees everywhere. TODO: from the host.
-pub(crate) const USER_ID: u32 = 0;
-pub(crate) const GROUP_ID: u32 = 0;
 
 struct Loaded {
     /// What was added to the file's addresses.
@@ -63,18 +89,47 @@ struct Loaded {
 }
 
 impl Kernel {
-    /// `path` as the program would name it; symbolic links are followed. TODO(exec): `#!` scripts.
-    pub fn load_program(
-        &mut self,
-        path: &[u8],
-        arguments: &[Vec<u8>],
-        environment: &[Vec<u8>],
-    ) -> Result<Image, Errno> {
+    /// Loads the program next to whatever is running; nothing changes if it fails. Paths are as
+    /// the program names them, and symbolic links are followed.
+    pub fn load_program(&mut self, request: &ProgramRequest) -> Result<Image, Errno> {
+        let mut path = request.path.to_vec();
+        // Linux gives a program without arguments an empty one: too many trust `argv[0]`.
+        let mut arguments = if request.arguments.is_empty() {
+            vec![Vec::new()]
+        } else {
+            request.arguments.to_vec()
+        };
+        let mut depth = 0;
+        let file = loop {
+            let file = self.open_program(&path)?;
+            let Some(line) = script_line(&file)? else {
+                break file;
+            };
+            depth += 1;
+            if depth > MAX_SCRIPT_DEPTH {
+                return Err(Errno::ELOOP);
+            }
+            let mut replaced = vec![line.interpreter.clone()];
+            replaced.extend(line.argument);
+            replaced.push(path);
+            replaced.extend(arguments.into_iter().skip(1));
+            arguments = replaced;
+            path = if line.interpreter.starts_with(b"/") {
+                line.interpreter
+            } else {
+                [request.working_directory, b"/", &line.interpreter].concat()
+            };
+        };
         let mut address_space = AddressSpace::new(&mut self.memory).ok_or(Errno::ENOMEM)?;
-        match self.load_into(&mut address_space, path, arguments, environment) {
+        match self.load_into(&mut address_space, &file, &arguments, request) {
             Ok(context) => Ok(Image {
                 address_space,
                 context,
+                executable: path,
+                command_line: arguments
+                    .iter()
+                    .flat_map(|text| text.iter().copied().chain([0]))
+                    .collect(),
             }),
             Err(errno) => {
                 address_space.destroy(&mut self.memory);
@@ -83,25 +138,32 @@ impl Kernel {
         }
     }
 
-    fn open_program(&mut self, path: &[u8]) -> Result<(Arc<OpenFile>, Elf), Errno> {
+    fn open_program(&mut self, path: &[u8]) -> Result<Arc<OpenFile>, Errno> {
         let options = OpenOptions {
             read: true,
             ..Default::default()
         };
-        let file = OpenFile::new(Box::new(self.host.open(path, &options)?), path, 0);
-        let elf = Elf::parse(|offset, buffer| read_exact(&file, buffer, offset))?;
-        Ok((file, elf))
+        // Before opening it: that has effects on some devices, and waits for a writer on a FIFO.
+        let metadata = self.host.metadata(path, true)?;
+        if metadata.kind != FileKind::Regular || metadata.permissions & EXECUTE_PERMISSIONS == 0 {
+            return Err(Errno::EACCES);
+        }
+        Ok(OpenFile::new(
+            Box::new(self.host.open(path, &options)?),
+            path,
+            0,
+        ))
     }
 
     fn load_into(
         &mut self,
         space: &mut AddressSpace,
-        path: &[u8],
+        file: &Arc<OpenFile>,
         arguments: &[Vec<u8>],
-        environment: &[Vec<u8>],
+        request: &ProgramRequest,
     ) -> Result<Context, Errno> {
-        let (file, elf) = self.open_program(path)?;
-        let program = load_elf(&mut self.memory, space, &file, &elf, RELOCATABLE_BASE)?;
+        let elf = parse_elf(file)?;
+        let program = load_elf(&mut self.memory, space, file, &elf, RELOCATABLE_BASE)?;
         space.break_start = program.end;
         space.break_end = program.end;
         let mut entry = program.entry;
@@ -111,10 +173,11 @@ impl Kernel {
                 return Err(Errno::ENOEXEC);
             }
             let mut interpreter = vec![0; size as usize];
-            read_exact(&file, &mut interpreter, offset)?;
+            read_exact(file, &mut interpreter, offset)?;
             // The size counts the terminating zero.
             interpreter.pop();
-            let (file, elf) = self.open_program(&interpreter)?;
+            let file = self.open_program(&interpreter)?;
+            let elf = parse_elf(&file)?;
             let end = elf.segments.iter().map(|s| s.address + s.memory_size).max();
             let length = page_up(end.unwrap_or(0)).ok_or(Errno::ENOEXEC)?;
             let base = space.find_free(length).ok_or(Errno::ENOMEM)?;
@@ -135,6 +198,11 @@ impl Kernel {
         )?;
         let mut random = [0; RANDOM_BYTES];
         self.host.random(&mut random);
+        let cpu = &self.memory.cpu;
+        let (_, _, _, features) = cpu.cpuid_leaf(CPUID_FEATURES, 0);
+        let (_, state_bytes, _, _) = cpu.cpuid_leaf(CPUID_EXTENDED_STATE, 0);
+        let Credentials { user, group, .. } = request.credentials;
+        let is_secure = user.real != user.effective || group.real != group.effective;
         let vector = [
             (AT_PHDR, program.program_headers),
             (AT_PHENT, PROGRAM_HEADER_BYTES as u64),
@@ -143,14 +211,23 @@ impl Kernel {
             (AT_BASE, interpreter_base),
             (AT_FLAGS, 0),
             (AT_ENTRY, program.entry),
-            (AT_UID, USER_ID as u64),
-            (AT_EUID, USER_ID as u64),
-            (AT_GID, GROUP_ID as u64),
-            (AT_EGID, GROUP_ID as u64),
+            (AT_UID, user.real as u64),
+            (AT_EUID, user.effective as u64),
+            (AT_GID, group.real as u64),
+            (AT_EGID, group.effective as u64),
+            (AT_HWCAP, features as u64),
+            (AT_HWCAP2, HWCAP2_FSGSBASE),
+            (AT_MINSIGSTKSZ, SIGNAL_FRAME_BYTES + state_bytes as u64),
             (AT_CLKTCK, CLOCK_TICKS_PER_SECOND),
-            (AT_SECURE, 0),
+            (AT_SECURE, is_secure as u64),
         ];
-        let stack = build_stack(path, arguments, environment, &random, &vector)?;
+        let stack = build_stack(
+            request.path,
+            arguments,
+            request.environment,
+            &random,
+            &vector,
+        )?;
         let pointer = STACK_TOP - stack.len() as u64;
         space.write(&mut self.memory, pointer, &stack)?;
         let mut context = Context {
@@ -160,6 +237,51 @@ impl Kernel {
         context.gpr[crate::cpu::GPR_RSP] = pointer;
         Ok(context)
     }
+}
+
+fn parse_elf(file: &OpenFile) -> Result<Elf, Errno> {
+    Elf::parse(|offset, buffer| read_exact(file, buffer, offset))
+}
+
+/// The first line of a script: `#!INTERPRETER [ARGUMENT]`.
+struct ScriptLine {
+    interpreter: Vec<u8>,
+    /// All of the rest, spaces included.
+    argument: Option<Vec<u8>>,
+}
+
+/// `None` if the file is not a script.
+fn script_line(file: &OpenFile) -> Result<Option<ScriptLine>, Errno> {
+    let mut start = [0; SCRIPT_LINE_BYTES];
+    let mut length = 0;
+    while length < start.len() {
+        match file.object.read_at(&mut start[length..], length as u64)? {
+            0 => break,
+            count => length += count,
+        }
+    }
+    let Some(rest) = start[..length].strip_prefix(b"#!") else {
+        return Ok(None);
+    };
+    let is_blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+    let end = rest.iter().position(|&byte| byte == b'\n');
+    let line = &rest[..end.unwrap_or(rest.len())];
+    let line = &line[line.iter().take_while(|byte| is_blank(byte)).count()..];
+    let name_length = line
+        .iter()
+        .position(|byte| is_blank(byte) || *byte == 0)
+        .unwrap_or(line.len());
+    // A name cut off by the end of what Linux reads must not run something else.
+    let is_cut = end.is_none() && name_length == line.len() && length == start.len();
+    if name_length == 0 || is_cut {
+        return Err(Errno::ENOEXEC);
+    }
+    let argument = line[name_length..].split(|&byte| byte == 0).next();
+    let argument = argument.unwrap_or_default().trim_ascii();
+    Ok(Some(ScriptLine {
+        interpreter: line[..name_length].to_vec(),
+        argument: (!argument.is_empty()).then(|| argument.to_vec()),
+    }))
 }
 
 fn read_exact(file: &OpenFile, buffer: &mut [u8], offset: u64) -> Result<(), Errno> {
@@ -288,7 +410,8 @@ fn build_stack(
     let path_offset = place(path);
     let platform_offset = place(b"x86_64");
     let random_offset = place(random);
-    if strings.len() > MAX_ARGUMENT_BYTES {
+    let pointers = (arguments.len() + environment.len()).saturating_mul(8);
+    if strings.len().saturating_add(pointers) > MAX_ARGUMENT_BYTES {
         return Err(Errno::E2BIG);
     }
     let auxiliary_words = 2 * (auxiliary.len() + 4);

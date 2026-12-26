@@ -1,19 +1,24 @@
 //! The hosted kernel: tasks, and the loop that runs them in turn on one vCPU.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use core::time::Duration;
 
 use super::address_space::{Access, AccessFault};
-use super::context::Context;
+use super::context::{Context, SYSCALL_INSTRUCTION};
+use super::credentials::Credentials;
 use super::errno::Errno;
+use super::exec::ProgramRequest;
 use super::file::{FileTable, O_RDWR, OpenFile};
 use super::host::{ClockKind, PollEvents, PollRequest, UserHost};
 use super::memory::Memory;
+use super::process::{FIRST_PROCESS, INIT};
 use super::signal::{
     FaultSignal, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGTRAP, SignalHandlers, SignalSet,
 };
 use super::syscall::{self, SyscallEnd};
-use super::task::{Filesystem, Process, Resumed, Shared, Task, TaskId, Wait, shared};
+use super::task::{
+    Filesystem, Process, Resumed, Shared, Task, TaskId, Usage, Wait, shared, task_name,
+};
 use super::{UserConfig, UserExit};
 use crate::cpu::{Cpu, Exception};
 #[cfg(freestanding)]
@@ -23,7 +28,9 @@ use crate::{Error, JitMode};
 
 /// Instructions a task runs before the next one gets its turn.
 const QUANTUM_INSTRUCTIONS: u64 = 200_000;
-const FIRST_PROCESS: TaskId = 1;
+/// How often the host is asked about the files that sleeping tasks wait for, while others run: each
+/// file costs it a system call.
+const HOST_POLL_INTERVAL_NS: u64 = Duration::from_millis(1).as_nanos() as u64;
 const DEFAULT_UMASK: u16 = 0o022;
 /// Longest sleep on the host with nothing to wake for, so a lost wake-up is a delay and not a hang.
 const LONGEST_SLEEP_NS: u64 = Duration::from_secs(1).as_nanos() as u64;
@@ -49,8 +56,6 @@ const VECTOR_SIMD: u8 = 19;
 const PAGE_FAULT_WRITE: u32 = 1 << 1;
 const PAGE_FAULT_FETCH: u32 = 1 << 4;
 
-const SYSCALL_INSTRUCTION: [u8; 2] = [0x0f, 0x05];
-
 const SEGV_MAPERR: i32 = 1;
 const SEGV_ACCERR: i32 = 2;
 const BUS_ADRERR: i32 = 2;
@@ -69,10 +74,23 @@ pub(crate) struct Kernel {
     pub memory: Memory,
     pub host: Box<dyn UserHost>,
     /// Every task but the running one, which its handler holds.
-    pub tasks: BTreeMap<TaskId, Task>,
+    pub tasks: BTreeMap<TaskId, Box<Task>>,
+    /// Zombies included.
     pub processes: BTreeMap<TaskId, Process>,
-    /// Tasks that can run, next first.
+    /// Tasks that can run, next first. Some may be gone.
     ready: VecDeque<TaskId>,
+    /// `Wait::deadline_ns` of every sleeping task that has one.
+    timers: BTreeSet<(u64, TaskId)>,
+    /// Sleeping tasks with `Wait::files`.
+    file_waiters: BTreeSet<TaskId>,
+    next_host_poll_ns: u64,
+    /// When the running task's turn began.
+    turn_started_ns: u64,
+    /// The running task gives up the rest of its turn when its system call is done.
+    pub yield_requested: bool,
+    pub next_id: TaskId,
+    /// Ids have come round, so one may be in use.
+    pub ids_wrapped: bool,
     /// Set when the first process has ended.
     pub exit: Option<UserExit>,
 }
@@ -102,10 +120,24 @@ impl Kernel {
             tasks: BTreeMap::new(),
             processes: BTreeMap::new(),
             ready: VecDeque::new(),
+            timers: BTreeSet::new(),
+            file_waiters: BTreeSet::new(),
+            next_host_poll_ns: 0,
+            turn_started_ns: 0,
+            yield_requested: false,
+            next_id: FIRST_PROCESS + 1,
+            ids_wrapped: false,
             exit: None,
         };
+        let credentials = Credentials::new(kernel.host.identity());
         let image = kernel
-            .load_program(&config.path, &config.arguments, &config.environment)
+            .load_program(&ProgramRequest {
+                path: &config.path,
+                arguments: &config.arguments,
+                environment: &config.environment,
+                working_directory: &config.working_directory,
+                credentials: &credentials,
+            })
             .map_err(|errno| {
                 let path = String::from_utf8_lossy(&config.path).into_owned();
                 Error::BadConfig(format!("cannot run {path}: error {}", errno.0))
@@ -116,38 +148,39 @@ impl Kernel {
                 files.replace(number, OpenFile::new(Box::new(stream), b"", O_RDWR), false);
             }
         }
-        kernel.processes.insert(
-            FIRST_PROCESS,
-            Process {
-                parent: 0,
-                group: FIRST_PROCESS,
-                session: FIRST_PROCESS,
-                tasks: vec![FIRST_PROCESS],
-                name: file_name(&config.path).to_vec(),
-                executable: config.path,
-            },
-        );
-        kernel.tasks.insert(
-            FIRST_PROCESS,
-            Task {
-                id: FIRST_PROCESS,
-                process: FIRST_PROCESS,
-                context: image.context,
-                address_space: shared(image.address_space),
-                files: shared(files),
-                filesystem: shared(Filesystem {
-                    working_directory: config.working_directory,
-                    umask: DEFAULT_UMASK,
-                }),
-                signal_handlers: shared(SignalHandlers::default()),
-                blocked_signals: SignalSet::default(),
-                pending_signals: SignalSet::default(),
-                wait: None,
-                resumed: None,
-                sleep_deadline_ns: None,
-                clear_child_tid: 0,
-            },
-        );
+        let name = task_name(&config.path);
+        let signal_handlers = shared(SignalHandlers::default());
+        let mut process = Process::new(FIRST_PROCESS, INIT, signal_handlers.clone());
+        process.name = name.clone();
+        process.executable = image.executable;
+        process.command_line = image.command_line;
+        process.user = credentials.user.real;
+        kernel.processes.insert(FIRST_PROCESS, process);
+        let task = Task {
+            id: FIRST_PROCESS,
+            process: FIRST_PROCESS,
+            context: image.context,
+            address_space: shared(image.address_space),
+            files: shared(files),
+            filesystem: shared(Filesystem {
+                working_directory: config.working_directory,
+                umask: DEFAULT_UMASK,
+            }),
+            signal_handlers,
+            blocked_signals: SignalSet::default(),
+            pending_signals: SignalSet::default(),
+            wait: None,
+            resumed: None,
+            sleep_deadline_ns: None,
+            clear_child_tid: 0,
+            name,
+            credentials,
+            usage: Usage::default(),
+            awaits_child: false,
+            vfork_child: None,
+            vfork_parent: None,
+        };
+        kernel.tasks.insert(FIRST_PROCESS, Box::new(task));
         kernel.make_ready(FIRST_PROCESS);
         Ok(kernel)
     }
@@ -167,11 +200,41 @@ impl Kernel {
 
     fn resume(&mut self, id: TaskId, resumed: Resumed) {
         if let Some(task) = self.tasks.get_mut(&id)
-            && task.wait.take().is_some()
+            && let Some(wait) = task.wait.take()
         {
             task.resumed = Some(resumed);
+            self.forget_wait(id, &wait);
             self.make_ready(id);
         }
+    }
+
+    fn forget_wait(&mut self, id: TaskId, wait: &Wait) {
+        if let Some(deadline) = wait.deadline_ns {
+            self.timers.remove(&(deadline, id));
+        }
+        if !wait.files.is_empty() {
+            self.file_waiters.remove(&id);
+        }
+    }
+
+    /// Takes a task that does not run out of the scheduler for good.
+    pub fn remove_task(&mut self, id: TaskId) -> Option<Box<Task>> {
+        let mut task = self.tasks.remove(&id)?;
+        if let Some(wait) = task.wait.take() {
+            self.forget_wait(id, &wait);
+        }
+        Some(task)
+    }
+
+    fn put_to_sleep(&mut self, mut task: Box<Task>, wait: Wait) {
+        if let Some(deadline) = wait.deadline_ns {
+            self.timers.insert((deadline, task.id));
+        }
+        if !wait.files.is_empty() {
+            self.file_waiters.insert(task.id);
+        }
+        task.wait = Some(wait);
+        self.tasks.insert(task.id, task);
     }
 
     pub fn run(&mut self) -> UserExit {
@@ -187,63 +250,96 @@ impl Kernel {
             let Some(mut task) = self.tasks.remove(&id) else {
                 continue;
             };
+            if let Some(process) = self.processes.get_mut(&task.process)
+                && process.stopped.is_some()
+            {
+                process.held.push(id);
+                self.tasks.insert(id, task);
+                continue;
+            }
             let root = task.address_space.lock().unwrap().root;
             self.memory.cpu.switch_page_tables(root);
             task.context.load(&mut self.memory.cpu);
+            self.turn_started_ns = self.now_ns();
             let turn = self.take_turn(&mut task);
-            task.context = Context::save(&self.memory.cpu);
+            // `execve` in a thread changes the id.
+            let id = task.id;
             match turn {
                 Turn::Preempted => {
+                    task.context = Context::save(&self.memory.cpu);
+                    self.charge_time(&mut task);
+                    task.usage.involuntary_switches += 1;
                     self.tasks.insert(id, task);
                     self.make_ready(id);
                 }
                 Turn::Blocked(wait) => {
-                    task.wait = Some(wait);
-                    self.tasks.insert(id, task);
+                    task.context = Context::save(&self.memory.cpu);
+                    self.charge_time(&mut task);
+                    task.usage.voluntary_switches += 1;
+                    self.put_to_sleep(task, wait);
                 }
-                Turn::Exited => {}
+                Turn::Exited => self.release_memory(&task),
             }
-            if !self.tasks.is_empty() {
-                self.resume_sleepers();
-            }
+            self.resume_sleepers(false);
         }
     }
 
-    /// Resumes the tasks whose wait is over. Returns whether there were any.
-    fn resume_sleepers(&mut self) -> bool {
-        let mut over = Vec::new();
-        let mut now = None;
-        for (&id, task) in &self.tasks {
-            let Some(wait) = &task.wait else {
-                continue;
-            };
-            let has_file = wait.files.iter().any(|(file, events)| {
-                let always = PollEvents::ERR | PollEvents::HUP;
-                file.object.poll().intersects(*events | always)
-            });
-            if has_file {
-                over.push((id, Resumed::File));
-            } else if let Some(deadline) = wait.deadline_ns
-                && *now.get_or_insert_with(|| self.now_ns()) >= deadline
-            {
-                over.push((id, Resumed::Deadline));
-            }
+    /// Adds the running task's time since the last call to its usage.
+    pub fn charge_time(&mut self, task: &mut Task) {
+        let now = self.now_ns();
+        task.usage.cpu_ns += now.saturating_sub(self.turn_started_ns);
+        self.turn_started_ns = now;
+    }
+
+    /// Resumes the tasks whose wait is over. Files of the host are looked at only every
+    /// `HOST_POLL_INTERVAL_NS` unless `poll_host`. Returns whether there were any.
+    fn resume_sleepers(&mut self, poll_host: bool) -> bool {
+        if self.timers.is_empty() && self.file_waiters.is_empty() {
+            return false;
         }
-        for &(id, resumed) in &over {
-            self.resume(id, resumed);
+        let now = self.now_ns();
+        let poll_host = poll_host || now >= self.next_host_poll_ns;
+        if poll_host {
+            self.next_host_poll_ns = now + HOST_POLL_INTERVAL_NS;
         }
-        !over.is_empty()
+        let ready = |task: &Task| {
+            let files = task.wait.iter().flat_map(|wait| &wait.files);
+            files
+                .filter(|(file, _)| poll_host || file.object.host_token().is_none())
+                .any(|(file, events)| {
+                    let always = PollEvents::ERR | PollEvents::HUP;
+                    file.object.poll().intersects(*events | always)
+                })
+        };
+        let with_file: Vec<TaskId> = self
+            .file_waiters
+            .iter()
+            .filter(|id| self.tasks.get(id).is_some_and(|task| ready(task)))
+            .copied()
+            .collect();
+        let mut any = !with_file.is_empty();
+        for id in with_file {
+            self.resume(id, Resumed::File);
+        }
+        while let Some(&(deadline, id)) = self.timers.first()
+            && deadline <= now
+        {
+            self.timers.pop_first();
+            self.resume(id, Resumed::Deadline);
+            any = true;
+        }
+        any
     }
 
     /// Nothing can run: waits on the host for a file or a deadline.
     fn sleep(&mut self) {
-        if self.resume_sleepers() {
+        if self.resume_sleepers(true) {
             return;
         }
         let mut requests = Vec::new();
-        let mut deadline = None;
-        for wait in self.tasks.values().filter_map(|task| task.wait.as_ref()) {
-            for (file, events) in &wait.files {
+        for id in &self.file_waiters {
+            let wait = self.tasks.get(id).and_then(|task| task.wait.as_ref());
+            for (file, events) in wait.iter().flat_map(|wait| &wait.files) {
                 if let Some(token) = file.object.host_token() {
                     requests.push(PollRequest {
                         token,
@@ -251,19 +347,17 @@ impl Kernel {
                     });
                 }
             }
-            deadline = match (deadline, wait.deadline_ns) {
-                (Some(one), Some(other)) => Some(u64::min(one, other)),
-                (one, other) => one.or(other),
-            };
         }
-        let timeout = deadline.map_or(LONGEST_SLEEP_NS, |at| {
+        let timeout = self.timers.first().map_or(LONGEST_SLEEP_NS, |(at, _)| {
             at.saturating_sub(self.now_ns()).min(LONGEST_SLEEP_NS)
         });
         self.host.wait(&requests, Some(timeout));
     }
 
     fn take_turn(&mut self, task: &mut Task) -> Turn {
-        self.memory.cpu.begin_quantum(QUANTUM_INSTRUCTIONS);
+        let others_wait = !self.ready.is_empty();
+        let cpu = &mut self.memory.cpu;
+        cpu.begin_quantum(QUANTUM_INSTRUCTIONS, others_wait);
         loop {
             match self.memory.cpu.run_quantum() {
                 Ok(()) => return Turn::Preempted,
@@ -276,6 +370,7 @@ impl Kernel {
                             None => continue,
                         }
                     }
+                    task.usage.page_faults += (vector == VECTOR_PAGE_FAULT) as u64;
                     if let Err(signal) = self.resolve_fault(task, vector, error_code) {
                         self.kill_by_fault(task, signal);
                         return Turn::Exited;
@@ -333,7 +428,7 @@ impl Kernel {
         cpu.gpr[RAX] = value;
         cpu.gpr[RCX] = cpu.rip;
         cpu.gpr[R11] = flags;
-        None
+        core::mem::take(&mut self.yield_requested).then_some(Turn::Preempted)
     }
 
     fn resolve_fault(
@@ -385,19 +480,6 @@ impl Kernel {
             signal.number, signal.code, self.memory.cpu.rip, signal.address
         ));
         self.exit_process(task, UserExit::Signaled(signal.number));
-    }
-
-    /// Ends the running task's whole process. The caller returns `SyscallEnd::Exited`.
-    /// TODO(process): the parent's `wait4`, the other tasks' futexes.
-    pub fn exit_process(&mut self, task: &mut Task, exit: UserExit) {
-        if let Some(process) = self.processes.remove(&task.process) {
-            for id in process.tasks {
-                self.tasks.remove(&id);
-            }
-        }
-        if task.process == FIRST_PROCESS {
-            self.exit = Some(exit);
-        }
     }
 
     pub fn read(&mut self, task: &Task, address: u64, buffer: &mut [u8]) -> Result<(), Errno> {
