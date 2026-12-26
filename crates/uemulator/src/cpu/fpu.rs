@@ -5,11 +5,9 @@ use super::flags::*;
 use super::sys::{CR0_EM, CR0_NE, CR0_TS};
 use super::x87_float::{
     self as soft, Arithmetic, Class, DOUBLE, EXCEPTION_FLAGS, Env, Extended, Format,
-    ROUND_TOWARD_ZERO, SINGLE,
+    ROUND_TOWARD_ZERO, SINGLE, Trigonometric,
 };
 use super::*;
-#[cfg(freestanding)]
-use crate::math::Float64Ext;
 use core::cmp::Ordering;
 
 // x87 registers are kept as raw 80-bit values (`Cpu::st`, 10 bytes little-endian: 64-bit
@@ -18,24 +16,16 @@ use core::cmp::Ordering;
 // rounding and precision control, with the six exception flags, stack faults and C1 as hardware
 // reports them, and with the masked responses or, unmasked, the destination left alone and FSW.ES
 // set so the next waiting instruction raises #MF. The transcendentals (fsin, fcos, fsincos,
-// fptan, fpatan, f2xm1, fyl2x, fyl2xp1) are the exception: they still compute in host f64 and
-// raise nothing but stack faults, since Intel and AMD approximate them differently anyway.
+// fptan, fpatan, f2xm1, fyl2x, fyl2xp1) are rounded from about 120 bits
+// (`x87_float/transcendental.rs`): Intel and AMD differ in the last place, and so may this from
+// either.
 
 /// Number of x87 registers, and the mask that wraps a stack position into them.
 const STACK_DEPTH: usize = 8;
 const STACK_MASK: usize = STACK_DEPTH - 1;
 
 const EXT_EXPONENT_BIAS: i32 = 16383;
-/// Exponent field value for infinity and NaN.
-const EXT_EXPONENT_SPECIAL: u16 = 0x7fff;
 const EXT_SIGN: u16 = 0x8000;
-/// Bit 63 of the significand: the explicit integer bit, set in every normalised value.
-const EXT_INTEGER_BIT: u64 = 1 << 63;
-/// Distance from the f64 fraction (52 bits) up to the extended fraction (63 bits).
-const F64_FRACTION_TO_EXT_SHIFT: u32 = 11;
-const F64_EXPONENT_BIAS: i32 = 1023;
-const F64_EXPONENT_SPECIAL: i32 = 0x7ff;
-const F64_FRACTION_BITS: u32 = 52;
 
 /// FCW layout: exception masks in bits 0-5, precision control in 8-9, rounding control in 10-11.
 /// The power-on/FINIT value is `FCW_RESET` in cpu/mod.rs.
@@ -72,7 +62,7 @@ const TAG_SPECIAL: u16 = 2;
 const TAG_EMPTY: u16 = 3;
 
 /// 32-bit protected-mode FNSTENV/FLDENV image: FCW, FSW, FTW as 32-bit words, then the
-/// FIP/FCS/FDP/FDS pointer words, which are not tracked and always written as zero.
+/// FIP/FCS/FDP/FDS pointer words.
 /// FNSAVE/FRSTOR append the eight 10-byte registers in stack order right after it. The 16-bit
 /// formats selected by a 66 prefix or real mode are not implemented.
 /// The environment image is seven words (control, status, tag, then FIP, FCS/opcode, FDP, FDS).
@@ -80,13 +70,16 @@ const ENV_FSW_INDEX: u64 = 1;
 const ENV_FTW_INDEX: u64 = 2;
 const ENV_WORDS: u64 = 7;
 const EXT_REG_SIZE: u64 = 10;
-/// FXSAVE image (SDM layout, 512 bytes). FOP/FIP/FDP at 6..24 are not written.
+/// FXSAVE image (SDM layout, 512 bytes).
 pub(super) const FXSAVE_AREA_SIZE: u64 = 512;
 /// The area must be 16-byte aligned or the instruction is #GP(0).
 pub(super) const FXSAVE_ALIGNMENT: u64 = 16;
 pub(super) const FXSAVE_FSW_OFFSET: u64 = 2;
 /// Abridged tag word: one bit per physical register, 1 = not empty.
 pub(super) const FXSAVE_FTW_OFFSET: u64 = 4;
+const FXSAVE_FOP_OFFSET: u64 = 6;
+const FXSAVE_FIP_OFFSET: u64 = 8;
+const FXSAVE_FDP_OFFSET: u64 = 16;
 pub(super) const FXSAVE_MXCSR_OFFSET: u64 = 24;
 pub(super) const FXSAVE_MXCSR_MASK_OFFSET: u64 = 28;
 pub(super) const FXSAVE_ST_OFFSET: u64 = 32;
@@ -101,64 +94,6 @@ pub(crate) const MXCSR_MISALIGNED_MASK: u32 = 1 << 17;
 /// MXCSR bits that may be set by ldmxcsr/fxrstor; writing any other is #GP. Also reported as
 /// MXCSR_MASK in the FXSAVE image, which is how Linux learns that MM may be set.
 pub(crate) const MXCSR_VALID_BITS: u32 = 0xffff | MXCSR_MISALIGNED_MASK;
-
-pub(crate) fn ext_to_f64(b: [u8; 10]) -> f64 {
-    let significand = u64::from_le_bytes(b[..8].try_into().unwrap());
-    let sign_exponent = u16::from_le_bytes([b[8], b[9]]);
-    let neg = sign_exponent & EXT_SIGN != 0;
-    let exponent = (sign_exponent & !EXT_SIGN) as i32;
-    let v = if exponent == EXT_EXPONENT_SPECIAL as i32 {
-        // integer bit is ignored when telling infinity from NaN
-        if significand << 1 == 0 {
-            f64::INFINITY
-        } else {
-            f64::NAN
-        }
-    } else if significand == 0 {
-        0.0
-    } else {
-        // value = significand * 2^(exponent - bias - 63); split the power so each half stays
-        // representable when the full scale factor would overflow or underflow f64
-        let scale = exponent - EXT_EXPONENT_BIAS - 63;
-        let (first, second) = (scale / 2, scale - scale / 2);
-        (significand as f64) * 2f64.powi(first) * 2f64.powi(second)
-    };
-    if neg { -v } else { v }
-}
-
-pub(crate) fn f64_to_ext(v: f64) -> [u8; 10] {
-    let bits = v.to_bits();
-    let neg = bits >> 63 != 0;
-    let exponent = ((bits >> F64_FRACTION_BITS) & F64_EXPONENT_SPECIAL as u64) as i32;
-    let fraction = bits & ((1 << F64_FRACTION_BITS) - 1);
-    let (sign_exponent, significand): (u16, u64) = if exponent == F64_EXPONENT_SPECIAL {
-        (
-            EXT_EXPONENT_SPECIAL,
-            EXT_INTEGER_BIT | (fraction << F64_FRACTION_TO_EXT_SHIFT),
-        )
-    } else if exponent == 0 {
-        if fraction == 0 {
-            (0, 0)
-        } else {
-            // f64 subnormals are normalised: extended has the range to hold them
-            let shift = fraction.leading_zeros();
-            (
-                ((EXT_EXPONENT_BIAS - F64_EXPONENT_BIAS + 1
-                    - (shift as i32 - F64_FRACTION_TO_EXT_SHIFT as i32)) as u16),
-                fraction << shift,
-            )
-        }
-    } else {
-        (
-            (exponent - F64_EXPONENT_BIAS + EXT_EXPONENT_BIAS) as u16,
-            EXT_INTEGER_BIT | (fraction << F64_FRACTION_TO_EXT_SHIFT),
-        )
-    };
-    let mut out = [0u8; 10];
-    out[..8].copy_from_slice(&significand.to_le_bytes());
-    out[8..].copy_from_slice(&(sign_exponent | if neg { EXT_SIGN } else { 0 }).to_le_bytes());
-    out
-}
 
 /// Packed BCD as fbld and fbstp see it: 18 digits, two per byte from the least significant, then
 /// a byte whose top bit is the sign.
@@ -382,14 +317,15 @@ impl Cpu {
     }
 
     /// Pushes what `produce` computes, or after a stack overflow the indefinite (the masked
-    /// response; unmasked, nothing is pushed).
+    /// response; unmasked, nothing is pushed). An unmasked denormal operand does not stop a load,
+    /// as it does arithmetic: the value is pushed before the exception is pending.
     fn x87_load(&mut self, env: &mut Env, produce: impl FnOnce(&mut Env) -> Extended) {
         let value = if self.push_overflows(env) {
             Extended::INDEFINITE
         } else {
             produce(env)
         };
-        if env.proceeds() {
+        if env.unmasked() & soft::EXCEPTION_INVALID == 0 {
             self.fpush_raw(value.to_bytes());
         }
     }
@@ -505,24 +441,17 @@ impl Cpu {
         }
     }
 
-    /// ST(0) and ST(1) as host f64 values for the transcendentals, or `None` after a stack
-    /// underflow.
-    fn transcendental_operands(&self, env: &mut Env, count: usize) -> Option<(f64, f64)> {
-        let first = self.st_operand(env, 0);
-        let second = if count > 1 {
-            self.st_operand(env, 1)
-        } else {
-            first
-        };
-        let to_f64 = |value: Extended| ext_to_f64(value.to_bytes());
-        Some((to_f64(first?), to_f64(second?)))
-    }
-
     /// fyl2x, fpatan, fyl2xp1: ST(1) = f(ST(0), ST(1)), then pop.
-    fn transcendental_binary(&mut self, env: &mut Env, function: impl FnOnce(f64, f64) -> f64) {
-        let result = match self.transcendental_operands(env, 2) {
-            Some((x, y)) => Extended::from_bytes(f64_to_ext(function(x, y))),
-            None => Extended::INDEFINITE,
+    fn transcendental_binary(
+        &mut self,
+        env: &mut Env,
+        function: impl FnOnce(&mut Env, Extended, Extended) -> Extended,
+    ) {
+        let x = self.st_operand(env, 0);
+        let y = self.st_operand(env, 1);
+        let result = match (x, y) {
+            (Some(x), Some(y)) => function(env, x, y),
+            _ => Extended::INDEFINITE,
         };
         if env.proceeds() {
             self.set_st(1, result);
@@ -530,32 +459,53 @@ impl Cpu {
         }
     }
 
-    /// f2xm1, fsin, fcos: ST(0) = f(ST(0)). C2 = 0 reports the operand as in range.
-    fn transcendental_unary(&mut self, env: &mut Env, function: impl FnOnce(f64) -> f64) {
-        let result = match self.transcendental_operands(env, 1) {
-            Some((x, _)) => Extended::from_bytes(f64_to_ext(function(x))),
-            None => Extended::INDEFINITE,
+    /// fsin, fcos: C2 = 1 reports an operand out of range, which stays as it is.
+    fn sine_or_cosine(&mut self, env: &mut Env, function: Trigonometric) {
+        let result = match self.st_operand(env, 0) {
+            Some(value) => soft::trigonometric(env, value, function),
+            None => Some((Extended::INDEFINITE, Extended::INDEFINITE)),
         };
         if env.proceeds() {
-            self.set_st(0, result);
-            self.fsw &= !FSW_C2;
+            match result {
+                Some((value, _)) => {
+                    self.set_st(0, value);
+                    self.fsw &= !FSW_C2;
+                }
+                None => self.fsw |= FSW_C2,
+            }
+        }
+    }
+
+    /// fptan, fsincos: as `replace_and_push`, but an operand out of range sets C2 and pushes
+    /// nothing.
+    fn trigonometric_and_push(&mut self, env: &mut Env, function: Trigonometric) {
+        let mut in_range = true;
+        self.replace_and_push(env, |env, value| {
+            let results = soft::trigonometric(env, value, function);
+            in_range = results.is_some();
+            results
+        });
+        if env.proceeds() {
+            self.fsw = self.fsw & !FSW_C2 | if in_range { 0 } else { FSW_C2 };
         }
     }
 
     /// fptan, fsincos, fxtract: ST(0) is replaced by the first value and the second is pushed. A
-    /// stack fault makes both the indefinite.
+    /// stack fault makes both the indefinite, and `None` leaves the stack alone.
     fn replace_and_push(
         &mut self,
         env: &mut Env,
-        operation: impl FnOnce(&mut Env, Extended) -> (Extended, Extended),
+        operation: impl FnOnce(&mut Env, Extended) -> Option<(Extended, Extended)>,
     ) {
         let operand = self.st_operand(env, 0);
         let overflows = self.push_overflows(env);
-        let (replacement, pushed) = match operand {
+        let results = match operand {
             Some(value) if !overflows => operation(env, value),
-            _ => (Extended::INDEFINITE, Extended::INDEFINITE),
+            _ => Some((Extended::INDEFINITE, Extended::INDEFINITE)),
         };
-        if env.proceeds() {
+        if let Some((replacement, pushed)) = results
+            && env.proceeds()
+        {
             self.set_st(0, replacement);
             self.fpush_raw(pushed.to_bytes());
         }
@@ -625,6 +575,7 @@ impl Cpu {
         }
         let mut env = Env::new(FCW_RESET);
         let group = i.reg & 7;
+        let mut operand = None;
         if i.md == 3 {
             let (first, second, reg, destination, pops) = match (i.op, group) {
                 (0xd8, 0 | 1 | 4 | 5) => (0, (i.rm & 7) as usize, group, 0, false),
@@ -673,7 +624,9 @@ impl Cpu {
             if let Err(fault) = outcome {
                 return Some(Err(fault));
             }
+            operand = Some(address);
         }
+        self.record_x87_instruction(i, next, operand);
         self.x87_finish(&env);
         self.rip = next;
         Some(Ok(()))
@@ -742,15 +695,40 @@ impl Cpu {
         let mut env = Env::new(self.fcw);
         if i.md == 3 {
             self.x87_register_form(&mut env, i, op, r, sti)?;
+            if waits {
+                self.record_x87_instruction(i, next, None);
+            }
         } else {
             let a = match self.modrm_location(i, next)? {
                 Loc::Mem(a) => a,
                 _ => unreachable!(),
             };
             self.x87_memory_form(&mut env, i, op, r, a)?;
+            // fldcw, fldenv and frstor are control instructions that wait.
+            if waits && !matches!((op, r), (0xd9, 4 | 5) | (0xdd, 4)) {
+                self.record_x87_instruction(i, next, Some(a));
+            }
         }
         self.rip = next;
         Ok(())
+    }
+
+    #[inline(always)]
+    fn record_x87_instruction(&mut self, i: &Insn, next: u64, operand: Option<u64>) {
+        self.x87_pointers.instruction = next.wrapping_sub(i.len as u64);
+        self.x87_pointers.instruction_selector = self.seg[SEG_CS].sel;
+        self.x87_pointers.opcode = (i.op & 7) << 8 | i.modrm as u16;
+        if let Some(address) = operand {
+            let index = Self::operand_segment(i);
+            let segment = &self.seg[index];
+            let flat = self.is_long64() && !matches!(index, SEG_FS | SEG_GS);
+            self.x87_pointers.data = if flat {
+                address
+            } else {
+                address.wrapping_sub(segment.base)
+            };
+            self.x87_pointers.data_selector = segment.sel;
+        }
     }
 
     fn x87_register_form(
@@ -829,24 +807,15 @@ impl Cpu {
                     });
                 }
                 // f2xm1
-                0xf0 => self.transcendental_unary(env, |x| (x * core::f64::consts::LN_2).exp_m1()),
+                0xf0 => self.x87_unary(env, soft::exponential_less_1),
                 // fyl2x
-                0xf1 => self.transcendental_binary(env, |x, y| y * x.log2()),
-                // fptan: C2 = 0 reports the operand as in range
-                0xf2 => {
-                    self.replace_and_push(env, |_, value| {
-                        let tangent = ext_to_f64(value.to_bytes()).tan();
-                        (
-                            Extended::from_bytes(f64_to_ext(tangent)),
-                            Extended::from_integer(1),
-                        )
-                    });
-                    self.fsw &= !FSW_C2;
-                }
+                0xf1 => self.transcendental_binary(env, soft::y_log2_x),
+                // fptan
+                0xf2 => self.trigonometric_and_push(env, Trigonometric::Tangent),
                 // fpatan
-                0xf3 => self.transcendental_binary(env, |x, y| y.atan2(x)),
+                0xf3 => self.transcendental_binary(env, soft::arctangent),
                 // fxtract: ST(0) becomes its exponent, then its significand is pushed
-                0xf4 => self.replace_and_push(env, soft::extract),
+                0xf4 => self.replace_and_push(env, |env, value| Some(soft::extract(env, value))),
                 // fprem1 (quotient rounded to nearest) and fprem (truncated): C2 set for a partial
                 // remainder, else C0, C3, C1 = quotient bits 2, 1, 0.
                 0xf5 | 0xf8 => {
@@ -881,19 +850,10 @@ impl Cpu {
                     self.set_top((top + 1) & STACK_MASK);
                 }
                 // fyl2xp1
-                0xf9 => self.transcendental_binary(env, |x, y| y * (1.0 + x).log2()),
+                0xf9 => self.transcendental_binary(env, soft::y_log2_x_plus_1),
                 0xfa => self.x87_unary(env, soft::square_root),
                 // fsincos
-                0xfb => {
-                    self.replace_and_push(env, |_, value| {
-                        let x = ext_to_f64(value.to_bytes());
-                        (
-                            Extended::from_bytes(f64_to_ext(x.sin())),
-                            Extended::from_bytes(f64_to_ext(x.cos())),
-                        )
-                    });
-                    self.fsw &= !FSW_C2;
-                }
+                0xfb => self.trigonometric_and_push(env, Trigonometric::Both),
                 0xfc => self.x87_unary(env, soft::round_to_integral),
                 // fscale
                 0xfd => {
@@ -908,8 +868,8 @@ impl Cpu {
                     }
                 }
                 // fsin, fcos
-                0xfe => self.transcendental_unary(env, |x| x.sin()),
-                0xff => self.transcendental_unary(env, |x| x.cos()),
+                0xfe => self.sine_or_cosine(env, Trigonometric::Sine),
+                0xff => self.sine_or_cosine(env, Trigonometric::Cosine),
                 _ => return Err(self.unimplemented_opcode(i)),
             },
             0xda => match i.modrm {
@@ -956,6 +916,7 @@ impl Cpu {
                     self.fcw = FCW_RESET;
                     self.fsw = 0;
                     self.ftw = 0;
+                    self.x87_pointers = X87Pointers::default();
                     return Ok(());
                 }
                 // fneni, fndisi and fnsetpm, of the 8087 and 80287: no operation
@@ -1245,29 +1206,85 @@ impl Cpu {
         tag_word
     }
 
+    /// Whether fnstenv and its kin use the real-address format, where the pointers are linear
+    /// addresses split over two words instead of offsets with selectors.
+    fn x87_real_address_format(&self) -> bool {
+        self.cr0 & CR0_PE == 0 || self.eflags & VM != 0
+    }
+
+    /// The last four words of the environment image (SDM vol. 1, figures 8-9 to 8-12).
+    fn x87_pointer_words(&self, word: u8) -> [u64; 4] {
+        const RESERVED_HALF: u64 = 0xffff_0000;
+        let pointers = &self.x87_pointers;
+        let opcode = pointers.opcode as u64;
+        if !self.x87_real_address_format() {
+            let selector = pointers.instruction_selector as u64;
+            return [
+                pointers.instruction,
+                // The 16-bit format has no room for the opcode.
+                selector | opcode << 16,
+                pointers.data,
+                pointers.data_selector as u64 | RESERVED_HALF,
+            ];
+        }
+        let instruction = (pointers.instruction_selector as u64) * 16 + pointers.instruction;
+        let data = (pointers.data_selector as u64) * 16 + pointers.data;
+        if word == 2 {
+            let high = |linear: u64| (linear >> 16 & 0xf) << 12;
+            [instruction, high(instruction) | opcode, data, high(data)]
+        } else {
+            let high = |linear: u64| (linear >> 16 & 0xffff) << 12;
+            [
+                instruction & 0xffff,
+                high(instruction) | opcode,
+                data & 0xffff,
+                high(data),
+            ]
+        }
+    }
+
+    /// The pointers as `x87_pointer_words` laid them out. The real-address format keeps no
+    /// selectors, so those come back as zero and the offsets as linear addresses.
+    fn load_x87_pointer_words(&mut self, words: [u64; 4], word: u8) {
+        const OPCODE_BITS: u64 = 0x7ff;
+        let [low, high, data_low, data_high] = words;
+        self.x87_pointers = if !self.x87_real_address_format() {
+            X87Pointers {
+                instruction: low,
+                instruction_selector: high as u16,
+                opcode: (high >> 16 & OPCODE_BITS) as u16,
+                data: data_low,
+                data_selector: data_high as u16,
+            }
+        } else {
+            let upper = if word == 2 { 0xf } else { 0xffff };
+            X87Pointers {
+                instruction: low & 0xffff | (high >> 12 & upper) << 16,
+                instruction_selector: 0,
+                opcode: (high & OPCODE_BITS) as u16,
+                data: data_low & 0xffff | (data_high >> 12 & upper) << 16,
+                data_selector: 0,
+            }
+        };
+    }
+
     /// The environment image: control, status and tag words, then the four pointer words, each
-    /// `word` bytes wide (4 normally, 2 for the 16-bit operand-size format). The pointers are
-    /// always zero, and the reserved upper halves of the 32-bit format's words are ones.
+    /// `word` bytes wide (4 normally, 2 for the 16-bit operand-size format). The reserved upper
+    /// halves of the 32-bit format's words are ones.
     fn fnstenv(&mut self, a: u64, word: u8) -> ExecResult<()> {
         const RESERVED_HALF: u64 = 0xffff_0000;
         let step = word as u64;
         self.check_alignment(a, step)?;
         self.probe(a, ENV_WORDS * step, mem::AccessKind::Write)?;
-        // The last word holds the data pointer's selector in protected mode but more of its
-        // offset in real and virtual-8086 mode, with zeros above it.
-        let last_reserved = if self.cr0 & CR0_PE != 0 && self.eflags & VM == 0 {
-            RESERVED_HALF
-        } else {
-            0
-        };
+        let [instruction, opcode, data, last] = self.x87_pointer_words(word);
         let words = [
             RESERVED_HALF | self.fcw as u64,
             RESERVED_HALF | self.fsw as u64,
             RESERVED_HALF | self.full_tag() as u64,
-            0,
-            0,
-            0,
-            last_reserved,
+            instruction,
+            opcode,
+            data,
+            last,
         ];
         for (index, value) in words.into_iter().enumerate() {
             self.write(a.wrapping_add(index as u64 * step), word, value)?;
@@ -1289,6 +1306,12 @@ impl Cpu {
         let fcw = self.read(a, 2)? as u16;
         let fsw = self.read(a.wrapping_add(ENV_FSW_INDEX * step), 2)? as u16;
         let tag_word = self.read(a.wrapping_add(ENV_FTW_INDEX * step), 2)? as u16;
+        let mut pointers = [0; 4];
+        for (index, value) in pointers.iter_mut().enumerate() {
+            let at = (ENV_FTW_INDEX + 1 + index as u64) * step;
+            *value = self.read(a.wrapping_add(at), word)?;
+        }
+        self.load_x87_pointer_words(pointers, word);
         self.fcw = loaded_control_word(fcw);
         self.fsw = fsw;
         self.ftw = (0..STACK_DEPTH)
@@ -1319,6 +1342,7 @@ impl Cpu {
         self.fcw = FCW_RESET;
         self.fsw = 0;
         self.ftw = 0;
+        self.x87_pointers = X87Pointers::default();
         Ok(())
     }
 
@@ -1351,14 +1375,15 @@ impl Cpu {
         Ok(())
     }
 
-    pub fn fxsave(&mut self, a: u64) -> ExecResult<()> {
+    /// `wide` is REX.W, which stores 64-bit pointers in place of 32-bit ones and selectors.
+    pub fn fxsave(&mut self, a: u64, wide: bool) -> ExecResult<()> {
         if self.cr0 & CR0_EM != 0 {
             return Err(Exception::invalid_opcode());
         }
         self.fpu_check()?;
         self.check_fxsave_alignment(a)?;
         let fast = self.fast_fxsave();
-        self.save_legacy_region(a, true, !fast)?;
+        self.save_legacy_region(a, true, !fast, wide)?;
         if fast {
             // The region is probed whole, so this cannot fault part way.
             self.save_mxcsr(a)?;
@@ -1380,7 +1405,13 @@ impl Cpu {
     /// (MXCSR, its mask and XMM0-15) of the 512-byte legacy image. Shared by fxsave and xsave,
     /// whose first 512 bytes are the same image; a component that is not saved leaves its bytes
     /// untouched, as xsave with a partial mask requires.
-    pub(super) fn save_legacy_region(&mut self, a: u64, x87: bool, sse: bool) -> ExecResult<()> {
+    pub(super) fn save_legacy_region(
+        &mut self,
+        a: u64,
+        x87: bool,
+        sse: bool,
+        wide: bool,
+    ) -> ExecResult<()> {
         // Probe both ends first so a page fault is raised before any byte is written.
         self.translate(a, mem::AccessKind::Write, false)?;
         self.translate(a + FXSAVE_AREA_SIZE - 1, mem::AccessKind::Write, false)?;
@@ -1390,6 +1421,25 @@ impl Cpu {
             // The byte after the abridged tag word is reserved, and written as zero, like the six
             // bytes that pad each register to 16.
             self.write(a + FXSAVE_FTW_OFFSET, 2, self.ftw as u64 & 0xff)?;
+            let pointers = self.x87_pointers;
+            let packed = |offset: u64, selector: u16| {
+                if wide {
+                    offset
+                } else {
+                    offset & 0xffff_ffff | (selector as u64) << 32
+                }
+            };
+            self.write(a + FXSAVE_FOP_OFFSET, 2, pointers.opcode as u64)?;
+            self.write(
+                a + FXSAVE_FIP_OFFSET,
+                8,
+                packed(pointers.instruction, pointers.instruction_selector),
+            )?;
+            self.write(
+                a + FXSAVE_FDP_OFFSET,
+                8,
+                packed(pointers.data, pointers.data_selector),
+            )?;
             for stack_pos in 0..STACK_DEPTH {
                 let raw = self.st_raw(stack_pos);
                 for (offset, byte) in raw.iter().enumerate() {
@@ -1428,7 +1478,7 @@ impl Cpu {
 
     /// Reads and validates the whole image before changing any register, so a fault or a
     /// reserved MXCSR bit leaves the x87 and SSE state exactly as it was.
-    pub fn fxrstor(&mut self, a: u64) -> ExecResult<()> {
+    pub fn fxrstor(&mut self, a: u64, wide: bool) -> ExecResult<()> {
         if self.cr0 & CR0_EM != 0 {
             return Err(Exception::invalid_opcode());
         }
@@ -1441,7 +1491,7 @@ impl Cpu {
         } else {
             LegacyRestore::Load
         };
-        self.restore_legacy_region(a, LegacyRestore::Load, sse, LegacyRestore::Load)
+        self.restore_legacy_region(a, LegacyRestore::Load, sse, LegacyRestore::Load, wide)
     }
 
     /// The load half shared by fxrstor and xrstor. `Init` puts a component in its reset state
@@ -1454,11 +1504,13 @@ impl Cpu {
         x87: LegacyRestore,
         sse: LegacyRestore,
         mxcsr: LegacyRestore,
+        wide: bool,
     ) -> ExecResult<()> {
         let mut fcw = self.fcw;
         let mut fsw = self.fsw;
         let mut ftw = self.ftw;
         let mut st = self.st;
+        let mut pointers = self.x87_pointers;
         match x87 {
             LegacyRestore::Skip => {}
             LegacyRestore::Init => {
@@ -1466,11 +1518,27 @@ impl Cpu {
                 fsw = 0;
                 ftw = 0;
                 st = [[0u8; 10]; STACK_DEPTH];
+                pointers = X87Pointers::default();
             }
             LegacyRestore::Load => {
                 fcw = self.read(a, 2)? as u16;
                 fsw = self.read(a + FXSAVE_FSW_OFFSET, 2)? as u16;
                 ftw = self.read(a + FXSAVE_FTW_OFFSET, 1)? as u16;
+                let instruction = self.read(a + FXSAVE_FIP_OFFSET, 8)?;
+                let data = self.read(a + FXSAVE_FDP_OFFSET, 8)?;
+                pointers = X87Pointers {
+                    instruction,
+                    instruction_selector: 0,
+                    opcode: self.read(a + FXSAVE_FOP_OFFSET, 2)? as u16 & 0x7ff,
+                    data,
+                    data_selector: 0,
+                };
+                if !wide {
+                    pointers.instruction_selector = (instruction >> 32) as u16;
+                    pointers.instruction &= 0xffff_ffff;
+                    pointers.data_selector = (data >> 32) as u16;
+                    pointers.data &= 0xffff_ffff;
+                }
                 st = [[0u8; 10]; STACK_DEPTH];
                 let top = ((fsw & FSW_TOP_MASK) >> FSW_TOP_SHIFT) as usize;
                 // the image stores registers in stack order; place them by physical register
@@ -1511,6 +1579,7 @@ impl Cpu {
         self.fcw = loaded_control_word(fcw);
         self.fsw = fsw;
         self.ftw = ftw;
+        self.x87_pointers = pointers;
         self.mxcsr = mxcsr;
         // As for fldenv: ES comes from the restored flags and masks.
         self.update_error_summary();
@@ -1529,6 +1598,75 @@ pub(super) enum LegacyRestore {
 #[cfg(test)]
 mod fpu_tests {
     use super::*;
+
+    /// Exponent field value for infinity and NaN.
+    const EXT_EXPONENT_SPECIAL: u16 = 0x7fff;
+    /// Bit 63 of the significand: the explicit integer bit, set in every normalised value.
+    const EXT_INTEGER_BIT: u64 = 1 << 63;
+    /// Distance from the f64 fraction (52 bits) up to the extended fraction (63 bits).
+    const F64_FRACTION_TO_EXT_SHIFT: u32 = 11;
+    const F64_EXPONENT_BIAS: i32 = 1023;
+    const F64_EXPONENT_SPECIAL: i32 = 0x7ff;
+    const F64_FRACTION_BITS: u32 = 52;
+
+    fn ext_to_f64(b: [u8; 10]) -> f64 {
+        let significand = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let sign_exponent = u16::from_le_bytes([b[8], b[9]]);
+        let neg = sign_exponent & EXT_SIGN != 0;
+        let exponent = (sign_exponent & !EXT_SIGN) as i32;
+        let v = if exponent == EXT_EXPONENT_SPECIAL as i32 {
+            // integer bit is ignored when telling infinity from NaN
+            if significand << 1 == 0 {
+                f64::INFINITY
+            } else {
+                f64::NAN
+            }
+        } else if significand == 0 {
+            0.0
+        } else {
+            // value = significand * 2^(exponent - bias - 63); split the power so each half stays
+            // representable when the full scale factor would overflow or underflow f64
+            let scale = exponent - EXT_EXPONENT_BIAS - 63;
+            let (first, second) = (scale / 2, scale - scale / 2);
+            (significand as f64) * 2f64.powi(first) * 2f64.powi(second)
+        };
+        if neg { -v } else { v }
+    }
+
+    fn f64_to_ext(v: f64) -> [u8; 10] {
+        let bits = v.to_bits();
+        let neg = bits >> 63 != 0;
+        let exponent = ((bits >> F64_FRACTION_BITS) & F64_EXPONENT_SPECIAL as u64) as i32;
+        let fraction = bits & ((1 << F64_FRACTION_BITS) - 1);
+        let (sign_exponent, significand): (u16, u64) = if exponent == F64_EXPONENT_SPECIAL {
+            (
+                EXT_EXPONENT_SPECIAL,
+                EXT_INTEGER_BIT | (fraction << F64_FRACTION_TO_EXT_SHIFT),
+            )
+        } else if exponent == 0 {
+            if fraction == 0 {
+                (0, 0)
+            } else {
+                // f64 subnormals are normalised: extended has the range to hold them
+                let shift = fraction.leading_zeros();
+                (
+                    ((EXT_EXPONENT_BIAS - F64_EXPONENT_BIAS + 1
+                        - (shift as i32 - F64_FRACTION_TO_EXT_SHIFT as i32))
+                        as u16),
+                    fraction << shift,
+                )
+            }
+        } else {
+            (
+                (exponent - F64_EXPONENT_BIAS + EXT_EXPONENT_BIAS) as u16,
+                EXT_INTEGER_BIT | (fraction << F64_FRACTION_TO_EXT_SHIFT),
+            )
+        };
+        let mut out = [0u8; 10];
+        out[..8].copy_from_slice(&significand.to_le_bytes());
+        out[8..].copy_from_slice(&(sign_exponent | if neg { EXT_SIGN } else { 0 }).to_le_bytes());
+        out
+    }
 
     fn classify(raw: [u8; 10]) -> Class {
         Extended::from_bytes(raw).class()
@@ -3972,6 +4110,21 @@ mod fpu_tests {
         }
 
         #[test]
+        fn an_unmasked_denormal_operand_does_not_stop_a_load() {
+            // fldcw [rsi + 8]; fld dword ptr [rsi]
+            let h = run_ok(&program(&[&[0xd9, 0x6e, 0x08], &[0xd9, 0x06]]), |h| {
+                h.write(DATA, &1u32.to_le_bytes());
+                h.write(DATA + 8, &0x037du16.to_le_bytes());
+            });
+            assert_eq!(top(&h), 7);
+            assert_eq!(st(&h, 0), f64::powi(2.0, -149));
+            assert_eq!(
+                h.cpu.fsw & (FSW_EXCEPTION_FLAGS | FSW_ERROR_SUMMARY),
+                soft::EXCEPTION_DENORMAL | FSW_ERROR_SUMMARY
+            );
+        }
+
+        #[test]
         fn inexact_results_set_pe_and_c1_when_rounded_up() {
             // fld1; fld qword [rsi] (3.0); fdivp: 1/3 rounds up in the last place
             let h = run_ok(&program(&[FLD1, &[0xdd, 0x06], &[0xde, 0xf9]]), |h| {
@@ -4275,14 +4428,14 @@ mod fpu_tests {
         }
 
         #[test]
-        fn emms_empties_all_tags_without_moving_top() {
+        fn emms_empties_all_tags_and_clears_top() {
             // fld1; fld1; fld1; emms
             let h = run_ok(
                 &program(&[&[0xd9, 0xe8, 0xd9, 0xe8, 0xd9, 0xe8, 0x0f, 0x77]]),
                 |_| {},
             );
             assert_eq!(h.cpu.ftw, 0);
-            assert_eq!(top(&h), 5);
+            assert_eq!(top(&h), 0);
         }
 
         #[test]
@@ -4333,11 +4486,15 @@ mod fpu_tests {
                 "status word with TOP = 6"
             );
             assert_eq!(h.read(OUT + 8, 2), 0x1fffu16.to_le_bytes(), "tag word");
+            let word = |at| u32::from_le_bytes(h.read(OUT + at, 4).try_into().unwrap());
             assert_eq!(
-                h.read(OUT + 12, 14),
-                [0; 14],
-                "instruction and data pointers are not tracked"
+                word(12),
+                CODE_BASE as u32 + 2,
+                "the last one that is not a control"
             );
+            let selector = h.cpu.seg[SEG_CS].sel as u32;
+            assert_eq!(word(16), 0x1ee << 16 | selector, "fldz's opcode");
+            assert_eq!(word(20), 0, "nothing had a memory operand");
             assert_eq!(
                 h.read(OUT + 28, 12),
                 [0xaa; 12],
@@ -4346,6 +4503,21 @@ mod fpu_tests {
             for upper_half in [OUT + 2, OUT + 6, OUT + 10, OUT + 26] {
                 assert_eq!(h.read(upper_half, 2), [0xff; 2], "reserved words are ones");
             }
+        }
+
+        #[test]
+        fn the_operand_pointer_is_that_of_the_last_memory_operand() {
+            // fld dword ptr [rsi]; fchs; fnstenv [rdi]; fninit; fldenv [rdi]; fxsave64 [rdi]
+            let h = run_ok(
+                &program(&[&[
+                    0xd9, 0x06, 0xd9, 0xe0, 0xd9, 0x37, 0xdb, 0xe3, 0xd9, 0x27, 0x48, 0x0f, 0xae,
+                    0x07,
+                ]]),
+                |_| {},
+            );
+            assert_eq!(h.read(OUT + 6, 2), 0x1e0u16.to_le_bytes(), "FOP");
+            assert_eq!(h.read_u64(OUT + 8), CODE_BASE + 2, "FIP");
+            assert_eq!(h.read_u64(OUT + 16), DATA, "FDP");
         }
 
         #[test]
@@ -4681,14 +4853,19 @@ mod fpu_tests {
         }
 
         #[test]
-        fn fxsave_and_fxsave64_produce_the_same_image() {
-            let (_, narrow) = saved_image(|_| {});
+        fn fxsave_and_fxsave64_differ_only_in_the_pointers() {
+            let (_, mut narrow) = saved_image(|_| {});
             let h = run_ok(&program(&[PUSH_THREE, FXSAVE64]), |h| {
                 put_f64s(h, &[-2.0]);
                 h.write(OUT, &[0xaa; IMAGE_BYTES]);
                 dirty_state(h);
             });
-            assert_eq!(h.read(OUT, IMAGE_BYTES), narrow);
+            let mut wide = h.read(OUT, IMAGE_BYTES);
+            // Offsets with selectors, or 64-bit offsets.
+            for image in [&mut wide, &mut narrow] {
+                image[FXSAVE_FIP_OFFSET as usize..FXSAVE_MXCSR_OFFSET as usize].fill(0);
+            }
+            assert_eq!(wide, narrow);
         }
 
         // fxrstor [rdi]

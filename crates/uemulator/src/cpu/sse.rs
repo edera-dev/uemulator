@@ -983,10 +983,27 @@ fn soft_convert_float(env: &mut FpEnv, from: Format, to: Format, bits: u64) -> u
 /// instructions never touch MXCSR flags and always treat subnormal inputs and tiny results as
 /// zero, which a scratch environment with DAZ and FTZ forced on reproduces.
 fn reciprocal(format: Format, bits: u64, square_root: bool) -> u64 {
+    nearest_reciprocal(format, bits, square_root, true, true)
+}
+
+/// vrcp14 and vrsqrt14, whose bound is 2^-14. Unlike the older ones they follow MXCSR.DAZ and FTZ;
+/// the rounding mode and the flags are not involved either.
+fn reciprocal_14(env: &FpEnv, format: Format, bits: u64, square_root: bool) -> u64 {
+    let (daz, ftz) = (env.denormals_are_zero, env.flush_to_zero);
+    nearest_reciprocal(format, bits, square_root, daz, ftz)
+}
+
+fn nearest_reciprocal(
+    format: Format,
+    bits: u64,
+    square_root: bool,
+    denormals_are_zero: bool,
+    flush_to_zero: bool,
+) -> u64 {
     let mut scratch = FpEnv {
         rounding: ROUND_NEAREST_EVEN,
-        denormals_are_zero: true,
-        flush_to_zero: true,
+        denormals_are_zero,
+        flush_to_zero,
         underflow_masked: true,
         overflow_masked: true,
         flags: 0,
@@ -1157,9 +1174,9 @@ impl Cpu {
 
     /// The MMX instructions (see `mmx_form`). Gating: CR0.EM is #UD and CR0.TS is #NM; CR4.OSFXSR
     /// only matters for the forms that also touch an xmm register. Any of them except emms puts
-    /// the x87 stack in MMX state (TOP = 0, every tag valid) and a write to mmN also fills the
-    /// register's sign/exponent field with ones. Memory operands are read before any state
-    /// changes, so a fault leaves the machine as it was.
+    /// the x87 stack in MMX state (TOP = 0, every tag valid; emms clears TOP too, but tags all
+    /// empty) and a write to mmN also fills the register's sign/exponent field with ones. Memory
+    /// operands are read before any state changes, so a fault leaves the machine as it was.
     fn mmx(&mut self, i: &Insn, next: u64, opcode: u8, prefix: Prefix) -> ExecResult<()> {
         if matches!(opcode, 0x2a | 0x2c | 0x2d | 0xd6) {
             self.sse_gate()?;
@@ -1440,6 +1457,8 @@ impl Cpu {
             }
             self.fpu_check()?;
             self.x87_pending_check()?;
+            // Like every MMX instruction it also clears TOP (SDM vol. 3, 13.2).
+            self.fsw &= !FSW_TOP_MASK;
             self.ftw = 0;
             return Ok(true);
         }
@@ -11583,7 +11602,7 @@ mod tests {
     }
 
     #[test]
-    fn emms_is_the_only_mmx_instruction_that_empties_the_tags_and_keeps_top() {
+    fn emms_is_the_only_mmx_instruction_that_empties_the_tags() {
         let mut rig = Rig::new();
         rig.reset();
         rig.h.cpu.fsw = (5 << 11) | FSW_INVALID_OPERATION;
@@ -11591,9 +11610,8 @@ mod tests {
         assert_eq!(rig.exec("emms"), Stop::Halted);
         assert_eq!(rig.h.cpu.ftw, ALL_TAGS_EMPTY);
         assert_eq!(
-            rig.h.cpu.fsw,
-            (5 << 11) | FSW_INVALID_OPERATION,
-            "emms leaves TOP and the status word"
+            rig.h.cpu.fsw, FSW_INVALID_OPERATION,
+            "TOP cleared, other FSW bits kept"
         );
     }
 

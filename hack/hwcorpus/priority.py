@@ -18,7 +18,7 @@ from footprint import (ALIGNMENT_CHECK, AMD_POINTERS, BASE_STATE, GP_VECTOR, IMA
                        checks_alignment, mark)
 from footprint_host import (FILL_PATTERN, FILL_ZERO, IGNORE_ALL, IGNORE_CR2, IGNORE_STATE, NONE,
                             OTHER, OVERRIDE_FSW, OVERRIDE_FTW, OVERRIDE_VECTOR, PAGE, READ, WINDOW,
-                            WRITE, Sweep, check_host, record, supported, write_file)
+                            WRITE, Sweep, record, supported, write_file)
 
 TRAP_FLAG = 1 << 8
 
@@ -349,17 +349,13 @@ def describe(form):
     return "\n".join(lines)
 
 
-COMMITTED = os.path.join(OUT, "data", "priority.bin")
-
-
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", default=COMMITTED)
+    parser.add_argument("--out", default=os.path.join(OUT, "data", "priority.bin"))
     parser.add_argument("--groups", default="", help="regular expression over the groups")
     parser.add_argument("--only", default="", help="regular expression over form names")
     parser.add_argument("--print", action="store_true")
     options = parser.parse_args()
-    check_host(options.out, COMMITTED)
     made = []
     for name, generate in GROUPS.items():
         if not re.match(options.groups, name):

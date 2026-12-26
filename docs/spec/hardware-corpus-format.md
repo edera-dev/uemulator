@@ -1,0 +1,216 @@
+# Hardware corpus file formats
+
+**Status:** implemented (HWC1 and the opcode maps); readers in Rust (`crates/uemulator/src/cpu/hwcorpus/mod.rs`), Python (`hack/hwcorpus/coverage.py`) and Lean (`lean/HwCorpus/`).
+
+The hardware corpus is what a real x86-64 processor did with some tens of thousands of short programs, one starting state each. This page is enough to read and use the files without the emulator or the recorder. What the categories contain and how they are made is in [plan 37](../plans/37-hardware-corpus.md); what a formal model needs from them, in [plan 52](../plans/52-formal-corpus.md).
+
+The files are in `crates/uemulator/src/cpu/hwcorpus/data/`. A file that starts with `HWC1` is a corpus of cases. The other formats have a section each below. A reader should skip a file it does not know.
+
+All numbers are little-endian. `u8` to `u64` are unsigned. Nothing is aligned or padded.
+
+## HWC1: cases
+
+### Container
+
+| field | type | |
+|---|---|---|
+| magic | 4 bytes | `HWC1` |
+| blob count | u32 | |
+| blobs | | each: u32 length, then the bytes |
+| case count | u32 | |
+| cases | | back to back, to the end of the file |
+
+A case:
+
+| field | type | |
+|---|---|---|
+| name | u16 length, UTF-8 | unique in the file: an identifier, `_`, a number |
+| source | u32 length, UTF-8 | for people: the assembly, or the disassembly of a sweep's case. Not always the exact encoding; the bytes are the blob |
+| blob | u32 | index of the code |
+| entry | u32 | where in the blob the case starts |
+| seed | u64 | of the starting state |
+| override count | u8 | |
+| overrides | | each: u8 register, u64 value; ascending by register, no duplicates |
+| flags mask | u32 | see [Flags](#the-flags-mask) |
+| record length | u32 | bytes in the record |
+| record | | the state at the end |
+
+A snippet has a blob of its own that ends in `hlt` (0xF4), sometimes with data after it. The compiled programs share blobs: each blob is a flat image with a stub per kernel, and the entry picks one.
+
+### The starting state
+
+Everything comes from the seed and the overrides. The generator is splitmix64: a 64-bit state `s`, starting as the seed, and
+
+    draw():  s = s + 0x9e3779b97f4a7c15            (all arithmetic modulo 2^64)
+             z = (s ^ (s >> 30)) * 0xbf58476d1ce4e5b9
+             z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+             return z ^ (z >> 31)
+
+Two distributions are made from it. Where a line has several draws they happen from left to right.
+
+`integer()` draws `p = draw() mod 16`, then:
+
+| p | value |
+|---|---|
+| 0, 1, 2 | 0, 1, 2^64 - 1 (no further draw) |
+| 3, 4, 5 | `draw()` masked to its low 8, 16, 32 bits |
+| 6 | `BOUNDARIES[draw() mod 16]` |
+| 7 | `BOUNDARIES[draw() mod 16] + (draw() mod 3) - 1` |
+| 8 | `(draw() mod 512) - 256` |
+| 9 to 15 | `draw()` |
+
+`lane()` draws `p = draw() mod 8`, then:
+
+| p | value |
+|---|---|
+| 0 to 3 | `draw()` |
+| 4 | `SINGLES[draw() mod 32]` in bits 31:0, then `SINGLES[draw() mod 32]` in bits 63:32 |
+| 5 | `DOUBLES[draw() mod 16]` |
+| 6 | `draw() & 0x00ff00ff00ff00ff` |
+| 7 | `integer()` |
+
+    BOUNDARIES  0x7f 0x80 0xff 0x7fff 0x8000 0xffff 0x7fffffff 0x80000000
+                0xffffffff 0x7fffffffffffffff 0x8000000000000000 0x100000000
+                0xffffffff00000000 0x8000000000000001 0x8080808080808080 0x0101010101010101
+    SINGLES     0x00000000 0x80000000 0x3f800000 0xbf800000 0x3fc00000 0x3dcccccd 0x40400000 0xc0200000
+                0x501502f9 0x2edbe6ff 0x7f800000 0xff800000 0x7fc00000 0x7f800001 0x00000001 0x7f7fffff
+                0x4b800001 0x3f000000 0x477fe000 0xf149f2ca 0x00800000 0x807fffff 0x47f12065 0x4f000000
+                0xcf000001 0x3eaaaaab 0x40e00000 0x437f8000 0xbf400000 0x7e967699 0x4f800000 0xffc00001
+    DOUBLES     0x0000000000000000 0x8000000000000000 0x3ff0000000000000 0xbff8000000000000
+                0x3fb999999999999a 0x7ff0000000000000 0xfff0000000000000 0x7ff8000000000000
+                0x7ff0000000000001 0x0000000000000001 0x7fefffffffffffff 0x41e0000000000000
+                0xc3e0000000000000 0x4415af1d78b58c40 0x3fd5555555555555 0x0010000000000000
+
+The state is drawn in this order:
+
+1. The 16 general registers, `integer()` each, in encoding order: rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8 to r15.
+2. RFLAGS: `draw() & 0x8d5` (CF, PF, AF, ZF, SF, OF).
+3. zmm0 to zmm31, each 8 × `lane()`, bits 63:0 first.
+4. k0 to k7, `draw()` each.
+5. The first 0x10000 bytes of scratch, as 0x2000 × `lane()`, each stored little-endian, from the lowest address.
+
+Then rsp is set to 0x800000 (its draw is discarded), and the overrides are applied:
+
+| register | sets |
+|---|---|
+| 0 to 15 | that general register, rsp included |
+| 16 | RFLAGS, of which only the bits of 0x8d5 are used |
+| 17 | MXCSR (low 32 bits) |
+| 18 | the x87 control word (low 16 bits) |
+| 19 | the mode: 1 is 64-bit code, 2 is 32-bit code |
+
+Everything else starts the same in every case: DF, TF, NT and AC clear and IF set; MXCSR 0x1f80; the x87 as after `fninit` (control word 0x37f, status word 0, every register empty and its bits zero, last instruction and operand pointers zero); scratch above the seeded bytes, the stack and the code mapping outside the blob zero.
+
+A reader can check its derivation in two ways. FNV-1a over the seeded scratch of seed 1 without overrides is `0x3c68c24cc3ccbf68`. And every case checks itself: the initial scratch with the record's runs laid over it must have the record's hash.
+
+### The environment
+
+Every case ran in ring 3, in a 64-bit Linux process, on a processor in long mode. **That includes the cases without a mode override**, which are the same as mode 1: the emulator replays those at CPL 0, for speed, and the override says that a case would tell the difference.
+
+Memory. Nothing else is mapped below 4 GiB:
+
+| linear address | | at the start |
+|---|---|---|
+| 0x400000 to 0x4fffff | read, write, no execute | "scratch": seeded, then zeros |
+| 0x700000 to 0x80ffff | read, write, no execute | the stack: zero. rsp starts at 0x800000, 0x10000 below the end |
+| 0x1000000 to 0x11fffff | read, write, execute | the code: zero but for the blob at 0x1000200 |
+
+Execution starts at 0x1000200 + entry. Paging is by 4-level tables, so an address is canonical if bits 63:47 are equal. What a process has mapped above 4 GiB (its loader, libraries, vDSO) is not in the file; no committed case has a page fault there. Linux reports a fault on any address in the upper half as a protection violation (error code bit 0 set), so that a process cannot tell what the kernel has mapped.
+
+Segments: CS is 0x33 (64-bit) or 0x23 (32-bit), SS 0x2b, DS and ES null in 64-bit code and 0x2b in 32-bit code, FS and GS null. The 32-bit ones are flat with a 4 GiB limit. The GS base is 0. The FS base is the recorder's thread pointer and **not recorded**, so no case may depend on it. IOPL is 0 and there is no I/O bitmap.
+
+Control registers, as far as ring 3 can tell:
+
+- CR0: PE, MP, ET, NE, WP, AM and PG set; EM, TS, NW and CD clear. AM is set, so RFLAGS.AC turns alignment checks on.
+- CR4: PAE, OSFXSR, OSXMMEXCPT, OSXSAVE, FSGSBASE and UMIP set; PKE, CET, LA57, TSD and PCE clear. Linux emulates sgdt, sidt and smsw instead of delivering UMIP's #GP.
+- EFER: LME, LMA, SCE and NXE set.
+- XCR0: 0x600e7 (x87, SSE, AVX, the three AVX-512 components, and AMX).
+
+A case ends in one of two ways:
+
+- `hlt` at CPL 3 is #GP(0). The recorder takes a #GP whose instruction pointer is at a 0xF4 byte in the code mapping for the end of the case: stop 0, and **rip is one past the hlt**, as if it had retired.
+- Any other exception: stop 1, and the state is the one the exception handler was entered with. For a fault, rip is the faulting instruction; for a trap (#DB, #BP, #OF) the next one.
+
+### The record
+
+| field | type | |
+|---|---|---|
+| stop | u8 | 0 ended at `hlt`, 1 at another exception |
+| vector | u8 | of the exception (13 for stop 0) |
+| error code | u32 | 0 for exceptions without one |
+| rip | u64 | |
+| changed registers | u16 | bit `i`: general register `i` differs from its starting value |
+| registers | | u64 for each set bit, lowest first |
+| RFLAGS | u64 | whole, as saved by the exception |
+| MXCSR | u32 | |
+| x87 changed | u8 | 0 or 1 |
+| x87 | | if 1: u16 control word, u16 status word, u8 abridged tag word (bit `i`: physical register `i` is not empty), then ST(0) to ST(7), 10 bytes each |
+| changed vectors | u32 | bit `i`: zmm`i` differs |
+| vectors | | 64 bytes for each set bit, lowest first |
+| changed masks | u8 | bit `i`: k`i` differs |
+| masks | | u64 for each set bit |
+| region count | u8 | 3 |
+| regions | | see below |
+| CR2 | u64 | only if stop is 1 and the vector is 14 |
+
+What is not listed as changed still has its starting value, and that is part of the expectation. RFLAGS has bit 1 and IF set, and RF (bit 16) as the processor saves it for a fault: neither is a result of the case. An x87 state left out is the starting one: the control word (as overridden), status 0, tags 0, registers zero. The instruction and operand pointers and the opcode of the x87 are not recorded.
+
+A region is a window of memory at the end:
+
+| field | type | |
+|---|---|---|
+| base | u64 | |
+| length | u32 | |
+| hash | u64 | FNV-1a of all its bytes at the end |
+| run count | u32 | 0xffffffff: too much changed (over 4096 bytes), only the hash is known |
+| runs | | each: u32 offset, u16 length, the bytes at the end |
+
+Runs ascend and do not overlap. Every byte that differs from the start is in one. A run can hold bytes that did not change: changes less than 8 bytes apart are merged. FNV-1a is `h = 0xcbf29ce484222325`, then for each byte `h = (h xor byte) * 0x100000001b3` modulo 2^64.
+
+The three regions are scratch (0x400000, 0x100000 bytes), the top of the stack (0x7f0000, 0x10000 bytes) and the blob (0x1000200, its length). **A write anywhere else is not recorded**: below 0x7f0000 or from 0x800000 up in the stack mapping, or in the code mapping outside the blob. A model that writes there has nothing to be compared with.
+
+### The flags mask
+
+The low half has the RFLAGS bits the generator says are defined at the end: CF 0x1, PF 0x4, AF 0x10, ZF 0x40, SF 0x80, DF 0x400, OF 0x800. A bit it leaves out is one that the SDM or the APM leaves undefined after the snippet, or that the two processors set differently. The recorded RFLAGS has the bit all the same; it is what this processor did, not architecture. The mask is for the end of the whole case; it says nothing about the flags between its instructions. It is a claim by the generator, not a measurement, and in places it is wider or narrower than the manuals (plan 52 lists where).
+
+The high half has the x87 status word bits to *ignore*, shifted left by 16: the condition codes C0, C2 and C3 where the last x87 instruction leaves them undefined.
+
+### What to be careful with
+
+- In 32-bit code r8 to r15 and the upper halves of the other registers are not architectural. The files have what the processor kept there: zero above a 32-bit result, and otherwise the starting value.
+- The file does not name the processor it was recorded on; `hack/hwcorpus/provenance.json` does, for each file. All are Intel Xeons. Where Intel and AMD are known to differ the case was left out or the flag masked.
+- The recorder drops what is not a function of the starting state (the time stamp counter, `cpuid`) and what the vendors approximate differently.
+
+## Opcode maps (`opcodes_<space>.bin`)
+
+Which encodings raise #UD. There is no header. The file is a sequence of LEB128 numbers (7 bits a byte, low first, bit 7 set on all but the last). Each is a run: the low 2 bits are the outcome (0 is #UD, 1 exists, 2 is not to be compared: the vendors differ, or the recording host does not have the feature) and the rest the number of consecutive encodings that have it.
+
+The encodings are not listed: they are enumerated in the order below, the outermost loop first. `opcode_space.py` and `opcode_map.rs` are two implementations.
+
+`legacy64` and `legacy32`: prefix in (none, 66, f3, f2, 66 f3, 66 f2, f0); REX.W in (0, 1), only 0 in 32-bit code; map in (one-byte, 0F, 0F38, 0F3A); opcode 0 to 255; ModRM.reg 0 to 7; then the memory form, then the register form with rm 2, or with each rm from 0 to 7 for the opcodes that the whole ModRM byte selects (d8 to df, c6, c7, 0f01, 0fae, 0f1e, 0fc7). Skipped: the prefixes 26 2e 36 3e 64 to 67 f0 f2 f3 and 0f, 62, c4 and c5 in the one-byte map, and in 64-bit code 40 to 4f and d5; 0f38, 0f3a, 0f05 and 0f34 in the 0F map; the register forms of 0f01 with ModRM c0 to c7, cc to cf, d4 and d9.
+
+`vex64` and `vex32`: map 1 to 3; opcode; pp 0 to 3; W 0, 1; L 0, 1; register form, memory form; register vvvv 0, 5; ModRM.reg 0 to 7. The prefix is C4 with R and X clear.
+
+`evex64` and `evex32`: map 1, 2, 3, 5, 6; opcode; pp; W; L'L 0 to 3; register form, memory form; EVEX.b 0, 1; register vvvv 0, 5; ModRM.reg 0 to 7 for the groups (map 1 71 to 73, map 2 c6 and c7) and 1 for the rest; mask 0, 1; z 0, 1.
+
+The operand is register 2 (or the rm above), or `[r15 + 0x40]`, which is `[edi + 0x40]` in 32-bit code; the instructions with a vector index use xmm4 as the index. REX, where W or r15 needs it, is after the prefix. Twelve bytes of f4 follow the ModRM and displacement, and supply any immediate.
+
+## Single-step traces
+
+To be written with the format (plan 52, "Transitions").
+
+## Tables
+
+To be written with the format (plan 52, "Tables").
+
+## Decode maps
+
+To be written with the format (plan 52, "Decoding").
+
+## Footprints
+
+To be written with the format (plan 52, "Footprints, alignment checks and fault priority").
+
+## Litmus tests
+
+To be written with the format (plan 52, "Memory ordering and self-modifying code").

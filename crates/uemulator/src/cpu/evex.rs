@@ -652,8 +652,10 @@ impl Cpu {
     }
 
     /// Writes `bytes` of `v` to `address`, only the elements whose mask bit is set. Every page
-    /// involved is probed first, so a fault leaves memory untouched. There is no alignment check: a
-    /// caller whose operand has one makes it.
+    /// involved is probed first, so a fault leaves memory untouched. A lane written whole goes in
+    /// one piece: an aligned `vmovdqa64 [m], xmm` is a single access (SDM vol. 3, 9.1.1; APM
+    /// vol. 2, 7.3.2), and element by element another vCPU saw half of it. There is
+    /// no alignment check: a caller whose operand has one makes it.
     pub(in crate::cpu) fn store_vector(
         &mut self,
         address: u64,
@@ -668,11 +670,22 @@ impl Cpu {
                 self.probe(at, element_bytes as u64, mem::AccessKind::Write)?;
             }
         }
+        let per_lane = LANE_BYTES / element_bytes;
+        let whole_lane = (1u64 << per_lane) - 1;
         self.unchecked_alignment(|cpu| {
-            for k in 0..bytes / element_bytes {
-                if mask >> k & 1 == 1 {
-                    let at = address.wrapping_add((k * element_bytes) as u64);
-                    cpu.write(at, element_bytes as u8, element(v, element_bytes, k))?;
+            for first in (0..bytes / element_bytes).step_by(per_lane) {
+                let at = address.wrapping_add((first * element_bytes) as u64);
+                if first + per_lane <= bytes / element_bytes
+                    && mask >> first & whole_lane == whole_lane
+                {
+                    cpu.write128(at, v[first / per_lane])?;
+                    continue;
+                }
+                for k in first..(first + per_lane).min(bytes / element_bytes) {
+                    if mask >> k & 1 == 1 {
+                        let at = address.wrapping_add((k * element_bytes) as u64);
+                        cpu.write(at, element_bytes as u8, element(v, element_bytes, k))?;
+                    }
                 }
             }
             Ok(())

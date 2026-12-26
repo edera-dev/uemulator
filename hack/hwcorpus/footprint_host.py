@@ -12,7 +12,9 @@ import struct
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
-from hwcorpus import BUILD, HERE, SCRATCH
+import provenance
+from hwcorpus import BUILD, HERE, MODE_USER64, OUT, SCRATCH
+from opcode_space import INVALID_OPCODE, probe
 
 WINDOW = SCRATCH + 0x40000
 PAGE = 0x1000
@@ -43,35 +45,16 @@ RECORDERS = 4
 MAGIC = b"HWF1"
 
 
-# The processor the committed files were recorded on. Another lacks some of the forms, has its own
-# xsave layout, and answers differently where the manuals leave the choice open.
-RECORDED_ON = {"cpu family": "6", "model": "207", "stepping": "2"}
-
-
-def cpuinfo():
-    with open("/proc/cpuinfo") as f:
-        lines = f.read().split("\n\n")[0].splitlines()
-    return dict((part.strip() for part in line.split(":", 1)) for line in lines if ":" in line)
-
-
 def supported(forms):
     """The forms without those naming an instruction this processor lacks, which would record a #UD
     that says nothing about it. The surveyed opcode space has only what the processor has."""
-    flags = cpuinfo()["flags"].split()
+    movdir64b = bytes((0x66, 0x0F, 0x38, 0xF8))
     forms = list(forms)
-    kept = [form for form in forms
-            if not form.source.startswith("movdir64b") or "movdir64b" in flags]
-    if len(kept) != len(forms):
-        print(f"skipped {len(forms) - len(kept)} forms this processor does not have")
-    return kept
-
-
-def check_host(path, committed):
-    """Refuses to replace a committed file with another processor's answers."""
-    here = cpuinfo()
-    if os.path.realpath(path) == os.path.realpath(committed) and \
-            any(here[key] != value for key, value in RECORDED_ON.items()):
-        raise SystemExit(f"{committed} was recorded on {RECORDED_ON}; give --out another path")
+    needing = [form for form in forms if form.code.startswith(movdir64b)]
+    if needing and probe([movdir64b + b"\x03"], MODE_USER64)[0][1] == INVALID_OPCODE:
+        print(f"skipped {len(needing)} forms this processor does not have")
+        return [form for form in forms if form not in needing]
+    return forms
 
 
 class Sweep:
@@ -365,6 +348,8 @@ def write_file(path, base, groups):
     data = MAGIC + number(len(reasons)) + b"".join(text(reason) for reason in reasons)
     data += pack_overrides(sorted(base.items()))
     data += sweeps.packed() + outcomes.packed() + profiles.packed() + written.packed() + body
+    if os.path.dirname(os.path.abspath(path)) == os.path.join(OUT, "data"):
+        provenance.claim([os.path.basename(path)])
     with open(path, "wb") as f:
         f.write(data)
     print(f"{path}: {sum(len(forms) for _name, forms in groups)} forms, {len(profiles.index)} "

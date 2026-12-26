@@ -17,7 +17,7 @@ from hwcorpus import (Case, MODE_COMPAT32, MODE_USER64, OUT, OVERRIDE_MODE, OVER
                       assemble)
 from footprint_host import (BOUNDARY, FILL_PATTERN, FILL_ZERO, IGNORE_ALL, IGNORE_CR2, IGNORE_STATE,
                             IGNORE_WRITTEN, NONE, NO_SLIDE, OTHER, OVERRIDE_K0, OVERRIDE_VECTOR,
-                            READ, STACK, WRITE, Form, Sweep, check_host, record, read_file,
+                            READ, STACK, WRITE, Form, Sweep, record, read_file,
                             record_written, show, supported, write_file)
 from opcode_space import (FILL, INVALID_OPCODE, MAP_0F38, MAP_1BYTE, MAP_BYTES,
                           VSIB_OPCODES, Disassembler, evex_prefix, evex_space, exists,
@@ -592,12 +592,9 @@ def groups(only):
     return [(name, forms()) for name, forms in spaces if only.match(name)]
 
 
-COMMITTED = os.path.join(OUT, "data", "footprint.bin")
-
-
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", default=COMMITTED)
+    parser.add_argument("--out", default=os.path.join(OUT, "data", "footprint.bin"))
     parser.add_argument("--groups", default="", help="regular expression over the groups")
     parser.add_argument("--only", default="", help="regular expression over mnemonics")
     parser.add_argument("--print", action="store_true")
@@ -610,7 +607,6 @@ def main():
             for form in forms:
                 print(table_line(name, form))
         return
-    check_host(options.out, COMMITTED)
     only = re.compile(options.only)
     made = []
     for name, forms in groups(re.compile(options.groups)):

@@ -1,0 +1,12 @@
+name = "hwcorpus"
+defaultTargets = ["HwCorpus", "X86", "hwcorpus"]
+
+[[lean_lib]]
+name = "HwCorpus"
+
+[[lean_lib]]
+name = "X86"
+
+[[lean_exe]]
+name = "hwcorpus"
+root = "Main"
