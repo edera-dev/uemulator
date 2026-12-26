@@ -15,6 +15,8 @@ use super::{
 };
 use crate::jit::a64::Asm;
 use crate::jit::host_mmu::BIAS_GUARD;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// What is known of a register.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -474,9 +476,12 @@ fn call(target: u64, addrs: &Addrs, state: &mut State) {
     let leaves = [addrs.record_carry, addrs.record_eflags];
     let is_thunk = thunks.any(|thunk| thunk.address() == target);
     if !leaves.iter().any(|leaf| leaf.address() == target) {
-        // The argument and scratch registers. A thunk keeps some, which nothing here relies on.
+        // The argument and scratch registers, but for those `arch_a64::thunk` keeps.
+        const KEPT_BY_THUNKS: [usize; 5] = [0, 1, 2, 6, 7];
         for register in 0..8 {
-            state[register] = ANY;
+            if !(is_thunk && KEPT_BY_THUNKS.contains(&register)) {
+                state[register] = ANY;
+            }
         }
         if !is_thunk && target != addrs.arm_float.address() {
             // The interpreter may have changed any guest register.
@@ -492,12 +497,36 @@ fn call(target: u64, addrs: &Addrs, state: &mut State) {
 
 /// Panics, saying why, unless the direct block `block`, compiled for `address`, keeps the rule.
 pub(in crate::jit) fn check(block: &CompiledBlock, address: u64, addrs: &Addrs) {
+    // Many tests compile the same code for each of thousands of operands.
+    static SEEN: OnceLock<Mutex<HashSet<Vec<u8>>>> = OnceLock::new();
+    const ENOUGH: usize = 4096;
+    let mut key = block.code[..4 * block.instruction_words].to_vec();
+    for site in &block.fault_sites {
+        for field in [site.start, site.end, site.recovery] {
+            key.extend(field.to_le_bytes());
+        }
+    }
+    // Which stub a `bl` goes to depends on how far the prologue is.
+    key.extend(addrs.exit_ok.wrapping_sub(address).to_le_bytes());
+    let seen = || {
+        let seen = SEEN.get_or_init(Default::default).lock();
+        seen.unwrap_or_else(PoisonError::into_inner)
+    };
+    // Where a link goes is not in the code.
+    let has_loop = (block.links.iter()).any(|link| matches!(link.entry, LinkEntry::Loop(_)));
+    if !has_loop && seen().contains(&key) {
+        return;
+    }
     if let Err(reason) = verdict(block, address, addrs) {
         let mut listing = String::new();
         for (at, word) in words(block).iter().enumerate() {
             listing.push_str(&format!("{:#06x} {word:08x}\n", 4 * at));
         }
         panic!("{reason}\nfault sites: {:x?}\n{listing}", block.fault_sites);
+    }
+    let mut seen = seen();
+    if seen.len() < ENOUGH {
+        seen.insert(key);
     }
 }
 

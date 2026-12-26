@@ -65,7 +65,7 @@ pub(super) fn meet_checked_bases(ours: CheckedBases, others: CheckedBases) -> Ch
 }
 
 /// `Assumptions::checked_bases` when rsp is known to be a multiple of 8 besides.
-const RSP_ALIGNED: u32 = 1 << PAGE;
+const RSP_ALIGNED: u32 = 1 << (PAGE + 1);
 
 /// Words of the block's code whose guest accesses go on at `recovery` when they fault.
 pub(super) struct FaultRange {
@@ -215,10 +215,10 @@ impl Gen<'_> {
 
     /// The bases that code at the end of the instruction relies on, for `check_bases_again`.
     pub(super) fn assumed_bases(&self) -> u32 {
-        let checked = self.checked_bases[..GUEST_REGISTERS].iter().enumerate();
+        let checked = self.checked_bases.iter().enumerate();
         let mask = checked
             .filter(|(_, base)| base.is_some())
-            .map(|(register, _)| 1 << register)
+            .map(|(base, _)| 1 << base)
             .sum::<u32>();
         let aligned = self.checked_bases[RSP as usize].is_some_and(|rsp| rsp.slot_aligned);
         mask | if aligned { RSP_ALIGNED } else { 0 }
@@ -229,8 +229,9 @@ impl Gen<'_> {
     /// generated code would have, so they are; the security rule does not take its word for it.
     /// Leaves NZCV alone; clobbers `SCRATCH_A`.
     pub(super) fn check_bases_again(&mut self, assumed: u32, leave: Label) {
-        for (register, &host) in PINNED_HOSTS.iter().enumerate() {
-            if assumed >> register & 1 != 0 {
+        // `PAGE_BASE` too: this may be the way from a branch in front of its check.
+        for (base, &host) in PINNED_HOSTS.iter().chain(&[PAGE_BASE]).enumerate() {
+            if assumed >> base & 1 != 0 {
                 self.asm.branch_if_bit_set(host, UPPER_HALF_BIT, leave);
             }
         }
