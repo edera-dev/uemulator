@@ -518,10 +518,20 @@ impl SmpRun {
 /// `ExitReason::Stopped`).
 const SMP_WATCHDOG: Duration = Duration::from_secs(30);
 
+/// How many times fewer rounds the tests that repeat something thousands of times are to run:
+/// `UEMULATOR_TEST_FEWER_ROUNDS=N`, for a VM whose exits are emulated, where a round that takes
+/// one costs a thousand times what it does elsewhere.
+pub(crate) fn fewer_rounds() -> u64 {
+    std::env::var("UEMULATOR_TEST_FEWER_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1)
+}
+
 /// `SMP_WATCHDOG`, or much longer where each exit of a VM may itself be emulated
 /// (`hack/host-mmu/kvm-rig.sh`).
 fn smp_watchdog() -> Duration {
-    const NESTED_SLOWDOWN: u32 = 40;
+    const NESTED_SLOWDOWN: u32 = 10;
     match test_host_mmu_mode() {
         HostMmuMode::On => SMP_WATCHDOG * NESTED_SLOWDOWN,
         _ => SMP_WATCHDOG,

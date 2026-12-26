@@ -2332,7 +2332,8 @@ const ENDLESS_LOOPS: [&[u8]; 3] = [
 fn an_endless_loop_comes_back_to_the_run_loop_every_event_interval() {
     /// More than any block above has.
     const BLOCK_REST: u64 = 8;
-    const STOP_AFTER: std::time::Duration = std::time::Duration::from_millis(20);
+    // Long enough for every block to be linked to the next, and for the VM to be made.
+    let stop_after = std::time::Duration::from_millis(20) * crate::testkit::fewer_rounds() as u32;
     for code in ENDLESS_LOOPS {
         let mut h = Harness::new(code);
         if !h.enable_jit() {
@@ -2341,7 +2342,7 @@ fn an_endless_loop_comes_back_to_the_run_loop_every_event_interval() {
         h.cpu.next_event = 0;
         let stop = h.cpu.stop.clone();
         let asker = std::thread::spawn(move || {
-            std::thread::sleep(STOP_AFTER);
+            std::thread::sleep(stop_after);
             stop.store(true, Ordering::SeqCst);
         });
         let mut longest = 0;
