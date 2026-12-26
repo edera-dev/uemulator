@@ -101,7 +101,7 @@ const _: () = assert!(RETURN_RING_ENTRIES.is_power_of_two());
 /// continues for it (`Gen::return_landing`).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct ReturnEntry {
+pub(crate) struct ReturnEntry {
     rip: u64,
     landing: u64,
 }
