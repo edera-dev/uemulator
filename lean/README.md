@@ -3,7 +3,7 @@
 Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 
 - `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed.
-- `X86` is a small executable model of the general-register instructions in 64-bit and in 32-bit user code. `Alu` has the arithmetic as functions of bit vectors, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
+- `X86` is a small executable model of the general-register instructions and the vector integer, logic and shuffle instructions of SSE2 to AVX2, in 64-bit and in 32-bit user code. `Alu` and `Vector` have the arithmetic as functions of bit vectors, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
 - `X86/Proofs` has theorems about the model, for all inputs.
 
 `hwcorpus`, the program, runs the model on every recorded case and compares everything the processor left behind.
@@ -15,7 +15,7 @@ Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 
 `check` exits with 1 if a case fails or a record contradicts its seed. A case is one of:
 
-- **passed**: the same end (exception, error code, CR2, rip), general registers, flags and memory, and no change to state the model does not have.
+- **passed**: the same end (exception, error code, CR2, rip), general and vector registers, flags and memory, and no change to state the model does not have.
 - **failed**: some difference, listed.
 - **unspecified**: the run came to something the manuals leave open, such as an undefined flag read by a conditional jump. Nothing is compared.
 - **not modelled**: an instruction outside the subset. The run stops there and nothing is compared.
@@ -39,6 +39,6 @@ The theorems over bit vectors are proved by `bv_decide`: a SAT solver whose cert
 
 ## Growing it
 
-`step` is generic in its memory (`class Memory`), so a proof can use a function from addresses to bytes where the program uses the recorder's process. An instruction is a constructor in `Insn`, a line in `Decode`, a function in `Alu` if it computes something new, and a case in `exec`; `check` then says at once what the silicon thinks of it. The next gaps in the corpus's own terms are in the "why cases were not checked" list it prints.
+`step` is generic in its memory (`class Memory`), so a proof can use a function from addresses to bytes where the program uses the recorder's process. An instruction is a constructor in `Insn`, a line in `Decode`, a function in `Alu` or `Vector` if it computes something new, and a case in `exec`; `check` then says at once what the silicon thinks of it. The next gaps in the corpus's own terms are in the "why cases were not checked" list it prints.
 
-What it does not have: vector, x87 and segment state, BCD, far transfers, system instructions, I/O, alignment checks, debug traps, an FS base, more than one processor.
+What it does not have: floating-point arithmetic and MXCSR, EVEX and the opmasks, gathers, MMX, x87 and segment state, far transfers, system instructions, I/O, alignment checks, debug traps, an FS base, more than one processor.

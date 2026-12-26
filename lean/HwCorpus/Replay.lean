@@ -18,6 +18,8 @@ structure ProcessMemory where
   written : Std.TreeMap Nat UInt8 compare := {}
   /-- Whether any of it is code, so that fetching rarely has to look. -/
   codeWritten : Bool := false
+  /-- Where the code is mapped a second time, or 0. -/
+  codeAlias : Nat := 0
 
 namespace ProcessMemory
 
@@ -27,6 +29,12 @@ def codeStart : Nat := 0x1000000
 def codeEnd : Nat := 0x1200000
 
 @[inline] def inside (a start stop : Nat) : Bool := start ≤ a && a < stop
+
+/-- The address of the same byte in the first mapping of the code. -/
+def resolve (m : ProcessMemory) (a : Nat) : Nat :=
+  if m.codeAlias ≠ 0 && inside a m.codeAlias (m.codeAlias + (codeEnd - codeStart)) then
+    a - m.codeAlias + codeStart
+  else a
 
 /-- What a byte held when the case started. -/
 def original (m : ProcessMemory) (a : Nat) : UInt8 :=
@@ -47,11 +55,12 @@ def permission (a : Nat) (access : Access) : Permission :=
   else .notPresent
 
 instance : Memory ProcessMemory where
-  permission _ a access := permission a.toNat access
-  read m a := (m.byte a.toNat).toBitVec
+  permission m a access := permission (m.resolve a.toNat) access
+  read m a := (m.byte (m.resolve a.toNat)).toBitVec
   write m a value :=
-    { m with written := m.written.insert a.toNat ⟨value⟩
-             codeWritten := m.codeWritten || a.toNat ≥ codeStart }
+    let a := m.resolve a.toNat
+    { m with written := m.written.insert a ⟨value⟩
+             codeWritten := m.codeWritten || a ≥ codeStart }
 
 end ProcessMemory
 
@@ -61,14 +70,20 @@ def statusFlags : List (String × Nat × (Flags → Flag)) :=
    ("SF", 7, Flags.sf), ("OF", 11, Flags.of)]
 def directionBit : Nat := 10
 
+/-- The 64 bytes at `offset`. -/
+def vectorAt (bytes : ByteArray) (offset : Nat) : BitVec 512 :=
+  BitVec.ofNat 512 <| Nat.fold 64 (fun i _ n => n * 256 + (bytes.get! (offset + 63 - i)).toNat) 0
+
 def initialState (initial : Initial) (blob : ByteArray) (entry : Nat) : State ProcessMemory :=
   let bit (i : Nat) : Flag := some (initial.rflags >>> i.toUInt64 &&& 1 = 1)
   { gpr := Vector.ofFn fun i => (initial.gpr[i.toNat]!).toBitVec
+    vec := Vector.ofFn fun i => vectorAt initial.zmm (64 * i.toNat)
     rip := BitVec.ofNat 64 (codeBase + entry)
     flags := { cf := bit 0, pf := bit 2, af := bit 4, zf := bit 6, sf := bit 7, of := bit 11
                df := false }
     mode := match initial.mode with | .long64 => .long64 | .compat32 => .compat32
-    mem := { scratch := initial.scratch, code := blob } }
+    mem := { scratch := initial.scratch, code := blob
+             codeAlias := (initial.codeAlias.getD 0).toNat } }
 
 inductive Verdict where
   | passed
@@ -163,7 +178,8 @@ def compare (case : Case) (initial : Initial) (e : Exception) (s : State Process
   for i in [0:16] do
     let want := (x.gpr[i]!).getD initial.gpr[i]!
     let have' := s.reg (Fin.ofNat 16 i)
-    if want.toNat ≠ have'.toNat then
+    let bits := (initial.comparedBits i).toNat
+    if want.toNat &&& bits ≠ have'.toNat &&& bits then
       found := found.push s!"register {i}: hardware {hex want.toNat}, model {hex have'.toNat}"
   let mut disputed := #[]
   let mut extra := #[]
@@ -178,8 +194,15 @@ def compare (case : Case) (initial : Initial) (e : Exception) (s : State Process
     | none => if compared then disputed := disputed.push name
   if s.flags.df ≠ x.rflags.toNat.testBit directionBit then found := found.push "DF"
   -- The model has none of this state, so an instruction it knows must not have changed it.
-  if x.mxcsr ≠ initial.mxcsr || x.x87.isSome || x.zmm.any Option.isSome || x.opmask.any Option.isSome
-  then found := found.push "vector, x87 or MXCSR state changed"
+  if x.mxcsr ≠ initial.mxcsr || x.x87.isSome || x.opmask.any Option.isSome
+  then found := found.push "opmask, x87 or MXCSR state changed"
+  for i in [0:zmmCount] do
+    let want := match x.zmm[i]! with
+      | some bytes => vectorAt bytes 0
+      | none => vectorAt initial.zmm (64 * i)
+    let have' := s.vec[Fin.ofNat 32 i]
+    if want ≠ have' then
+      found := found.push s!"zmm{i}: hardware {hex want.toNat}, model {hex have'.toNat}"
   found := found ++ memoryDifferences s.mem x.regions
   return (found, disputed, extra)
 

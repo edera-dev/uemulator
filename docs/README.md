@@ -68,7 +68,7 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 ## Testing
 
 - [08-testing.md](plans/08-testing.md): unit, instruction and differential (JIT against interpreter) tests.
-- [37-hardware-corpus.md](plans/37-hardware-corpus.md): 44,361 instruction and compiled-program cases recorded on real hardware, every encoding among them, and replayed on the interpreter and the JIT, with the emulator bugs they found (implemented).
+- [37-hardware-corpus.md](plans/37-hardware-corpus.md): 47,812 instruction and compiled-program cases recorded on real hardware, every encoding among them, and replayed on the interpreter and the JIT, with the emulator bugs they found (implemented).
 - [spec/hardware-corpus-format.md](spec/hardware-corpus-format.md): the corpus's file formats, the starting state and the environment a case ran in, enough to use the data without the emulator; `lean/` has a reader and a small model that do.
 - [38-qemu-fork-lessons.md](plans/38-qemu-fork-lessons.md): lessons from the QEMU TCG fork in `../ext/qemu-workspace`, triaged against this JIT: ported, already here, measured and deferred, or not applicable, with the fork's numbers and the hazards checked.
 - [39-vector-jit.md](plans/39-vector-jit.md): vector instructions on the host's vector unit on every backend: the lane engine, host-exact floating point and its domain, AES/CLMUL, the vector register cache, benchmarks, what was measured and dropped, what is open.

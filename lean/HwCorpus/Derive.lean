@@ -43,6 +43,13 @@ structure Initial where
   mode : Mode
   /-- Whether the case has a mode override. Without one it still ran in ring 3 when recorded. -/
   hasMode : Bool
+  /-- A general register some of whose bits the manuals leave undefined, and those bits. -/
+  undefinedRegister : Option UInt64 := none
+  undefinedBits : UInt64 := 0
+  /-- A bit per general register that another processor may answer differently. -/
+  processorRegisters : UInt64 := 0
+  /-- Where the code is mapped a second time. -/
+  codeAlias : Option UInt64 := none
 
 @[inline] def pushU64 (bytes : ByteArray) (v : UInt64) : ByteArray :=
   bytes.push v.toUInt8 |>.push (v >>> 8).toUInt8 |>.push (v >>> 16).toUInt8
@@ -91,6 +98,10 @@ def Initial.derive (seed : UInt64) (overrides : Array Override := #[]) : Except 
         | 1 => result := { result with hasMode := true }
         | 2 => result := { result with hasMode := true, mode := .compat32 }
         | _ => throw s!"unknown mode {value}"
+      | 40 => result := { result with undefinedRegister := some value }
+      | 41 => result := { result with undefinedBits := value }
+      | 42 => result := { result with processorRegisters := value }
+      | 60 => result := { result with codeAlias := some value }
       | _ => throw s!"unknown override {register}"
   return result
 
@@ -98,5 +109,11 @@ def Initial.derive (seed : UInt64) (overrides : Array Override := #[]) : Except 
 def pinnedScratchHash : UInt64 := 0x3c68c24cc3ccbf68
 
 def deriveHash : Except String UInt64 := do return fnv (← Initial.derive 1).scratch
+
+/-- The bits of general register `i` at the end of a case that say something of any processor. -/
+def Initial.comparedBits (initial : Initial) (i : Nat) : UInt64 :=
+  if initial.processorRegisters >>> i.toUInt64 &&& 1 = 1 then 0
+  else if initial.undefinedRegister = some i.toUInt64 then ~~~initial.undefinedBits
+  else 0xffffffffffffffff
 
 end HwCorpus
