@@ -16,7 +16,9 @@ mod kvm;
 mod monitor;
 mod policy;
 mod tables;
-#[cfg(windows)]
+// Its tests run against a fake hypervisor, on any host.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod whp;
 
 #[cfg(target_os = "macos")]
@@ -26,16 +28,38 @@ use kvm as platform;
 #[cfg(windows)]
 use whp as platform;
 
-pub(crate) use monitor::VcpuState;
+pub(crate) use monitor::{VcpuState, emit_call};
 pub(crate) use policy::Policy;
 pub(crate) use tables::Tables;
 
-/// ORed into a host address for the address it has inside the VM: the upper half of the 48-bit
-/// canonical space. x86-64 user addresses are below 2^47, arm64 ones below 2^48.
+/// What `biased` flips in a host address: every bit above the canonical half's own, and on arm64
+/// one more. **Apply it with exclusive or, never or**, and take it off the same way.
+///
+/// The arm64 upper half has 48 bits, and so do Linux's user addresses there: the kernel puts the
+/// stack and every `mmap` within some 2 GiB of 2^48 by default, so setting the high bits would
+/// leave the library's memory where `BIAS_GUARD` allows none. Flipping bits 46 and 47 as well
+/// puts the ends of the biased half at the host addresses 3 << 46 (the first) and 1 << 46 (the
+/// last), where no operating system places anything. User addresses on x86-64 have 47 bits and
+/// stay further from their end, except without address space randomization (under a debugger):
+/// memory in the guard is then refused.
 #[cfg(target_arch = "x86_64")]
 pub(crate) const HOST_BIAS: u64 = 0xffff_8000_0000_0000;
 #[cfg(target_arch = "aarch64")]
-pub(crate) const HOST_BIAS: u64 = 0xffff_0000_0000_0000;
+pub(crate) const HOST_BIAS: u64 = 0xffff_c000_0000_0000;
+
+/// The address the library's memory at `host` has inside the VM.
+pub(crate) const fn biased(host: u64) -> u64 {
+    host ^ HOST_BIAS
+}
+
+/// The host address of a biased one; any other value (bit 63 clear) is returned as it is.
+pub(crate) const fn unbiased(address: u64) -> u64 {
+    if address >> 63 != 0 {
+        address ^ HOST_BIAS
+    } else {
+        address
+    }
+}
 
 /// Nothing is mapped this close to either end of the biased half, so an address whose base has
 /// bit 63 clear cannot reach a mapping through a 32-bit displacement.
@@ -48,7 +72,7 @@ pub(crate) const GUEST_LINEAR_LIMIT: u64 = 1 << 47;
 #[derive(Debug)]
 pub(crate) struct Unavailable(pub String);
 
-/// Host memory the VM sees. Its address in the VM is `host | HOST_BIAS` unless it is guest RAM
+/// Host memory the VM sees. Its address in the VM is `biased(host)` unless it is guest RAM
 /// mapped only for the guest's half (`biased` false).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Region {
@@ -66,6 +90,10 @@ pub(crate) struct Region {
 pub(crate) trait Platform: Sized {
     /// Alignment of the regions `map` takes, a multiple of the host's page size.
     const MAP_GRANULE: u64;
+
+    /// How the monitor rings on this platform.
+    #[cfg(target_arch = "aarch64")]
+    const DOORBELL: monitor::Doorbell;
 
     /// Whether the hypervisor is there and usable by this process, and the bits of physical
     /// address its VMs have. Asked before anything is built.

@@ -12,7 +12,7 @@
 //!
 //! Host memory: WHP takes any committed pages of the process, touched or not, and finds a page
 //! that is not there yet itself; `Partition::provide` is for the versions that hand such an
-//! access back. Reserved pages that were never committed do not work on arm64 (OpenVMM's
+//! access back. Pages that are reserved but not committed do not work on arm64 (OpenVMM's
 //! `supports_memory_fault_resolution`). The library has none: guest RAM and the block validity
 //! table are `alloc_zeroed`, which is `VirtualAlloc(MEM_COMMIT)` underneath, and so is the code
 //! buffer.
@@ -27,9 +27,6 @@ mod x64;
 use a64 as arch;
 #[cfg(target_arch = "x86_64")]
 use x64 as arch;
-
-#[cfg(target_arch = "aarch64")]
-pub(crate) use a64::DOORBELL;
 
 use alloc::format;
 use alloc::string::String;
@@ -350,6 +347,9 @@ impl Platform {
 
 impl super::Platform for Platform {
     const MAP_GRANULE: u64 = PAGE_SIZE;
+
+    #[cfg(target_arch = "aarch64")]
+    const DOORBELL: super::monitor::Doorbell = a64::DOORBELL;
 
     fn physical_bits() -> Result<u32, Unavailable> {
         let api = Api::load()?;

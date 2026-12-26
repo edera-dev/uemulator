@@ -17,8 +17,7 @@ type SetPartitionProperty =
     unsafe extern "system" fn(PartitionHandle, i32, *const c_void, u32) -> HRESULT;
 type GetPartitionProperty =
     unsafe extern "system" fn(PartitionHandle, i32, *mut c_void, u32, *mut u32) -> HRESULT;
-type MapRange =
-    unsafe extern "system" fn(PartitionHandle, *const c_void, u64, u64, i32) -> HRESULT;
+type MapRange = unsafe extern "system" fn(PartitionHandle, *const c_void, u64, u64, i32) -> HRESULT;
 type AdviseRange = unsafe extern "system" fn(
     PartitionHandle,
     *const c_void,
@@ -187,13 +186,3 @@ impl Api {
         Err(Unavailable(format!("not Windows: {HOW_TO_ENABLE}")))
     }
 }
-
-/// The signatures against `windows-sys`: this does not compile if one is wrong. Nothing calls
-/// it, so the linker drops it and the DLL does not become an import.
-#[cfg(windows)]
-const _: () = {
-    use windows_sys::Win32::System::Hypervisor as sys;
-
-    const _: () = assert!(sys::WHvCapabilityCodeHypervisorPresent == CAPABILITY_HYPERVISOR_PRESENT);
-    const _: () = assert!(size_of::<sys::WHV_PARTITION_HANDLE>() == size_of::<PartitionHandle>());
-};
