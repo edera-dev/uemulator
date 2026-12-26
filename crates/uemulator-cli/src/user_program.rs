@@ -32,7 +32,7 @@ pub struct ProgramArgs {
         trailing_var_arg = true,
         allow_hyphen_values = true
     )]
-    command: Vec<String>,
+    pub(crate) command: Vec<String>,
 }
 
 pub fn run(args: ProgramArgs) -> Result<u8, Box<dyn std::error::Error>> {

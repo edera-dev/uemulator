@@ -1621,6 +1621,15 @@ mod tests {
     }
 
     #[test]
+    fn options_after_the_program_are_the_programs() {
+        let cli = Cli::try_parse_from(["uemulator", "run", "ls", "-h", "--debug"]).unwrap();
+        let Cmd::Program(args) = cli.cmd else {
+            panic!("`run` is the program command");
+        };
+        assert_eq!(args.command, ["ls", "-h", "--debug"]);
+    }
+
+    #[test]
     fn missing_or_unknown_subcommands_are_errors() {
         assert_eq!(
             error_kind(&[]),
@@ -1634,7 +1643,7 @@ mod tests {
             error_kind(&["advanced"]),
             ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
         );
-        assert_eq!(error_kind(&["run"]), ErrorKind::InvalidSubcommand);
+        assert_eq!(error_kind(&["run"]), ErrorKind::MissingRequiredArgument);
         assert_eq!(
             error_kind(&["advanced", "run"]),
             ErrorKind::InvalidSubcommand
