@@ -32,7 +32,13 @@ same cases; only the expected records could differ, where the vendors do.
 - `runner.c`, `enter.S`: run a case natively and print its record. `runner --derive-hash` prints
   the hash `state_derivation_matches_the_recorder` checks, which pins the state derivation the
   Rust side duplicates.
-- `programs/kernels.c`: the freestanding C kernels.
+- `traces.py`, `trace.c`: single-step traces of the cases the other categories have, a transition
+  per instruction (`data/traces.bin`; `docs/plans/52-formal-corpus.md`). `traces.py --full programs
+  --cases 0:64` records and replays every step under `target/`, and `--show stepping/0` prints a
+  trace. Run `traces.py` after regenerating a category it takes cases from.
+- `trace_cases.py`: the categories made for it, `stepping` and `programs32`.
+- `programs/kernels.c`: the freestanding C kernels. `programs/runtime32.c` is what the compilers
+  call from 32-bit ones.
 - `known_failures.txt`: cases that fail by design, turned into `#[ignore]` tests.
 
 Run the tests with `cargo test --release -p uemulator --lib hwcorpus` (add `-- --ignored` for
