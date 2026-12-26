@@ -3,6 +3,7 @@
 //! (translated code, soft TLBs). Every test runs on the interpreter and on the JIT.
 
 use super::smp::Smp;
+use super::test_support::PageTables;
 use super::*;
 use crate::testkit::{
     Harness, RAX, RBX, RDI, SmpRun, Stop, ThreadRun, run_smp, run_smp_with, run_threads,
@@ -1653,8 +1654,8 @@ const BSP_CODE_PAGE: u64 = crate::testkit::CODE_BASE & !0xfff;
 /// Replaces the bootstrap processor's page tables with 4 KiB identity mappings of what these
 /// tests use (its code and stack, the data pages from `STALE_DATA`), plus whatever `aliases`
 /// maps: `(virtual page, physical page)`. The others copy the result (`start_in_long_mode`).
-fn identity_paging(cpu: &mut Cpu, aliases: &[(u64, u64)]) {
-    use super::test_support::{PTE_PRESENT_WRITABLE_USER, PageTables};
+fn identity_paging(cpu: &mut Cpu, aliases: &[(u64, u64)]) -> PageTables {
+    use super::test_support::PTE_PRESENT_WRITABLE_USER;
     let mut tables = PageTables::new(cpu);
     let flags = PTE_PRESENT_WRITABLE_USER;
     for page in [
@@ -1671,6 +1672,7 @@ fn identity_paging(cpu: &mut Cpu, aliases: &[(u64, u64)]) {
     for &(virtual_page, physical) in aliases {
         tables.map_4k(cpu, virtual_page, physical, flags);
     }
+    tables
 }
 
 // The stale-translation worker (`STALE_WORKER`) with the site's address in rdi instead of a
@@ -2434,4 +2436,88 @@ fn a_reset_by_one_vcpu_ends_another_that_never_leaves_its_linked_blocks() {
             assert!(matches!(run.exit, ExitReason::Reset), "{:?}", run.exit);
         }
     });
+}
+
+const REMAP_ROUNDS: u32 = 300;
+/// The round the first vCPU has remapped the page for, the one the other has loaded in, and how
+/// many loads found the wrong page.
+const REMAP_NOTES: u64 = STALE_DATA;
+const REMAP_FAILURES: u64 = REMAP_NOTES + 16;
+/// Holds 0 in its first dword, and the page after it 1.
+const REMAP_PAGES: u64 = STALE_DATA + 0x4000;
+// xor ebx, ebx
+// next: inc ebx; mov rax, r8; test bl, 1; cmovnz rax, r9; mov [rdi], rax
+//   mov rax, rsi; xor ecx, ecx; xor edx, edx; invlpgb; tlbsync; mov [r10], ebx
+// wait: pause; cmp [r10 + 8], ebx; jne wait; cmp ebx, 300; jb next; cli; hlt
+const REMAPPER: [u8; 51] = [
+    0x31, 0xdb, 0xff, 0xc3, 0x4c, 0x89, 0xc0, 0xf6, 0xc3, 0x01, 0x49, 0x0f, 0x45, 0xc1, 0x48, 0x89,
+    0x07, 0x48, 0x89, 0xf0, 0x31, 0xc9, 0x31, 0xd2, 0x0f, 0x01, 0xfe, 0x0f, 0x01, 0xff, 0x41, 0x89,
+    0x1a, 0xf3, 0x90, 0x41, 0x39, 0x5a, 0x08, 0x75, 0xf8, 0x81, 0xfb, 0x2c, 0x01, 0x00, 0x00, 0x72,
+    0xd1, 0xfa, 0xf4,
+];
+// xor ebx, ebx
+// work: mov eax, [r10]; cmp eax, ebx; je work; mov ebx, eax; mov ecx, [rsi]; and eax, 1
+//   cmp ecx, eax; je ok; inc dword [r10 + 16]
+// ok: mov [r10 + 8], ebx; cmp ebx, 300; jb work; cli; hlt
+const REMAP_READER: [u8; 38] = [
+    0x31, 0xdb, 0x41, 0x8b, 0x02, 0x39, 0xd8, 0x74, 0xf9, 0x89, 0xc3, 0x8b, 0x0e, 0x83, 0xe0, 0x01,
+    0x39, 0xc1, 0x74, 0x04, 0x41, 0xff, 0x42, 0x10, 0x41, 0x89, 0x5a, 0x08, 0x81, 0xfb, 0x2c, 0x01,
+    0x00, 0x00, 0x72, 0xde, 0xfa, 0xf4,
+];
+
+/// Remaps a page another vCPU keeps loading from, with INVLPGB between the change and the news of
+/// it: no load after the news may reach the old page.
+fn a_remapped_page_is_not_loaded_from_again(jit: bool, setup: impl FnOnce(&mut Cpu)) {
+    use super::test_support::PTE_PRESENT_WRITABLE_USER;
+    use crate::testkit::{R8, R9, R10, RSI};
+    const VA_VALID: u64 = 1;
+    let run = run_threads_with(
+        &REMAPPER,
+        2,
+        jit,
+        |cpu| {
+            place(cpu, STALE_WORKER_CODE, &REMAP_READER);
+            place(cpu, REMAP_PAGES + 0x1000, &[1]);
+            let mut tables = identity_paging(cpu, &[(ALIAS_ONE, REMAP_PAGES)]);
+            let leaf = tables.entry_address(cpu, ALIAS_ONE, 0);
+            let flags = PTE_PRESENT_WRITABLE_USER;
+            tables.map_4k(cpu, ALIAS_TWO, leaf & !0xfff, flags);
+            cpu.gpr[RDI] = ALIAS_TWO | leaf & 0xfff;
+            cpu.gpr[R8] = REMAP_PAGES | flags;
+            cpu.gpr[R9] = (REMAP_PAGES + 0x1000) | flags;
+            cpu.gpr[RSI] = ALIAS_ONE | VA_VALID;
+            cpu.gpr[R10] = REMAP_NOTES;
+            setup(cpu);
+        },
+        |cpus| {
+            let (bsp, others) = cpus.split_first_mut().unwrap();
+            let stack = STALE_WORKER_STACKS + STALE_WORKER_STACK_BYTES;
+            start_in_long_mode(&mut others[0], bsp, STALE_WORKER_CODE, stack);
+            others[0].gpr[RSI] = ALIAS_ONE;
+            others[0].gpr[R10] = REMAP_NOTES;
+        },
+    );
+    assert_thread_shutdown(&run);
+    assert_eq!(run.read_u32(REMAP_NOTES + 8), REMAP_ROUNDS);
+    assert_eq!(run.read_u32(REMAP_FAILURES), 0, "jit {jit}");
+}
+
+#[test]
+fn a_page_remapped_with_invlpgb_is_gone_for_the_other_vcpu() {
+    both_engines(|jit| a_remapped_page_is_not_loaded_from_again(jit, |_| {}));
+}
+
+/// Likewise with both vCPUs in VMs of their own, whose processors' TLBs hold the page too.
+#[cfg(host_mmu)]
+#[test]
+fn a_page_remapped_with_invlpgb_is_gone_from_the_other_vcpus_vm() {
+    use crate::HostMmuMode;
+    use crate::jit::host_mmu::{MachineStatus, Policy, tests::vm_or_skip};
+    if vm_or_skip().is_none() {
+        return;
+    }
+    let status = Arc::new(MachineStatus::default());
+    let policy = Policy::new(HostMmuMode::On, status.clone());
+    a_remapped_page_is_not_loaded_from_again(true, |cpu| cpu.host_mmu_policy = policy);
+    assert!(status.runs() > 0, "{}", status.report(HostMmuMode::On));
 }
