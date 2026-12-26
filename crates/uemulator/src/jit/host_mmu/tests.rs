@@ -74,10 +74,16 @@ fn a_new_vm_passes_its_self_test() {
     let Some(mut vm) = vm_or_skip() else { return };
     assert_eq!(vm.take_counts(), Counts::default());
     // And another beside it, whose memory and descriptors are its own.
-    let other = vm_or_skip();
-    assert!(other.is_some());
+    let other = HostMmu::new();
+    if cfg!(target_os = "macos") {
+        // Not on the same thread.
+        assert!(other.is_err());
+        drop(vm);
+        assert!(vm_or_skip().is_some());
+        return;
+    }
     drop(vm);
-    let mut other = other.unwrap();
+    let mut other = other.unwrap_or_else(|why| panic!("{why:?}"));
     other.enter(0, [0; 4]);
     // Nothing is mapped at 0: a fetch that fails, which no site expects.
     let Ok(Ring::Fault(fault)) = other.next_ring() else {

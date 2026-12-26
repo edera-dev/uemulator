@@ -3,6 +3,34 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+// Built for the tests of every unix host, so that something runs it: nobody but macOS uses it.
+#[cfg(all(host_mmu, any(target_os = "macos", all(test, unix))))]
+pub(crate) mod code_copy;
+
+/// `code_copy::CodeCopy` where no VM needs one: writes go to the buffer alone.
+#[cfg(not(all(host_mmu, any(target_os = "macos", all(test, unix)))))]
+mod code_copy {
+    pub(super) struct CodeCopy {
+        original: *mut u8,
+    }
+
+    impl CodeCopy {
+        pub fn new(original: *mut u8, _length: usize) -> CodeCopy {
+            CodeCopy { original }
+        }
+
+        #[inline]
+        pub fn write(&self, _offset: usize, _length: usize, write: impl Fn(*mut u8)) {
+            write(self.original);
+        }
+
+        pub fn flush(&self, _offset: usize, _length: usize) {}
+
+        pub fn flush_words(&self, _words: &[*const u32]) {}
+    }
+}
+use code_copy::CodeCopy;
+
 /// One RWX mapping that generated code is written into and executed from. Writes go through
 /// `write`/`write_bytes`, which also toggle write protection and flush the instruction cache;
 /// callers use `base()` only to compute addresses.
@@ -18,6 +46,11 @@ pub(crate) struct ExecMem {
     /// ever sees this set; a write made without the lock while another thread had a scope open
     /// would skip lifting the protection for its own thread and fault.
     writable: core::sync::atomic::AtomicBool,
+    /// Every write goes through this.
+    #[cfg(all(host_mmu, any(target_os = "macos", all(test, unix))))]
+    copy: std::sync::Arc<CodeCopy>,
+    #[cfg(not(all(host_mmu, any(target_os = "macos", all(test, unix)))))]
+    copy: CodeCopy,
 }
 
 /// Write protection lifted for the calling thread until dropped (`ExecMem::writable`).
@@ -64,6 +97,7 @@ impl WordPatches<'_> {
     fn flush(&mut self) {
         // SAFETY: `store_word` checked that the words are in the mapping.
         unsafe { flush_words(&self.patched[..self.count]) };
+        self.memory.copy.flush_words(&self.patched[..self.count]);
         self.count = 0;
     }
 }
@@ -126,11 +160,13 @@ impl ExecMem {
         if memory.size() < len || memory.base().is_null() {
             return None;
         }
+        let base = memory.base();
         Some(ExecMem {
-            ptr: memory.base(),
+            ptr: base,
             len,
             supplied: Some(memory),
             writable: core::sync::atomic::AtomicBool::new(false),
+            copy: CodeCopy::new(base, len),
         })
     }
 
@@ -196,12 +232,12 @@ impl ExecMem {
             "word write at offset {offset:#x} is misaligned or outside the {}-byte mapping",
             self.len
         );
-        unsafe {
-            let target = self.ptr.add(offset) as *mut u32;
-            core::sync::atomic::AtomicU32::from_ptr(target)
-                .store(word, core::sync::atomic::Ordering::Release);
-            target
-        }
+        self.copy
+            .write(offset, core::mem::size_of::<u32>(), |base| unsafe {
+                core::sync::atomic::AtomicU32::from_ptr(base.add(offset) as *mut u32)
+                    .store(word, core::sync::atomic::Ordering::Release);
+            });
+        unsafe { self.ptr.add(offset) as *const u32 }
     }
 
     /// Replaces one aligned 64-bit word inside generated code (a cross-page link's expected host
@@ -219,12 +255,17 @@ impl ExecMem {
             self.len
         );
         unsafe {
-            let target = self.ptr.add(offset) as *mut u64;
             let _writable = self.writable();
-            core::sync::atomic::AtomicU64::from_ptr(target)
-                .store(value, core::sync::atomic::Ordering::Release);
+            self.copy
+                .write(offset, core::mem::size_of::<u64>(), |base| {
+                    core::sync::atomic::AtomicU64::from_ptr(base.add(offset) as *mut u64)
+                        .store(value, core::sync::atomic::Ordering::Release);
+                });
             #[cfg(not(target_arch = "aarch64"))]
-            imp::flush(target as *mut u8, core::mem::size_of::<u64>());
+            {
+                imp::flush(self.ptr.add(offset), core::mem::size_of::<u64>());
+                self.copy.flush(offset, core::mem::size_of::<u64>());
+            }
         }
     }
 
@@ -242,9 +283,12 @@ impl ExecMem {
         );
         unsafe {
             let writable = self.writable();
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), bytes.len());
+            self.copy.write(offset, bytes.len(), |base| {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(offset), bytes.len());
+            });
             drop(writable);
             imp::flush(self.ptr.add(offset), bytes.len());
+            self.copy.flush(offset, bytes.len());
         }
     }
 }
@@ -322,7 +366,7 @@ mod cache_maintenance {
 
 #[cfg(unix)]
 mod imp {
-    use super::ExecMem;
+    use super::{CodeCopy, ExecMem};
     use std::ffi::c_void;
 
     // On every Apple OS, not just macOS: the iOS device SDK's libSystem has no `__clear_cache`
@@ -360,6 +404,7 @@ mod imp {
                     len,
                     supplied: None,
                     writable: core::sync::atomic::AtomicBool::new(false),
+                    copy: CodeCopy::new(ptr, len),
                 });
             }
             let mapping = unsafe {
@@ -380,6 +425,7 @@ mod imp {
                 len,
                 supplied: None,
                 writable: core::sync::atomic::AtomicBool::new(false),
+                copy: CodeCopy::new(mapping as *mut u8, len),
             })
         }
     }
@@ -483,7 +529,7 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use super::ExecMem;
+    use super::{CodeCopy, ExecMem};
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
@@ -508,6 +554,7 @@ mod imp {
                 len,
                 supplied: None,
                 writable: core::sync::atomic::AtomicBool::new(false),
+                copy: CodeCopy::new(mapping as *mut u8, len),
             })
         }
     }
@@ -609,6 +656,53 @@ mod tests {
 
     fn contents(mem: &ExecMem, offset: usize, len: usize) -> Vec<u8> {
         unsafe { core::slice::from_raw_parts((mem.ptr as *const u8).add(offset), len).to_vec() }
+    }
+
+    /// What a VM would run of `mem`, once it asked for it.
+    #[cfg(all(host_mmu, unix))]
+    fn copied(mem: &ExecMem) -> Vec<u8> {
+        let copy = code_copy::find(mem.base(), mem.len as u64).expect("the buffer is registered");
+        let start = copy.address_of(mem.base()).unwrap();
+        assert_ne!(start, mem.base());
+        unsafe { core::slice::from_raw_parts(start as *const u8, mem.len).to_vec() }
+    }
+
+    #[cfg(all(host_mmu, unix))]
+    #[test]
+    fn the_copy_has_every_write_made_before_and_after_it_started() {
+        let mem = ExecMem::new(3 * MAPPING_BYTES).unwrap();
+        mem.write_bytes(MAPPING_BYTES - 2, &[1, 2, 3, 4]);
+        mem.write_word(2 * MAPPING_BYTES + 8, 0x1234_5678);
+        let before = copied(&mem);
+        assert_eq!(before, contents(&mem, 0, mem.len));
+        assert_eq!(before[MAPPING_BYTES - 2..][..4], [1, 2, 3, 4]);
+        mem.write_bytes(5, &[9; 40]);
+        mem.write_u64(MAPPING_BYTES, 0x1122_3344_5566_7788);
+        let mut patches = mem.patches();
+        for index in 0..2 * PATCHES_PER_FLUSH {
+            patches.write(2 * MAPPING_BYTES + 4 * index, index as u32 + 1);
+        }
+        drop(patches);
+        mem.write_bytes(mem.len, &[]);
+        let after = copied(&mem);
+        assert_eq!(after, contents(&mem, 0, mem.len));
+        assert_eq!(after[2 * MAPPING_BYTES + 4 * PATCHES_PER_FLUSH], 21);
+    }
+
+    #[cfg(all(host_mmu, unix))]
+    #[test]
+    fn a_copy_is_found_by_any_address_of_its_buffer_while_that_lives() {
+        let mem = mapping();
+        let other = mapping();
+        let copy = code_copy::find(mem.base() + 4096, 4096).unwrap();
+        let start = copy.address_of(mem.base()).unwrap();
+        assert_eq!(copy.address_of(mem.base() + 4096), Some(start + 4096));
+        assert!(code_copy::find(mem.base() + 4096, MAPPING_BYTES as u64).is_none());
+        assert!(code_copy::find(u64::MAX, 2).is_none());
+        assert!(!std::sync::Arc::ptr_eq(
+            &copy,
+            &code_copy::find(other.base(), 1).unwrap()
+        ));
     }
 
     #[cfg(target_os = "linux")]

@@ -302,7 +302,6 @@ pub(crate) struct CompiledBlock {
     pub relocs: Vec<Reloc>,
     /// The accesses of a direct block that may fault in the VM, by `start`; empty in a soft one.
     #[cfg(host_mmu)]
-    #[allow(dead_code)] // until direct blocks exist (plan 53)
     pub fault_sites: Vec<super::host_mmu::FaultSite>,
     /// `Asm::instruction_words`; zero for a block from the persistent cache.
     #[cfg(all(test, target_arch = "aarch64"))]

@@ -67,6 +67,17 @@ Each emulated vCPU has a VM of its own (Hypervisor.framework allows one per proc
 - **New code**: the cache maintenance by the library's address covers the biased one (`monitor_a64.rs` says why).
 - **Not tested by the rig**: QEMU's emulation drops its TLB at every exit from the VM (the self-test passes there with the monitor's `tlbi` taken out), has coherent instruction caches and ignores memory types, and has no FEAT_AFP before version 10. Those points rest on the architecture until real hardware runs them.
 
+## macOS: what may be mapped
+
+**Giving a VM a page of executable memory panics the whole Mac.** On Apple Silicon the kernel's page-table monitor (SPTM) gives every physical page a type, and pages of a `MAP_JIT` mapping, or of a program's or library's code, may not be in a VM's second-stage tables. `hv_vm_map` succeeds; the panic (`VIOLATION_ILLEGAL_MAPPING_TYPE`, `XNU_USER_JIT` or `XNU_USER_EXEC` into `XNU_STAGE2_ROOT_TABLE`) comes when the VM first touches the page. An alias of the same pages has the same type. Hence:
+
+- The VM runs a copy of the code buffer in plain memory (`sys/code_copy.rs`). Every write to the buffer goes through `ExecMem`, which makes it twice, patches as single atomic stores, and flushes the instruction cache by both addresses. The copy starts when a VM first maps the buffer; without one, writes cost an uncontended lock more. Intel Macs, which do not have the restriction, use it too, for the sake of one way.
+- `hvf/memory.rs` asks the kernel about every range right before `hv_vm_map` and passes only private, anonymous, readable and writable memory with the tag of an allocator, a stack or a plain `mmap`. Anonymous memory may become executable by default, so it takes that away for good (`mach_vm_protect`, the maximum protection) and checks again; for the code copy and the monitor's block it does so after `hv_vm_map`, which may want it. Anything else, a query that fails included, means no VM.
+
+The program needs the `com.apple.security.hypervisor` entitlement: `hack/apple/sign-hypervisor.sh` signs a build of the CLI with it, and the app has it.
+
+A thread can have one vCPU, so with `--smp timeshare` only the first emulated vCPU gets a VM.
+
 ## Who implements what
 
 | File | What |

@@ -56,7 +56,6 @@ const GUARDED_FLOAT_CODE_TAG: u64 = 1 << 60;
 /// With the same constraints: a direct block, which only runs in the host MMU's VM
 /// (`jit/host_mmu/`).
 #[cfg(host_mmu)]
-#[allow(dead_code)] // until direct blocks exist (plan 53)
 pub(crate) const HOST_MMU_CODE_TAG: u64 = 1 << 59;
 #[cfg(all(
     not(host_mmu),

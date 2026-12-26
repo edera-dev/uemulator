@@ -7,7 +7,7 @@
 //! there; the library's memory is at `HOST_BIAS`. **Every guest access in a direct block must
 //! check bit 63 first**: the check is all that keeps the guest out of the emulator's memory.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod hvf;
 #[cfg(target_os = "linux")]
 mod kvm;

@@ -319,7 +319,9 @@ fn a_fault_with_no_site_says_where_and_leaves_no_usable_vm() {
     assert!(first.contains(exception), "{first}");
     assert!(first.contains(&format!("address {SCRATCH:#x}")), "{first}");
     assert!(run().contains("in the middle of a run"));
-    // A new VM for the same `Cpu` is as good as the first.
+    // A new VM for the same `Cpu` is as good as the first, which has to go before: macOS allows a
+    // thread one at a time.
+    guest.harness.cpu.host_mmu = None;
     guest.harness.cpu.host_mmu = Some(HostMmu::new().unwrap().into());
     let sum = fill(&mut guest, 3);
     sum_pages(&mut guest, count_call);
