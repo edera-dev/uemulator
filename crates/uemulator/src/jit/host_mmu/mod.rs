@@ -80,7 +80,7 @@ pub(crate) struct Unavailable(pub String);
 /// mapped only for the guest's half (`biased` false).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Region {
-    /// Aligned to `Platform::MAP_GRANULE`, as is `length`.
+    /// Aligned to `Platform::map_granule`, as is `length`.
     pub host: u64,
     pub length: u64,
     /// Where in the VM's physical space. Equal to `host` modulo 2 MiB, so large pages can map it.
@@ -92,8 +92,15 @@ pub(crate) struct Region {
 /// One hypervisor interface: a VM with one vCPU. Made, run and dropped on one thread
 /// (Hypervisor.framework requires it).
 pub(crate) trait Platform: Sized {
-    /// Alignment of the regions `map` takes, a multiple of the host's page size.
+    /// The least alignment of the regions `map` takes.
     const MAP_GRANULE: u64;
+
+    /// The alignment on this host, a multiple of its page size: arm64 Linux kernels come with 4,
+    /// 16 and 64 KiB pages. It limits what a region is, not what the tables map: those have
+    /// 4 KiB pages on every host, as the CPU combines them with larger ones of the hypervisor's.
+    fn map_granule() -> u64 {
+        Self::MAP_GRANULE
+    }
 
     /// How the monitor rings on this platform.
     #[cfg(target_arch = "aarch64")]
@@ -268,6 +275,10 @@ impl Call {
 /// the VM's TLB has is older than the mapping.
 const REPEATED_FAULTS: u32 = 3;
 
+fn map_granule() -> u64 {
+    <platform::Platform as Platform>::map_granule()
+}
+
 /// Page-aligned zeroed host memory, which costs nothing until it is touched.
 pub(crate) struct Memory {
     allocation: *mut u8,
@@ -277,11 +288,11 @@ pub(crate) struct Memory {
 
 impl Memory {
     fn new(bytes: usize) -> Memory {
-        const ALIGNMENT: usize = platform::Platform::MAP_GRANULE as usize;
+        let alignment = map_granule() as usize;
         // The allocator zeroes memory with a larger alignment by hand, which touches it all.
         const ALLOCATION_ALIGNMENT: usize = 16;
         let layout = core::alloc::Layout::from_size_align(
-            bytes.next_multiple_of(ALIGNMENT) + ALIGNMENT,
+            bytes.next_multiple_of(alignment) + alignment,
             ALLOCATION_ALIGNMENT,
         )
         .expect("a small size");
@@ -293,7 +304,7 @@ impl Memory {
         Memory {
             allocation,
             layout,
-            base: allocation.map_addr(|address| address.next_multiple_of(ALIGNMENT)),
+            base: allocation.map_addr(|address| address.next_multiple_of(alignment)),
         }
     }
 
@@ -387,7 +398,7 @@ impl HostMmu {
                 writable: true,
                 executable,
             };
-            let region = rounded_out(&[piece], platform::Platform::MAP_GRANULE)[0];
+            let region = rounded_out(&[piece], map_granule())[0];
             placed(&mut space, region)
         };
         let table_memory = Memory::new(Tables::BYTES);
@@ -444,7 +455,7 @@ impl HostMmu {
                 executable: what == HostMemory::Code,
             })
             .collect();
-        let wanted = rounded_out(&pieces, platform::Platform::MAP_GRANULE);
+        let wanted = rounded_out(&pieces, map_granule());
         let is = |mapped: &Region, wanted: &Region| {
             let region = Region {
                 physical: 0,
