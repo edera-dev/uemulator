@@ -24,10 +24,49 @@ Why not one host mapping per address space, as proposed below:
 - The price is the soft TLB, 1.1 to 1.5x in the table below. Mapping the pool with the host MMU behind the same page tables can come later without changing the kernel.
 
 How it runs:
-- `Cpu::enter_hosted_user_mode` (`cpu/hosted.rs`) leaves the CPU at CPL 3 with EFER.SCE clear, so `syscall` raises #UD with RIP still at it. The kernel checks for the `syscall` bytes and handles it. An exception is returned to the kernel and never delivered through an IDT.
+- `Cpu::enter_hosted_user_mode` (`cpu/hosted.rs`) leaves the CPU at CPL 3. `syscall` stops it with `Exception::HostedSystemCall` and RIP still at the instruction (behind any prefixes). An exception is returned to the kernel and never delivered through an IDT.
+- **Code is interpreted the first 16 times it is entered, then compiled** (`Jit::interpret_first`, `Cpu::interpret_straight_line`). Machines still compile at once. The WebAssembly JIT has its own threshold.
 - `Kernel::run` (`user/kernel.rs`) takes tasks in turn on one vCPU: `Context` holds a task's registers, CR3 picks its memory. Guest threads on several host threads are a later step.
 - **A system call that has to sleep returns `SyscallEnd::Sleep` and is executed again when it wakes**, from the start, with `Task::resumed` saying why. It must have had no effect before it sleeps. Nothing else blocks: when no task can run, `UserHost::wait` does.
 - `UserHost` and `HostFile` (`user/host.rs`) are what the embedder provides, in Linux's terms (error numbers, poll bits) but with no numbers that differ between hosts. `FileObject` (`user/file.rs`) is anything a descriptor leads to.
+
+## Measurements
+
+`python3 hack/perf/lock.py quiet -- python3 hack/user/bench.py` prints this table: user + system CPU time in ms, medians of interleaved rounds (20 of the startup rows, 3 of the others, 9 of those marked *), with every output compared with the native run's. Same kind of host as the spike's. **It was never quiet**: other builds kept the load at 8 on 4 CPUs, half the interquartile range was up to 50% of a cell, and only the startup and `getppid` differences between the two uemulator columns are real. "Before" is the foundation.
+
+| Row | native | qemu-user | before | now |
+|---|---:|---:|---:|---:|
+| startup, static (`busybox true`) | 0.8 | 11.8 | 13.5 | **5.3** |
+| startup, dynamic (`/bin/true`) | 0.9 | 19.2 | 25.4 | **9.3** |
+| 1M `getppid` | 79 | 208 | 88 | **62** |
+| awk (shorter than the spike's) | 168 | 3354 | 1918 | 1479 |
+| sort | 34 | 220 | 159 | 145 |
+| sha256sum* | 23 | 334 | 58 | 45 |
+| tree | 606 | 706 | 865 | 971 |
+| matrix* | 32 | 2153 | 112 | 109 |
+| integer* | 92 | 455 | 382 | 379 |
+| calls* | 108 | 845 | 442 | 436 |
+
+Host instructions, counted by callgrind, do not depend on the load: matrix 1821M before and 1809M now, integer 5186M and 5173M, calls 6352M and 6339M. So long runs cost the same. Not measured: an aarch64 host, and gzip, which needs `dup2`.
+
+**Where startup went.** `busybox true` compiled 491 regions at some 20 µs each and ran most of them once. Threshold against CPU ms, on the binary before the other cuts:
+
+| Threshold | 0 | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 250 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `busybox true` | 11.2 | 9.3 | 8.2 | 8.0 | 7.2 | 7.1 | 7.1 | 7.0 | 8.1 |
+| `/bin/true` | 22.4 | | | | 12.8 | 12.1 | 12.2 | 12.7 | 14.2 |
+| sort | 158 | | | 144 | 147 | 147 | | 159 | 183 |
+
+With 16, 40 regions are compiled. gcc's `cc1 -O2` on a small file went from 645 to 459 ms, `bash -c :` from 72 to 47, `perl -e 'print(1)'` from 74 to 39.
+
+The rest, about 2 ms, was memory touched for the first time (a page fault is 2 µs here) and one-time work: 4 MiB of decode cache, now 4096 entries in user mode with the JIT (6.8 to 5.5 ms); 2 MiB of jump cache written at the start; CPUID run once per code segment, a hypervisor exit each; and clap describing every command to parse `run`. The process alone is still about 2 ms.
+
+**A persistent translation cache does not pay, and `run` has none.** With interpretation first, a warm cache file saved 0.2 ms of `busybox true` (6.1 to 5.9), 0.7 of `/bin/true` (9.8 to 9.1), 4 of `bash -c :` (47 to 43) and 28 of `cc1`'s 459, less than 10% each. Every run loads and parses the whole file, and writes it again. A cache for this needs to be mapped and shared, not read.
+
+**Between tasks.** Measured on a scratch merge with the branch that has `fork` and pipes:
+- 50,000 round trips through two pipes (100,000 switches): 166 ms, native 220, qemu-user 488. A switch and the read and write around it are 1.7 µs. Emptying the TLB is 12% of the profile and the walks after it about 8%.
+- So **tagging the TLB by address space is not worth it**: it would save at most a fifth of a program that does nothing but switch, and each parked TLB would have to follow translated-code marks and unmapping.
+- 200 times `fork`, `exec` and `wait` of `busybox true`: 926 ms, native 124, qemu-user 273. That is 4.6 ms each, as much as a new `uemulator run`, because every `exec` read the program into new pages, and code is found by physical address: all of it was cold and then compiled again. **When `exec` maps the pages of a page cache, both the translations and the counts carry over.** Measure `bench.py --rows spawn` again then, before anything else here.
 
 ## What the spike showed
 
@@ -53,7 +92,7 @@ Rows under 0.1 s include about 11 ms of startup, which hides part of their ratio
 - **The CPU side is ready.** The missing part is the operating system, not the translator.
 - **Direct addressing is faster than qemu-user on every row but startup, which is even.** With the soft TLB, gzip and the tree lose to it.
 - **What `direct` leaves out**: write protection of translated code, recovery from guest faults and page permissions. All three cost at `mmap` or on a fault, not per access, but this is an upper bound. The constant is also folded into the displacement, which only a RAM base below 2 GiB allows; elsewhere x86-64 needs a register or the `gs` base.
-- **Startup is 11 to 13 ms for 244k instructions**, and a machine boots in about 2 s (`47-host-mmu.md`). A shell script or a `configure` run starts thousands of processes, so this matters more than any row above. The interpreter takes 16 ms. Where the time goes was not broken down. The persistent translation cache (`40-jit-persistence.md`) applies as it is.
+- **Startup is 11 to 13 ms for 244k instructions** (now 5, "Measurements"), and a machine boots in about 2 s (`47-host-mmu.md`). A shell script or a `configure` run starts thousands of processes, so this matters more than any row above. The interpreter takes 16 ms. Where the time goes was not broken down. The persistent translation cache (`40-jit-persistence.md`) applies as it is.
 - The local Hypervisor.framework spike agrees on the size of the gain: 1.32 to 1.37x on gzip (`49-jit-one-to-one.md`).
 
 ## Which guests

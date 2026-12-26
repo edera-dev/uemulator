@@ -28,7 +28,7 @@ import time
 
 REPOSITORY = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WORK = os.path.join(REPOSITORY, "target", "user-bench")
-AWK = 'BEGIN{for(i=0;i<400000;i++){a[i%997]=a[i%997]+i;s=s substr(i,1,1);if(length(s)>99)s=""}print a[5]}'
+AWK = 'BEGIN{for(i=0;i<150000;i++){a[i%997]=a[i%997]+i;s=s substr(i,1,1);if(length(s)>99)s=""}print a[5]}'
 TEXT_BYTES = 24_000_000
 LINES_BYTES = 3_000_000
 # Short enough to take many rounds of, and to count in valgrind; the interpreter gets them too.
@@ -100,7 +100,7 @@ def spread(samples):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--uemulator", action="append", metavar="PATH", help="the CLI; again for each to compare [default: target/release/uemulator]")
-    parser.add_argument("--option", action="append", default=[], metavar="OPTION", help="passed to every `uemulator run`, as --option=--jit-cache=F")
+    parser.add_argument("--option", action="append", default=[], metavar="OPTION", help="passed to every `uemulator run`")
     parser.add_argument("--rows", help="comma-separated [default: all]")
     parser.add_argument("--rounds", type=int, help="of every row [default: 3, and 20 of the short ones]")
     parser.add_argument("--no-jit", action="store_true", help="a column for the interpreter, on the rows it can bear")
