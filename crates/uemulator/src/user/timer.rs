@@ -33,7 +33,7 @@ pub(crate) struct Countdown {
 
 impl Countdown {
     /// How often it has run out by `now`; moves on past `now`.
-    fn expire(&mut self, now: u64) -> u64 {
+    pub fn expire(&mut self, now: u64) -> u64 {
         let Some(deadline) = self.deadline_ns.filter(|&deadline| deadline <= now) else {
             return 0;
         };

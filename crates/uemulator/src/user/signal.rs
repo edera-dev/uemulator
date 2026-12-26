@@ -310,7 +310,7 @@ pub(crate) struct PendingSignals {
 
 impl PendingSignals {
     /// A standard signal that is already there is not added again. EAGAIN when the queue is full.
-    fn push(&mut self, target: Option<TaskId>, info: SignalInfo) -> Result<(), Errno> {
+    pub fn push(&mut self, target: Option<TaskId>, info: SignalInfo) -> Result<(), Errno> {
         let number = info.number();
         let is_there =
             |queued: &QueuedSignal| queued.target == target && queued.info.number() == number;
