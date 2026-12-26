@@ -472,3 +472,7 @@ fn index_at(address: u64, level: u32) -> usize {
 fn is_biased(address: u64) -> bool {
     address >> 63 != 0
 }
+
+#[cfg(test)]
+#[path = "tables_tests.rs"]
+mod tests;

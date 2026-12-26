@@ -65,6 +65,26 @@ pub(crate) struct MachineStatus {
 }
 
 impl MachineStatus {
+    /// Notes that the VM cannot be had. True the first time.
+    pub fn give_up(&self, why: &str) -> bool {
+        if self.unavailable.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        *self.why.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.into());
+        true
+    }
+
+    /// Why the VM cannot be had, once that is known.
+    pub fn unavailable(&self) -> Option<String> {
+        self.why.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Runs of the VM so far.
+    #[cfg(test)]
+    pub fn runs(&self) -> u64 {
+        self.runs.load(Ordering::Relaxed)
+    }
+
     /// A line for a log.
     pub fn report(&self, mode: HostMmuMode) -> String {
         let backend = if cfg!(target_os = "macos") {
@@ -74,7 +94,7 @@ impl MachineStatus {
         } else {
             "KVM"
         };
-        if let Some(why) = &*self.why.lock().unwrap_or_else(|e| e.into_inner()) {
+        if let Some(why) = self.unavailable() {
             return format!("host MMU: {backend} not used: {why}");
         }
         let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
@@ -137,6 +157,11 @@ impl Policy {
     #[inline]
     pub fn may_run(&self) -> bool {
         self.enabled
+    }
+
+    /// `HostMmuMode::On`.
+    pub fn is_always(&self) -> bool {
+        self.always
     }
 
     /// Whether the code of this privilege level and address space is to. The answer changes only
@@ -221,11 +246,7 @@ impl Policy {
     /// The VM cannot be had. True for the first vCPU of the machine to say so, which logs it.
     pub fn give_up(&mut self, why: &str) -> bool {
         self.enabled = false;
-        if self.status.unavailable.swap(true, Ordering::Relaxed) {
-            return false;
-        }
-        *self.status.why.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.into());
-        true
+        self.status.give_up(why)
     }
 
     /// Whether another vCPU found out that the VM cannot be had.
@@ -285,7 +306,7 @@ mod tests {
     fn long_user_stretches_go_to_the_vm_and_short_ones_do_not() {
         let mut policy = auto();
         assert!(!policy.wants_direct(true, CR3));
-        let now = run_soft(&mut policy, 0, 2_000, 20_000);
+        let now = run_soft(&mut policy, 0, 2_000, 20 * SOFT_WINDOW_ENTRIES);
         assert!(!policy.wants_direct(true, CR3));
         run_soft(&mut policy, now, 1_000_000, 20);
         assert!(policy.wants_direct(true, CR3 | 7), "whatever the PCID");
