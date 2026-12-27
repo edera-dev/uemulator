@@ -28,6 +28,7 @@ same cases; only the expected records could differ, where the vendors do.
   (`gen.py opcode_map`).
 - `decode.py`, `decode_probe.c`: how long arbitrary byte strings are as instructions, and what
   becomes of them (`docs/plans/52-formal-corpus.md`, "Decoding"). It has its own hunting mode.
+- `segments.py`, `code16.py`: segmentation and 16-bit code (`segment_state.py`, `segments.h`); `docs/plans/52-formal-corpus.md` describes them.
 - `hunt.py`: records and replays any number of fresh cases without keeping them:
 
       python3 hack/hwcorpus/hunt.py sweep64 --seed 7 --repeats 20

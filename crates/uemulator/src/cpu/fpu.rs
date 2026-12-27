@@ -1041,6 +1041,8 @@ impl Cpu {
             self.write(address, 8, significand)?;
             return self.write(address.wrapping_add(8), 2, sign_exponent as u64);
         }
+        // A store that faults has written nothing.
+        self.probe(address, raw.len() as u64, mem::AccessKind::Write)?;
         for (offset, byte) in raw.iter().enumerate() {
             self.write(address.wrapping_add(offset as u64), 1, *byte as u64)?;
         }

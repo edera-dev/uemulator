@@ -167,9 +167,9 @@ def probe_state(mode):
             GPR_INDEX["rcx"]: 1, GPR_INDEX["rbp"]: 0x7F0000, OVERRIDE_MODE: mode}
 
 
-def probe(codes, mode):
+def probe(codes, mode, overrides=None):
     """[(stop, vector, rip offset)] for each byte string, from the host CPU."""
-    overrides = probe_state(mode)
+    overrides = overrides or probe_state(mode)
     packed = struct.pack("<B", len(overrides)) + b"".join(
         struct.pack("<BQ", reg, value) for reg, value in sorted(overrides.items()))
 
@@ -194,7 +194,7 @@ def probe(codes, mode):
 class Disassembler:
     """libLLVM's C disassembler, Intel syntax."""
 
-    def __init__(self, mode):
+    def __init__(self, mode, triple=None):
         paths = [p for version in (18, 19, 20, 17) for p in glob.glob(
             f"/usr/lib/llvm-{version}/lib/libLLVM*.so*") + glob.glob(
             f"/usr/lib/*-linux-gnu/libLLVM-{version}.so*")]
@@ -207,7 +207,8 @@ class Disassembler:
         create.restype = ctypes.c_void_p
         create.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
                            ctypes.c_void_p]
-        triple = b"i386-unknown-none" if mode == MODE_COMPAT32 else b"x86_64-unknown-none"
+        triple = triple or (b"i386-unknown-none" if mode == MODE_COMPAT32 else
+                            b"x86_64-unknown-none")
         self.context = create(triple, None, 0, None, None)
         self.library.LLVMSetDisasmOptions.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
         intel_syntax = 4
