@@ -340,7 +340,7 @@ A transaction may abort for no reason of the program's, so those cases retry unt
 
 Recorded on the second host (`intel-6-85-7` in `provenance.json`).
 
-**Tables** (`float_tables.py`, `float_operations.py`, `float_x87.py`; format HWF1). A table is one operation: a set of operands, the result and the flags for each in every mode, and the instruction forms that all computed exactly that on the processor. So a form is not trusted to be another encoding of the same function; the recorder runs each over the whole table and stops if one differs. That the 132, 213 and 231 forms of a fused operation are one function of a, b and c, NaN choice included, is such a measurement.
+**Tables** (`float_tables.py`, `float_operations.py`, `float_x87.py`; format HWO1). A table is one operation: a set of operands, the result and the flags for each in every mode, and the instruction forms that all computed exactly that on the processor. So a form is not trusted to be another encoding of the same function; the recorder runs each over the whole table and stops if one differs. That the 132, 213 and 231 forms of a fused operation are one function of a, b and c, NaN choice included, is such a measurement.
 
 | file | tables | forms | operand tuples × modes | with exceptions unmasked | bytes |
 |---|---|---|---|---|---|

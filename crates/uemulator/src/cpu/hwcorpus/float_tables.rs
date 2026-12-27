@@ -1,7 +1,7 @@
 //! Floating-point operations as tables recorded on a real CPU: every operand pair (or triple) in
 //! every rounding, DAZ and FTZ or precision mode, with the flags, and all the instruction forms
 //! that compute the same function. `hack/hwcorpus/float_tables.py` makes the files; the format
-//! (HWF1) is in `docs/spec/hardware-corpus-format.md`.
+//! (HWO1) is in `docs/spec/hardware-corpus-format.md`.
 //!
 //! The file holds the code of each form, a loop over arrays of operands, so that the emulator runs
 //! what the recorder ran.
@@ -199,7 +199,7 @@ struct File {
 impl File {
     fn parse(bytes: &'static [u8]) -> Self {
         let mut r = Reader { bytes, at: 0 };
-        assert_eq!(r.take(4), b"HWF1");
+        assert_eq!(r.take(4), b"HWO1");
         let operands = (0..r.u16())
             .map(|_| {
                 let len = r.u32() as usize;

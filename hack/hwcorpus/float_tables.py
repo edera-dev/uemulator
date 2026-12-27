@@ -8,7 +8,7 @@ all gave exactly that on this host.
     python3 hack/hwcorpus/float_tables.py hunt --seed N [--scale K] [--only REGEX] [--test BINARY]
 
 `hunt` records fresh random operands, K times as many, and replays them on the emulator. The file
-format (HWF1) is in docs/spec/hardware-corpus-format.md; the replay is float_tables.rs.
+format (HWO1) is in docs/spec/hardware-corpus-format.md; the replay is float_tables.rs.
 """
 
 import argparse
@@ -422,7 +422,7 @@ def encode(tables):
             for case in cases:
                 body += struct.pack("<HHBBB", *case)
         codes += short(table.name) + struct.pack("<I", len(body)) + body
-    out = bytearray(b"HWF1") + struct.pack("<H", len(sets))
+    out = bytearray(b"HWO1") + struct.pack("<H", len(sets))
     for data in sets:
         out += struct.pack("<I", len(data)) + data
     return bytes(out + struct.pack("<H", len(tables)) + codes)

@@ -408,11 +408,11 @@ The mask has the arithmetic flags that both manuals define after this instructio
 
 `varint` is LEB128 as above, `string` is a u8 length and UTF-8. A number of the 80-bit format is 10 bytes.
 
-### HWF1: operations as tables (`float_arithmetic`, `float_conversions`, `float_functions`, `float_x87`)
+### HWO1: operations as tables (`float_arithmetic`, `float_conversions`, `float_functions`, `float_x87`)
 
 A table is one function: for each case (a tuple of operands) and each mode (a control word) the result and the exception flags. With it go the instruction forms that computed exactly that on the processor.
 
-The file is `HWF1`; a u16 count of operand sets, each a u32 length and its bytes; a u16 count of tables, each a string name, a u32 length and its bytes.
+The file is `HWO1`; a u16 count of operand sets, each a u32 length and its bytes; a u16 count of tables, each a string name, a u32 length and its bytes.
 
 An operand set:
 

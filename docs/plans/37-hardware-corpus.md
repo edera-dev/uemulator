@@ -1,6 +1,6 @@
 # Hardware corpus: instruction and program tests recorded on real silicon
 
-**Status:** implemented. 44,938 cases in 27 categories (`crates/uemulator/src/cpu/hwcorpus/`), each run on the interpreter and on the JIT, and every one matches the hardware but the three `canonical_target` cases below; and a map of which encodings are #UD over the whole opcode space. The 667 x87 and long-double cases that once failed against the f64 x87 pass on the exact 80-bit one (below).
+**Status:** implemented. 58,077 cases (`python3 hack/hwcorpus/coverage.py --counts` lists the categories in `crates/uemulator/src/cpu/hwcorpus/`), each run on the interpreter and on the JIT, and every one matches the hardware but those in `known_failures.txt`; and a map of which encodings are #UD over the whole opcode space. The 667 x87 and long-double cases that once failed against the f64 x87 pass on the exact 80-bit one (below). The other kinds of recordings, and most of the newer categories, are described in [plan 52](52-formal-corpus.md).
 
 The other instruction tests take their expected values from scalar models written next to them, and the differential tests (08) compare the JIT with the interpreter. Neither catches a misreading of the manual that the model's author shares. The corpus takes its expectations from an x86 CPU instead: snippets and compiled C programs run natively, the full architectural state afterwards is recorded, and each case becomes a unit test that replays the same start on the emulator and compares everything.
 
