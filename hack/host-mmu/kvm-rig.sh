@@ -12,6 +12,11 @@
 # RIG_CACHE keeps the Alpine kernel and modules it downloads. Needs qemu-system-*, unsquashfs, cpio
 # and curl. The library's tests take UEMULATOR_TEST_FEWER_ROUNDS=30, as every exit is slow here.
 # QEMU 8.2's emulation of SVM can abort with several CPUs (qemu_mutex_lock_iothread_impl).
+# It also mixes up the two kernels now and then: KVM reports an exit at an address in the rig's own
+# __svm_vcpu_run, injects the page fault it finds there into its guest, and that ends with KVM exit 8
+# (shutdown) and rip 0xfff0. Neither is the program's doing: run it again, with RIG_CPUS=1.
+# `a_remapped_page_is_gone_from_other_vcpus_after_the_flush` has no result from here: it meets these
+# or, with few rounds, has workers that check nothing, which is then only a line in its output.
 #
 # Build test binaries for it with, for example:
 #   cargo test --release -p uemulator --lib --no-run --target x86_64-unknown-linux-musl

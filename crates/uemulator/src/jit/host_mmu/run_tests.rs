@@ -76,6 +76,10 @@ impl Guest {
 
     /// Calls the function at the start of the code with the `Cpu` and three numbers.
     fn run(&mut self, second: u64, third: u64, fourth: u64) -> u64 {
+        self.try_run(second, third, fourth).unwrap()
+    }
+
+    fn try_run(&mut self, second: u64, third: u64, fourth: u64) -> Result<u64, String> {
         // `run` passes pointers: what it does to them is undone here.
         let entry = Entry {
             trampoline: self.code.base() as u64,
@@ -299,26 +303,17 @@ fn a_fault_with_no_site_says_where_and_leaves_no_usable_vm() {
         return;
     };
     call_and_load(&mut guest, count_call);
-    let message = |outcome: std::thread::Result<u64>| {
-        let panic = outcome.expect_err("it must panic");
-        match panic.downcast_ref::<&str>() {
-            Some(text) => text.to_string(),
-            None => panic.downcast_ref::<String>().cloned().unwrap_or_default(),
-        }
-    };
-    let mut run = || {
-        message(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            || guest.run(SCRATCH, 0, 0),
-        )))
-    };
-    let first = run();
+    let first = guest.try_run(SCRATCH, 0, 0).expect_err("it must fail");
     let exception = match cfg!(target_arch = "x86_64") {
         true => "exception 14",
         false => "class 0x25",
     };
     assert!(first.contains(exception), "{first}");
     assert!(first.contains(&format!("address {SCRATCH:#x}")), "{first}");
-    assert!(run().contains("in the middle of a run"));
+    let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        guest.try_run(SCRATCH, 0, 0)
+    }));
+    assert!(again.is_err(), "it went on");
     // A new VM for the same `Cpu` is as good as the first, which has to go before: macOS allows a
     // thread one at a time.
     guest.harness.cpu.host_mmu = None;

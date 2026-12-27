@@ -34,17 +34,24 @@ const DIRECT_WINDOW_EXITS: u64 = 512;
 /// retires: some 30 ms at first, twice as long each time it fails again, up to about 4 seconds.
 const FIRST_BACKOFF_INSTRUCTIONS: u64 = 100_000_000;
 const MAX_BACKOFF_INSTRUCTIONS: u64 = FIRST_BACKOFF_INSTRUCTIONS << 7;
-/// Address spaces remembered, by a few bits of CR3. Two that share a place start over in turns.
-const ADDRESS_SPACES: usize = 16;
+/// Address spaces remembered: in sets, by a few bits of CR3. One that has to make room leaves its
+/// wait to whoever takes its place: with more busy processes than places, one for which the VM
+/// does not pay would else be tried again in every time slice.
+const SETS: usize = 4;
+const WAYS: usize = 4;
 const PAGE_SHIFT: u32 = 12;
 /// The low bits of CR3 are a PCID, which Linux deals out anew on each CPU, and bit 63 a hint.
 const CR3_ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 
-/// What the policy knows of one address space.
+/// What the policy knows of one address space. Nothing tells it that a process ended and another
+/// got its page table, which then starts in the tier the first was in. If that is the VM and it
+/// does not pay, it is out again within two windows of exits, a few milliseconds.
 #[derive(Clone, Copy, Default)]
 struct AddressSpace {
     cr3: u64,
     direct: bool,
+    /// `Cpu::icount` when it last ran, to find the one to make room.
+    last_ran: u64,
     /// Since the last judgement: instructions, and kernel entries (soft) or exits (direct).
     instructions: u64,
     interruptions: u64,
@@ -85,6 +92,20 @@ impl MachineStatus {
     #[cfg(test)]
     pub fn runs(&self) -> u64 {
         self.runs.load(Ordering::Relaxed)
+    }
+
+    /// Exits so far.
+    #[cfg(test)]
+    pub fn exits(&self) -> u64 {
+        [
+            &self.runs,
+            &self.calls,
+            &self.faults_mapped,
+            &self.faults_recovered,
+        ]
+        .into_iter()
+        .map(|counter| counter.load(Ordering::Relaxed))
+        .sum()
     }
 
     /// A line for a log.
@@ -131,7 +152,7 @@ pub(crate) struct Policy {
     always: bool,
     /// `Cpu::icount` when CPL 3 was last entered.
     user_since: u64,
-    spaces: [AddressSpace; ADDRESS_SPACES],
+    spaces: [[AddressSpace; WAYS]; SETS],
     status: Arc<MachineStatus>,
 }
 
@@ -174,8 +195,9 @@ impl Policy {
             return true;
         }
         let cr3 = cr3 & CR3_ADDRESS_MASK;
-        let space = &self.spaces[slot(cr3)];
-        user && space.direct && space.cr3 == cr3
+        user && self.spaces[set(cr3)]
+            .iter()
+            .any(|space| space.cr3 == cr3 && space.direct)
     }
 
     /// `Cpu::set_cpl`, before it: counts the user code of `cr3` that just ran.
@@ -194,7 +216,7 @@ impl Policy {
 
     fn left_user_code(&mut self, cr3: u64, icount: u64) {
         let ran = icount.saturating_sub(self.user_since);
-        let space = self.space(cr3);
+        let space = self.space(cr3, icount);
         if space.direct {
             return;
         }
@@ -226,7 +248,7 @@ impl Policy {
         if self.always {
             return;
         }
-        let space = self.space(cr3);
+        let space = self.space(cr3, icount);
         space.instructions += instructions;
         space.interruptions +=
             counts.runs + counts.calls + counts.faults_mapped + counts.faults_recovered;
@@ -256,23 +278,35 @@ impl Policy {
         self.status.unavailable.load(Ordering::Relaxed)
     }
 
-    fn space(&mut self, cr3: u64) -> &mut AddressSpace {
+    fn space(&mut self, cr3: u64, icount: u64) -> &mut AddressSpace {
         let cr3 = cr3 & CR3_ADDRESS_MASK;
-        let space = &mut self.spaces[slot(cr3)];
-        if space.cr3 != cr3 {
-            *space = AddressSpace {
-                cr3,
-                ..AddressSpace::default()
-            };
-        }
-        space
+        let ways = &mut self.spaces[set(cr3)];
+        let way = ways
+            .iter()
+            .position(|space| space.cr3 == cr3)
+            .unwrap_or_else(|| {
+                let (way, oldest) = ways
+                    .iter_mut()
+                    .enumerate()
+                    .min_by_key(|(_, space)| space.last_ran)
+                    .expect("a set has ways");
+                *oldest = AddressSpace {
+                    cr3,
+                    soft_until: oldest.soft_until,
+                    backoff: oldest.backoff,
+                    ..AddressSpace::default()
+                };
+                way
+            });
+        ways[way].last_ran = icount;
+        &mut ways[way]
     }
 }
 
-fn slot(cr3: u64) -> usize {
+fn set(cr3: u64) -> usize {
     // Linux hands out PGDs from an allocator that often returns neighbours.
     let page = cr3 >> PAGE_SHIFT;
-    (page ^ page >> ADDRESS_SPACES.trailing_zeros()) as usize % ADDRESS_SPACES
+    (page ^ page >> SETS.trailing_zeros()) as usize % SETS
 }
 
 #[cfg(test)]
@@ -353,6 +387,79 @@ mod tests {
             policy.ran(CR3, now, 60_000, exits(1));
         }
         assert!(policy.wants_direct(true, CR3));
+    }
+
+    /// How often the first of `spaces` was let into the VM, where it exits all the time while the
+    /// others never do. They take turns, as processes do on one processor.
+    fn trials_of_the_first(spaces: &[u64]) -> usize {
+        const TIME_SLICES: usize = 400;
+        const STRETCHES: usize = 20;
+        const STRETCH: u64 = 1_000_000;
+        let mut policy = auto();
+        let (mut now, mut trials) = (0, 0);
+        for _ in 0..TIME_SLICES {
+            for &cr3 in spaces {
+                for _ in 0..STRETCHES {
+                    let direct = policy.wants_direct(true, cr3);
+                    policy.cpl_changes(0, USER, cr3, now);
+                    now += STRETCH;
+                    policy.cpl_changes(USER, 0, cr3, now);
+                    if !direct {
+                        continue;
+                    }
+                    let is_first = cr3 == spaces[0];
+                    trials += usize::from(is_first);
+                    let calls = if is_first { STRETCH / 10 } else { 0 };
+                    policy.ran(cr3, now, STRETCH, exits(calls));
+                }
+            }
+        }
+        trials
+    }
+
+    /// Address spaces of one set.
+    fn sharing(count: usize) -> Vec<u64> {
+        (1..)
+            .map(|page| page << PAGE_SHIFT)
+            .filter(|&cr3| set(cr3) == set(1 << PAGE_SHIFT))
+            .take(count)
+            .collect()
+    }
+
+    /// A wait that doubles from `FIRST_BACKOFF_INSTRUCTIONS` fits this often into the longest of
+    /// the runs below, of up to 72e9 instructions, 12.8e9 being the most it grows to.
+    const TRIALS_IN_TURN: usize = 14;
+
+    #[test]
+    fn an_address_space_waits_as_long_with_others_in_its_set() {
+        let alone = trials_of_the_first(&[1 << PAGE_SHIFT, 2 << PAGE_SHIFT]);
+        assert!(alone <= TRIALS_IN_TURN, "{alone}");
+        assert_eq!(trials_of_the_first(&sharing(2)), alone);
+        assert!(trials_of_the_first(&sharing(WAYS)) <= TRIALS_IN_TURN);
+    }
+
+    #[test]
+    fn a_wait_outlives_the_memory_of_the_address_space() {
+        for count in [WAYS + 1, 2 * WAYS + 1] {
+            let trials = trials_of_the_first(&sharing(count));
+            assert!(trials <= WAYS * TRIALS_IN_TURN, "{count} spaces: {trials}");
+        }
+    }
+
+    /// It inherits the tier, and most of a window without exits.
+    #[test]
+    fn a_new_process_with_the_page_table_of_a_dead_one_soon_leaves() {
+        let mut policy = auto();
+        let now = run_soft(&mut policy, 0, 1_000_000, 20);
+        for _ in 0..DIRECT_WINDOW_EXITS - 1 {
+            policy.ran(CR3, now, 10_000_000, exits(0));
+        }
+        let mut made = 0;
+        while policy.wants_direct(true, CR3) {
+            policy.ran(CR3, now, 1_000, exits(31));
+            made += 32;
+        }
+        assert!(made <= 2 * DIRECT_WINDOW_EXITS, "{made}");
     }
 
     #[test]

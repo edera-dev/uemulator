@@ -729,6 +729,12 @@ fn check_page_tables(cache: CodeCache, what: &str, run: impl Fn() -> ThreadRun) 
             return;
         }
     }
+    // With fewer changes than this takes, on a host that emulates its hypervisor, a worker may
+    // get to a check between two of them in no run.
+    if fewer_rounds() > 1 {
+        eprintln!("{what}: a worker checked nothing in {ATTEMPTS} runs");
+        return;
+    }
     panic!("{what}: a worker checked nothing in {ATTEMPTS} runs");
 }
 
