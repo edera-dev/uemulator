@@ -497,6 +497,11 @@ fn compute(word: u32, state: &mut State) {
                     }
                     result = read(rn).plus(operand);
                 }
+            } else if word & 0x1f20_0000 == 0x0b20_0000 {
+                // add and sub, extended register: 31 is the stack pointer to those that set no
+                // flags. The generator has only compares of this form, so nothing is said of the
+                // result, and one into the stack pointer loses it.
+                to_stack_pointer = bits(word, 29, 1) == 0;
             } else if word & 0x7fe0_ffe0 == 0x2a00_03e0 {
                 result = read(rm);
             } else if word & 0x7fe0_0c00 == 0x1a80_0000 {
@@ -1023,6 +1028,25 @@ mod tests {
         };
         assert_eq!(code(false), Ok(()));
         assert!(code(true).is_err());
+    }
+
+    #[test]
+    fn the_stack_pointer_plus_an_extended_register_is_not_the_frame() {
+        const ADD_SP_SP_X9: u32 = 0x8b29_63ff;
+        const ADD_X2_SP_X9: u32 = 0x8b29_63e2;
+        assert!(checked(|asm| asm.code.push(ADD_SP_SP_X9)).is_err());
+        assert!(
+            checked(|asm| {
+                asm.code.push(ADD_X2_SP_X9);
+                asm.ldr(0, 2, 0);
+            })
+            .is_err()
+        );
+        let compared = checked(|asm| {
+            asm.cmp_sign_extended_word(8, 9);
+            asm.ldr(0, SP, 0);
+        });
+        assert_eq!(compared, Ok(()));
     }
 
     #[test]
