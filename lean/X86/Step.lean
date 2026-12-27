@@ -475,16 +475,17 @@ def execVector (form : VecForm) (insn : VecInsn) : Exec M Unit := do
         Fp.mul f c (Vec.element _ x (lane * inLane + i)) (Vec.element _ y (lane * inLane + i))
       else { value := Fp.zero f false }
     let mut raised ← reportFloat form (products.flatten.map (·.exceptions))
-    -- neighbours are added until one sum is left
+    -- the products are added to shuffles of themselves, so every element has the same sum but, of
+    -- several NaNs, the one that its own order puts first
     let mut sums := products
-    for _ in [0:inLane.log2] do
-      sums := sums.map (pairSums f c)
+    for stage in [0:inLane.log2] do
+      sums := sums.map (shuffledSums f c (2 ^ stage) (stage = 0 && inLane = 4))
       raised ← reportFloat form (sums.flatten.map (·.exceptions)) raised
     put dst (Vec.build 512 n (bits / n) fun i =>
       if imm.testBit (i % inLane) then
         match sums[i / inLane]? with
-        | some (sum :: _) => sum.value
-        | _ => 0
+        | some sums => (sums[i % inLane]?.map (·.value)).getD 0
+        | none => 0
       else 0)
   | .floatFlags signals f a b =>
     let c ← floatControl form
@@ -692,9 +693,13 @@ where
     | none => c
   narrowOutcome (n : Nat) (r : Fp.Outcome 64) : Fp.Outcome n :=
     { r with value := r.value.setWidth n }
-  pairSums (f : Fp.Format) (c : Fp.Control) : List (Fp.Outcome f.width) → List (Fp.Outcome f.width)
-    | a :: b :: rest => Fp.add f c a.value b.value :: pairSums f c rest
-    | rest => rest
+  /-- Each element and the one at `distance`, in this order or, `swapped`, the other. -/
+  shuffledSums (f : Fp.Format) (c : Fp.Control) (distance : Nat) (swapped : Bool)
+      (values : List (Fp.Outcome f.width)) : List (Fp.Outcome f.width) :=
+    let value (i : Nat) := (values[i]?.map (·.value)).getD 0
+    (List.range values.length).map fun i =>
+      if swapped then Fp.add f c (value (i ^^^ distance)) (value i)
+      else Fp.add f c (value i) (value (i ^^^ distance))
 
 /-- An MMX instruction leaves the x87 stack with its top at register 0 and no register empty, or
 with `emms` all of them (SDM vol. 1, 9.5). -/

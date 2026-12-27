@@ -64,15 +64,15 @@ def VectorOutcome.add (a b : VectorOutcome) : VectorOutcome :=
     messages := a.messages ++ b.messages }
 
 /-- Counts one case. `what` is what a flag the model does not define is listed under. -/
-def VectorOutcome.count (out : VectorOutcome) (title what : String) (verdict : StepVerdict)
-    (disputed : Array String) : VectorOutcome :=
+def VectorOutcome.count (out : VectorOutcome) (title : Thunk String) (what : String)
+    (verdict : StepVerdict) (disputed : Array String) : VectorOutcome :=
   let out := { out with
     cases := out.cases + 1, disputed := out.disputed ++ disputed.map (s!"{·} {what}") }
   match verdict with
   | .passed => { out with passed := out.passed + 1 }
   | .failed found =>
     let lines := "\n    ".intercalate (found.toList.take 12)
-    { out with failed := out.failed + 1, messages := out.messages.push s!"{title}\n    {lines}" }
+    { out with failed := out.failed + 1, messages := out.messages.push s!"{title.get}\n    {lines}" }
   | .notModelled what =>
     { out with notModelled := out.notModelled + 1, reasons := out.reasons.push what }
   | .unspecified what =>

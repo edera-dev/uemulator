@@ -1,9 +1,9 @@
 #!/bin/sh
 # Builds the Lean package in lean/ (which checks its proofs), compares its reading of the corpus
-# with the Python one, and runs its model on every case, on a sample of every operation table (or
-# with --full on whole tables), on every single-step trace, vector and integer form,
-# footprint, fault priority, x87 stack and x87 transcendental, and its decoder on the opcode maps.
-# Other arguments go to `hwcorpus check`:
+# with the Python one, and runs its model on every case, on a sample of every operation table and of
+# the floating-point operations (or with --full on all of them), on every single-step trace, vector
+# and integer form, footprint, fault priority, x87 stack and x87 transcendental, and its decoder on
+# the opcode maps. Other arguments go to `hwcorpus check`:
 #
 #     hack/hwcorpus/lean.sh [--full] [--fuel N] [--show N] [CATEGORY...]
 #
@@ -60,6 +60,8 @@ echo
 "$hwcorpus" footprints "$data/priority.bin" --full || status=1
 echo
 "$hwcorpus" stacks "$data" || status=1
+echo
+"$hwcorpus" operations "$data" $full || status=1
 echo
 "$hwcorpus" transcendentals "$data" || status=1
 echo
