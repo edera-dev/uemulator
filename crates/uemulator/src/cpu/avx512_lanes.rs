@@ -117,7 +117,13 @@ impl Cpu {
             self.zmm(i.rm as usize)[0] & size_mask_wide(source_bytes)
         } else {
             let address = self.evex_address(i, next, source_bytes)?;
-            self.read(address, source_bytes as u8)? as u128
+            let suppress = self.repeated_block_mask(i, bytes, source_bytes, element);
+            let access = if suppress.is_some() {
+                element
+            } else {
+                source_bytes
+            };
+            self.load_vector(address, source_bytes, access, suppress)?[0]
         };
         let mut value = [0u128; LANES];
         for k in 0..bytes / source_bytes {
@@ -126,6 +132,24 @@ impl Cpu {
         }
         self.commit_masked(i, i.reg as usize, element, bytes, &value);
         Ok(())
+    }
+
+    /// The elements of a memory block repeated over a vector that are read at all: those the write
+    /// mask lets through in at least one of the copies.
+    fn repeated_block_mask(
+        &self,
+        i: &Insn,
+        bytes: usize,
+        block: usize,
+        element: usize,
+    ) -> Option<u64> {
+        if i.evex_mask == 0 {
+            return None;
+        }
+        let mask = self.write_mask(i);
+        let per_block = block / element;
+        let used = (0..bytes / block).fold(0, |used, copy| used | mask >> (copy * per_block));
+        Some(used & ((1 << per_block) - 1))
     }
 
     /// vbroadcast{f,i}32x4/64x2 (`block` 16) and the x8/x4 forms (`block` 32): a memory block
@@ -146,7 +170,8 @@ impl Cpu {
             return Err(Exception::invalid_opcode());
         }
         let address = self.evex_address(i, next, block)?;
-        let chunk = self.load_vector(address, block, element, None)?;
+        let suppress = self.repeated_block_mask(i, bytes, block, element);
+        let chunk = self.load_vector(address, block, element, suppress)?;
         let lanes_per_block = block / LANE_BYTES;
         let mut value = [0u128; LANES];
         for (lane, slot) in value.iter_mut().enumerate().take(bytes / LANE_BYTES) {
@@ -223,6 +248,9 @@ impl Cpu {
         }
         let address = self.evex_address(i, next, block)?;
         let mask = self.write_mask(i);
+        // Unlike other masked stores this faults for the elements it leaves alone too (SDM vol. 2,
+        // exception class E6NF).
+        self.probe(address, block as u64, mem::AccessKind::Write)?;
         self.store_vector(address, &part, block, element, mask)
     }
 

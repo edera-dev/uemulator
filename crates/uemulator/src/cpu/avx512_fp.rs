@@ -782,7 +782,7 @@ impl Cpu {
             bytes: source_element,
             element: source_element,
             broadcast: false,
-            suppress: None,
+            suppress: (i.evex_mask != 0).then_some(self.write_mask(i)),
         };
         let b = self.fetch_rm(i, next, shape)?[0] as u64 & size_mask(source_element);
         let first = self.zmm(i.vex_v as usize)[0];
@@ -822,7 +822,7 @@ impl Cpu {
                 bytes: element,
                 element,
                 broadcast: false,
-                suppress: None,
+                suppress: (i.evex_mask != 0).then_some(mask),
             }
         } else {
             RmShape {
@@ -922,7 +922,7 @@ impl Cpu {
                 bytes: element,
                 element,
                 broadcast: false,
-                suppress: None,
+                suppress: (i.evex_mask != 0).then_some(self.write_mask(i)),
             };
             let op3 = self.fetch_rm(i, next, shape)?[0] as u64 & size_mask(element);
             let op2 = self.zmm(i.vex_v as usize)[0] as u64 & size_mask(element);

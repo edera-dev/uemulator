@@ -192,7 +192,8 @@ struct LaneSpec {
     rounding: Rounding,
     /// The r/m operand supplies a 128-bit shift count for every lane, not a vector.
     count_operand: bool,
-    /// Source element `k` can feed a result element other than `k` (unpacks, packs, shuffles),
+    /// Source element `k` can feed a result element other than `k` (unpacks, packs, shuffles; the
+    /// multiply-adds by decree),
     /// so a masked-out result element says nothing about which memory elements are read: the
     /// whole operand is (no fault suppression, SDM vol. 2, 2.8 exception class E4NF).
     crossing: bool,
@@ -290,6 +291,8 @@ fn crosses_elements(map: u16, opcode: u8, prefix: Prefix) -> bool {
         (1, 0x60..=0x63 | 0x67..=0x6d, P66) => true,
         // pshufb, packusdw, palignr
         (2, 0x00 | 0x2b, P66) | (3, 0x0f, P66) => true,
+        // pmaddwd and pmaddubsw stay in their element but are of the same exception class
+        (1, 0xf5, P66) | (2, 0x04, P66) => true,
         _ => false,
     }
 }
@@ -606,8 +609,10 @@ impl Cpu {
         };
         let address = self.evex_address(i, next, scale)?;
         if broadcast {
+            let elements = shape.bytes / shape.element;
+            // The mask register may well have bits set past the last element.
             let unmasked = match shape.suppress {
-                Some(mask) => mask != 0,
+                Some(mask) => mask & (u64::MAX >> (u64::BITS as usize - elements)) != 0,
                 None => true,
             };
             let value = if unmasked {
@@ -616,7 +621,7 @@ impl Cpu {
                 0
             };
             let mut out = [0u128; LANES];
-            for k in 0..shape.bytes / shape.element {
+            for k in 0..elements {
                 set_element(&mut out, shape.element, k, value);
             }
             return Ok(out);
@@ -639,9 +644,7 @@ impl Cpu {
         for k in 0..bytes / element_bytes {
             if mask >> k & 1 == 1 {
                 let at = address.wrapping_add((k * element_bytes) as u64);
-                self.translate(at, mem::AccessKind::Write, false)?;
-                let last = at.wrapping_add(element_bytes as u64 - 1);
-                self.translate(last, mem::AccessKind::Write, false)?;
+                self.probe(at, element_bytes as u64, mem::AccessKind::Write)?;
             }
         }
         let per_lane = LANE_BYTES / element_bytes;
@@ -784,7 +787,7 @@ impl Cpu {
                     bytes: spec.element,
                     element: spec.element,
                     broadcast: false,
-                    suppress: None,
+                    suppress: (i.evex_mask != 0).then_some(mask),
                 }
             } else if spec.duplicates_qwords {
                 // The legacy kernel duplicates the low qword of each lane, so an m64 loaded into
