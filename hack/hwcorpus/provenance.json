@@ -588,6 +588,8 @@
   "programs.bin": "intel-6-207-2",
   "programs32.bin": "intel-6-207-2",
   "segments.bin": "intel-6-207-2",
+  "sequences.bin": "intel-6-85-7",
+  "sequences_x87.bin": "intel-6-85-7-number2",
   "shifts.bin": "intel-6-207-2",
   "smc.bin": "intel-6-207-2",
   "sse_fp.bin": "intel-6-207-2",

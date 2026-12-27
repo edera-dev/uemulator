@@ -15,6 +15,10 @@
 // `runner --probe` reads the same input but resets only the first page of code between cases
 // and prints just u8 stop, u8 vector, u64 rip for each: enough to map which encodings exist,
 // fast enough to ask about hundreds of thousands of them (opcode_space.py).
+//
+// `runner --quick` writes the same records with 0 for the hash of a region whose runs are all there,
+// and clears only the first QUICK_CODE_BYTES of code between cases: the hashes are most of the time
+// of a short case. For programs that are replayed and thrown away (sequences.py).
 #define _GNU_SOURCE
 #include <cpuid.h>
 #include <setjmp.h>
@@ -40,6 +44,7 @@
 #define STACK_WINDOW 0x10000ull
 #define MAX_RUN_BYTES 4096
 #define PROBE_CODE_BYTES 4096
+#define QUICK_CODE_BYTES 0x10000
 #define INT3 0xcc
 
 #define OVERRIDE_RFLAGS 16
@@ -230,19 +235,26 @@ static uint64_t fnv(const uint8_t *bytes, size_t len) {
     return hash;
 }
 
+static int quick;
+
 // Hash of the final region plus the runs that differ from the initial contents, or no runs
 // (count 0xffffffff) when more than MAX_RUN_BYTES changed.
 static void region(uint64_t base, const uint8_t *now, const uint8_t *before, size_t len,
                    uint8_t **cursor) {
     uint32_t len32 = len;
-    uint64_t hash = fnv(now, len);
+    uint64_t hash = quick ? 0 : fnv(now, len);
     out(&base, 8, cursor);
     out(&len32, 4, cursor);
+    uint8_t *hash_at = *cursor;
     out(&hash, 8, cursor);
     uint8_t *count_at = *cursor;
     uint32_t count = 0, total = 0;
     out(&count, 4, cursor);
     for (size_t i = 0; i < len;) {
+        if (i + 8 <= len && !memcmp(now + i, before + i, 8)) {
+            i += 8;
+            continue;
+        }
         if (now[i] == before[i]) {
             i++;
             continue;
@@ -274,6 +286,10 @@ static void region(uint64_t base, const uint8_t *now, const uint8_t *before, siz
         i = end;
     }
     memcpy(count_at, &count, 4);
+    if (quick && count == 0xffffffff) {
+        hash = fnv(now, len);
+        memcpy(hash_at, &hash, 8);
+    }
 }
 
 static uint8_t record[1 << 20];
@@ -284,6 +300,7 @@ static int read_exact(void *buffer, size_t len) {
 
 int main(int argc, char **argv) {
     int probe = argc > 1 && !strcmp(argv[1], "--probe");
+    quick = argc > 1 && !strcmp(argv[1], "--quick");
     __asm__ volatile("rdfsbase %0" : "=r"(host_fs_base));
     // The hash State::derive's test in the Rust module pins, so the two derivations agree.
     if (argc > 1 && !strcmp(argv[1], "--derive-hash")) {
@@ -365,7 +382,8 @@ int main(int argc, char **argv) {
         struct entry_state initial = entry;
         // A segmented probe that branches backwards would run through zeroes (add [bx+si], al) and
         // around again for ever; int3 ends it.
-        memset(code, probe && entry.segmented ? INT3 : 0, probe ? PROBE_CODE_BYTES : CODE_MAP);
+        memset(code, probe && entry.segmented ? INT3 : 0,
+               probe ? PROBE_CODE_BYTES : quick ? QUICK_CODE_BYTES : CODE_MAP);
         memcpy(code + (CODE_BASE - CODE_PAGE), blob, code_len);
         memcpy(initial_code, blob, code_len);
         if (!probe) {

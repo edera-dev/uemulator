@@ -180,8 +180,9 @@ def runner_path():
     return binary
 
 
-def run_on_host(cases, blobs):
-    """Runs every case on the host CPU and stores the hardware's final state in case.expected."""
+def run_on_host(cases, blobs, *arguments):
+    """Runs every case on the host CPU and stores the hardware's final state in case.expected.
+    `arguments` go to the runner."""
     jobs = bytearray()
     for case in cases:
         code = blobs[case.blob] if case.blob is not None else case.code
@@ -189,7 +190,7 @@ def run_on_host(cases, blobs):
         jobs += struct.pack("<IQB", case.entry, case.seed, len(case.overrides))
         for reg, value in sorted(case.overrides.items()):
             jobs += struct.pack("<BQ", reg, value & (2**64 - 1))
-    result = subprocess.run([runner_path()], input=bytes(jobs), capture_output=True)
+    result = subprocess.run([runner_path(), *arguments], input=bytes(jobs), capture_output=True)
     if result.returncode != 0:
         sys.exit(f"runner failed ({result.returncode}): {result.stderr.decode()}")
     data = result.stdout
