@@ -759,7 +759,8 @@ const DOT_OUTPUT_MASK: u8 = 0xf;
 fn dot_product(fp: &mut FpEnv, double: bool, dst: u128, src: u128, selector: u8) -> u128 {
     let format = if double { DOUBLE } else { SINGLE };
     let product_mask = selector >> DOT_PRODUCT_MASK_SHIFT;
-    let output_mask = selector & DOT_OUTPUT_MASK;
+    // dppd has two lanes, and ignores the other two bits.
+    let output_mask = selector & DOT_OUTPUT_MASK & ((1 << format.lanes()) - 1);
     let mut products = [format.zero(false); 4];
     for (lane, product) in products.iter_mut().enumerate().take(format.lanes()) {
         if (product_mask >> lane) & 1 != 0 {
