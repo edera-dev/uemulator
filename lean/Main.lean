@@ -409,6 +409,19 @@ def integers (dir : System.FilePath) (o : Options) : IO UInt32 := do
       first := next
     reportGroups "integer forms" tasks o
 
+/-- The x87 register stacks, a line to a file. -/
+def stacks (dir : System.FilePath) (o : Options) : IO UInt32 := do
+  let mut tasks : Array (String × Task VectorOutcome) := #[]
+  for (file, data) in ← corpusFiles dir do
+    if isStacks data then
+      match parseStacks data with
+      | .error message => IO.eprintln s!"{file}: {message}"; return 1
+      | .ok groups =>
+        for g in groups do
+          if o.categories.isEmpty || o.categories.contains g.name then
+            tasks := tasks.push (file, Task.spawn fun () => g.replay)
+  reportGroups "x87 stacks" tasks o
+
 /-- The footprints or the fault priorities, a group to a line. `--full` replays every position, not
 only where outcomes change. -/
 def footprints (path : System.FilePath) (o : Options) : IO UInt32 := do
@@ -499,6 +512,9 @@ def main : List String → IO UInt32
     | .error message => do IO.eprintln message; return 2
   | "footprints" :: file :: options => match parseOptions options {} with
     | .ok o => footprints file o
+    | .error message => do IO.eprintln message; return 2
+  | "stacks" :: dir :: options => match parseOptions options {} with
+    | .ok o => stacks dir o
     | .error message => do IO.eprintln message; return 2
   | "transcendentals" :: dir :: options => match parseOptions options {} with
     | .ok o => transcendentals dir o
