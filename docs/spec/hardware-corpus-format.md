@@ -329,6 +329,81 @@ To be written with the format (plan 52, "Footprints, alignment checks and fault 
 
 To be written with the format (plan 52, "Memory ordering and self-modifying code").
 
+## Integer forms (`integer.bin`)
+
+One instruction with many inputs, a few hundred thousand of them. The file starts with `HWI1` and is written by `hack/hwcorpus/integer.py`; `integer.rs` reads it. An input costs about ten bytes: the starting state is computed, and only what changed is stored. As above, all numbers are little-endian and nothing is padded.
+
+| field | type | |
+|---|---|---|
+| magic | 4 bytes | `HWI1` |
+| vendor | 12 bytes | of the processor that recorded the file, from CPUID leaf 0 |
+| signature | u32 | its EAX of CPUID leaf 1: family, model, stepping |
+| memory seed | u32 | |
+| table count | u32 | |
+| tables | | each: u8 width `w`, u16 count, then that many numbers of `w` bytes |
+| group count | u32 | |
+| groups | | each: u8 length, the name |
+| form count | u32 | |
+| forms | | back to back, to the end of the file |
+
+A form:
+
+| field | type | |
+|---|---|---|
+| group | u16 | index of the name; for people |
+| mode | u8 | 1 is 64-bit code, 2 is 32-bit code |
+| code | u8 length, bytes | one instruction (several in the group `chain`) |
+| seed | u32 | |
+| first row | u32 | the number of the first row |
+| row count | u16 | |
+| mask | u16 | what is defined, for the rows that do not have their own |
+| cells | u8 count | each: u32 address, u8 size (1 to 8) |
+| columns | u8 count | each: u8 target, u16 table, u16 stride |
+| record length | u32 | bytes in the rows |
+| rows | | |
+
+### An input
+
+Row numbers count up from the first row. For row `r` every target `t` has a value: general register `t` for 0 to 15, RFLAGS for 16, and cell `t - 17` from there on. It is found so:
+
+1. Start the generator of HWC1 (`draw()`) with the state `seed * 2^32 + r * 2^8 + t`. The value is `integer()`, or `draw() & 0x8d5` for RFLAGS. Unlike in HWC1, every value has a generator of its own, so one can be computed without the others.
+2. rsp is 0x800000 instead.
+3. For each column with that target, in order: the value is `table[(r / stride) mod count]`, rounding down. The last one counts.
+4. In 32-bit code, registers are cut to 32 bits (r8 to r15 too).
+
+RFLAGS then has bit 1 and IF set besides. Vector and x87 state are not part of these cases.
+
+Memory below 4 GiB is less than HWC1's:
+
+| linear address | | at the start |
+|---|---|---|
+| 0x400000 to 0x40ffff | read, write, no execute | the first 0xf000 bytes drawn, then zeros |
+| 0x7ff000 to 0x800fff | read, write, no execute | drawn |
+| 0x1000000 to 0x1003fff | read, write, execute | 0xF4 (`hlt`) but for the code, at 0x1000200 |
+
+The drawn bytes are the same for the whole file: one generator, started with `memory seed * 2^32 + 0xff`, gives an `integer()` for each 8 bytes, the first range and then the second. The cells of a row are written over them in order, the low bytes of each value.
+
+Everything else is as for HWC1: ring 3, the segments, the control registers, how a fault in the upper half is reported (Linux does it from 0x7ffffffff000 on, a page before the end of the lower half).
+
+### A row
+
+The instruction runs once. It ends at a `hlt` (wherever a jump went: the code pages are full of them) or at an exception. The row holds, in this order:
+
+| field | type | present if the header has |
+|---|---|---|
+| header | u8 | |
+| mask | u16 | 0x80 |
+| vector, error code, CR2 | u8, LEB128, LEB128 | 0x20: it ended in an exception. CR2 only for vector 14 |
+| rip | LEB128 | 0x10 |
+| RFLAGS | LEB128 | 0x08 |
+| register count | u8 | the low three bits are 7; otherwise they are the count |
+| registers | | each: u8 number, u8 byte mask, and the new value of each byte in the mask, lowest first |
+| memory | u8 count | 0x40. Each: LEB128 address minus 0x400000, LEB128 length, the bytes at the end |
+
+rip is stored as its exclusive or with where it would be anyway: the end of the instruction, or for an exception its start. **At a `hlt` it is the address of the `hlt`**, not one past it as in HWC1. RFLAGS is stored as its exclusive or with the starting value, without RF. Bytes and registers that are not listed are unchanged. Every byte that is listed changed.
+
+The mask has the arithmetic flags that both manuals define after this instruction with this input, and in bit 1 whether they define its registers and memory: that is clear for `bsf` and `bsr` of zero, `shld` and `shrd` of 16 bits by more than 16, `bswap` of 16 bits, and a `popa` that faults half way. Bit 5 says the same of bits 63:32 of rcx, rsi and rdi: clear for a repeated string instruction with a 67 prefix in 64-bit code that has no element to do or faults on the first. Intel's processors clear the upper halves even then; AMD's leave them. The bits of RFLAGS outside 0x8d5 are always defined. After an exception all flags are, whatever the mask says of them; bits 1 and 5 still count. What is not defined is recorded all the same: it is what this processor did.
+
 ## Vector forms (`vector_*.bin`)
 
 One instruction with several starting states, in a few dozen bytes a case. `vector_runner.c` records them, `vector.rs` replays them and `vector.py` drives both.

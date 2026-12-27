@@ -1901,6 +1901,16 @@ impl Cpu {
         }
     }
 
+    /// The #GP(0) an access to `linear` would raise. An operand that reaches out of the lower half
+    /// raises it before the page fault of its first page, so whoever translates page by page asks
+    /// about the last one first.
+    fn check_canonical(&self, linear: u64) -> ExecResult<()> {
+        if self.efer & EFER_LMA == 0 || self.is_canonical_linear(linear) {
+            return Ok(());
+        }
+        Err(Exception::general_protection(0))
+    }
+
     /// Guest load of `size` bytes (1, 2, 4 or 8). The fast path needs the whole access inside
     /// the page the tag covers: the tag only describes one page, and the next page may map
     /// anywhere, so a straddling access translates and reads each page separately.
@@ -1943,12 +1953,10 @@ impl Cpu {
             return Ok(self.phys_read(pa, size));
         }
         let first_len = PAGE_SIZE as usize - offset;
+        let next_page = (linear & !PAGE_OFFSET_MASK).wrapping_add(PAGE_SIZE);
+        self.check_canonical(next_page)?;
         let first_pa = self.translate(linear, AccessKind::Read, supervisor)?;
-        let second_pa = self.translate(
-            (linear & !PAGE_OFFSET_MASK).wrapping_add(PAGE_SIZE),
-            AccessKind::Read,
-            supervisor,
-        )?;
+        let second_pa = self.translate(next_page, AccessKind::Read, supervisor)?;
         let low = self.phys_read(first_pa, first_len as u8);
         let high = self.phys_read(second_pa, size - first_len as u8);
         Ok(low | (high << (8 * first_len)))
@@ -1997,12 +2005,10 @@ impl Cpu {
             return Ok(());
         }
         let first_len = PAGE_SIZE as usize - offset;
+        let next_page = (linear & !PAGE_OFFSET_MASK).wrapping_add(PAGE_SIZE);
+        self.check_canonical(next_page)?;
         let first_pa = self.translate(linear, AccessKind::Write, supervisor)?;
-        let second_pa = self.translate(
-            (linear & !PAGE_OFFSET_MASK).wrapping_add(PAGE_SIZE),
-            AccessKind::Write,
-            supervisor,
-        )?;
+        let second_pa = self.translate(next_page, AccessKind::Write, supervisor)?;
         self.phys_write(first_pa, first_len as u8, val);
         self.phys_write(second_pa, size - first_len as u8, val >> (8 * first_len));
         Ok(())
