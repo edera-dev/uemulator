@@ -325,12 +325,21 @@ def lacks_an_instruction(case, recorded):
     return recorded.end == FAULTED and stop_of(case)[0] == STOP_HALTED
 
 
+def is_one_instruction(case, code):
+    """Whether only `hlt` follows the first instruction. `choose` keeps nothing of such a case, so
+    it does not matter that this host lacks the instruction."""
+    window = code.code[case.entry:case.entry + 15]
+    _text, length = code.disassemble(window + bytes(15), case.entry)
+    return code.code[case.entry + length:][:1] == b"\xf4"
+
+
 def committed(options=()):
     cases = [case for category in SELECTED for case in read_corpus(category)]
     codes = codes_of(cases)
     outlined = outlines(cases, SELECTION_CAP)
     lacking = [case.name for case, (recorded, _outline) in zip(cases, outlined)
-               if lacks_an_instruction(case, recorded)]
+               if lacks_an_instruction(case, recorded)
+               and not is_one_instruction(case, codes[case.code, case.compat32()])]
     if lacking:
         sys.exit(f"this host lacks instructions of {len(lacking)} cases, {lacking[0]} the first")
     steps, _kept = choose(cases, outlined, codes)
