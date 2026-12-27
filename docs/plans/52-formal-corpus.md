@@ -348,40 +348,42 @@ The model covers the general-register instructions in 64-bit, 32-bit and 16-bit 
 |---|---|---|---|---|---|---|
 | alu, shifts, muldiv, bmi, flow, strings, addressing | 4946 | 4946 | 0 | 0 | 0 | 0 |
 | bits | 564 | 552 | 0 | 12 | 0 | 0 |
-| moves | 829 | 813 | 0 | 0 | 16 | 0 |
-| faults | 1193 | 1158 | 0 | 3 | 28 | 4 |
+| moves | 829 | 829 | 0 | 0 | 0 | 0 |
+| faults | 1193 | 1169 | 0 | 3 | 17 | 4 |
 | system | 1069 | 888 | 0 | 0 | 179 | 2 |
 | sse_int, sse_fp, avx, lanes, crypto | 3011 | 3011 | 0 | 0 | 0 | 0 |
 | avx512 | 1390 | 1378 | 0 | 0 | 12 | 0 |
 | mmx | 302 | 302 | 0 | 0 | 0 | 0 |
-| smc | 1114 | 917 | 0 | 0 | 197 | 0 |
+| smc | 1114 | 929 | 0 | 0 | 185 | 0 |
 | stepping | 195 | 181 | 0 | 0 | 14 | 0 |
 | undefined | 1145 | 1127 | 0 | 18 | 0 | 0 |
-| sweep64 | 13256 | 12307 | 0 | 15 | 934 | 0 |
-| sweep32 | 7017 | 6536 | 0 | 8 | 473 | 0 |
+| sweep64 | 13256 | 12311 | 0 | 15 | 930 | 0 |
+| sweep32 | 7017 | 6538 | 0 | 8 | 471 | 0 |
 | sweep_vex, sweep_vex32 | 3104 | 3084 | 0 | 0 | 20 | 0 |
 | sweep_evex, sweep_evex32 | 5556 | 5526 | 0 | 0 | 30 | 0 |
 | programs, programs32 (10,000 instructions at most) | 1540 | 770 | 0 | 1 | 0 | 769 |
-| compiled64, compiled32 (the same) | 1000 | 919 | 0 | 8 | 2 | 71 |
+| compiled64, compiled32 (the same) | 1000 | 921 | 0 | 8 | 0 | 71 |
 | x87 | 882 | 825 | 0 | 57 | 0 | 0 |
 | state | 424 | 417 | 0 | 7 | 0 | 0 |
 | undefined_state | 371 | 352 | 0 | 6 | 13 | 0 |
 | approx_forms | 244 | 0 | 0 | 0 | 244 | 0 |
-| segments | 2837 | 2776 | 0 | 45 | 4 | 12 |
-| code16 | 2797 | 2480 | 0 | 10 | 300 | 7 |
+| segments | 2837 | 2780 | 0 | 45 | 0 | 12 |
+| code16 | 2797 | 2484 | 0 | 10 | 296 | 7 |
 | sequences | 2636 | 2410 | 0 | 120 | 72 | 34 |
 | sequences_x87 | 35 | 35 | 0 | 0 | 0 | 0 |
-| all | 57457 | 53710 | 0 | 310 | 2538 | 899 |
+| all | 57457 | 53765 | 0 | 310 | 2483 | 899 |
 
-With `--fuel 300000` 2399 of the 2540 compiled programs run to their end and match, 130 are longer still, nine scan a zero and two use `cmpxchg8b` or `cmpxchg16b`; that run takes twenty minutes.
+With `--fuel 300000` 2399 of the 2540 compiled programs run to their end and match, 130 are longer still, nine scan a zero and two use `cmpxchg8b` or `cmpxchg16b`, which the model did not have then; that run takes twenty minutes.
 
 **The tables** are the stronger evidence for each operation. The model reproduces 901 of the 903, 849 of them over every input: 105 million executions with no difference but for 168 the model leaves open, scans of zero, in ten minutes (`lean.sh --full`). The other 52, of 2^32 inputs and more, were replayed on some blocks each. Not run are two of `bf16` conversions, which the model does not have. In the default mode `lean.sh` takes a sample of each table and leaves out 139 whose results were not kept and whose blocks are large.
 
-**The traces** say where an instruction of a longer case goes wrong, which its end does not. `hwcorpus traces` runs the model on each of the 22,487 steps, from the processor's state before it, and compares the whole state after it: 22,441 pass, none fail, 18 are scans of zero and `fbld` of bytes that are no digits, and 28 are instructions the model does not have. For the 167 traces that reach the end of a `stepping` case without `pushf`, adding up the records gives the state the case ended in at full speed. Changing one field of a record (a register, rip, a flag, MXCSR, an opmask, a vector, a byte of memory, a vector or error code, CR2, the x87 words, tags and a register, the fingerprint) made the run fail each time. It does not notice a change to a step the model does not run, nor to RFLAGS bit 1, which is always set.
+**The traces** say where an instruction of a longer case goes wrong, which its end does not. `hwcorpus traces` runs the model on each of the 22,487 steps, from the processor's state before it, and compares the whole state after it: 22,449 pass, none fail, 18 are scans of zero and `fbld` of bytes that are no digits, and 20 are instructions the model does not have. For the 167 traces that reach the end of a `stepping` case without `pushf`, adding up the records gives the state the case ended in at full speed. Changing one field of a record (a register, rip, a flag, MXCSR, an opmask, a vector, a byte of memory, a vector or error code, CR2, the x87 words, tags and a register, the fingerprint) made the run fail each time. It does not notice a change to a step the model does not run, nor to RFLAGS bit 1, which is always set.
 
 **The vector forms**: 113,164 pass and none fail; the 2,944 of `vector_added.bin` are read, and are instructions the model does not have. They found one error in a model that passed everything else: `emms` also moves the top of the x87 stack to register 0, which no ordinary case shows, as each starts with the top there. Flipping the low bit of each byte of `vector_found.bin` in turn made the run fail for every byte of a result.
 
-**The opcode maps**: the decoder says #UD exactly where the processor did, in all six, for the 460,906 encodings it decides. The others are opcodes it does not know, defined or not, which it calls not modelled and never #UD; 2,444 encodings the maps do not compare.
+**The integer forms**: all 285,529 rows of `integer.bin` are read, their starting states derived from the format's description, and 282,750 pass, none fail. 2,536 are open: double shifts past the width (1,725), rows the corpus does not compare (a repeated string instruction with a 67 prefix and nothing to do), scans of zero, `bswap` of 16 bits and `enter` that faults part way. 243 are what the model does not have, `popf` of AC and TF and the port and ring 0 instructions. They found nothing wrong with it, and brought `cmpxchg8b` and `cmpxchg16b`: of the two only the second has to be aligned, both write back what they read when the compare fails, and change ZF alone. With one bit flipped in the records of 400 forms 396 of them fail, and the other four bits are flags the manuals leave undefined.
+
+**The opcode maps**: the decoder says #UD exactly where the processor did, in all six, for the 460,912 encodings it decides. The others are opcodes it does not know, defined or not, which it calls not modelled and never #UD; 2,444 encodings the maps do not compare.
 
 **The x87.** What the manuals leave open is marked in the state: bits of the status word (C1 after `fcomi`, the exceptions a transcendental may find), registers with a transcendental's result, and the pointers where a recording has none. The replay compares every other bit, also where a case's mask ignores C0, C2 and C3: these processors leave them as they were, a measured choice that the model names (`State.processor`), as it names the CPUID bits that say what FCS, FDS, FOP and FDP are. An instruction that shows an open bit ends the case as unspecified; so do `fbld` of bytes that are no digits and an `xrstor` of the x87 that faults on MXCSR. `hwcorpus transcendentals` compares what is certain of the 6,947 x87 records of `approx.bin`: 6,601 agree, with the whole result in 2,438 of them, none disagrees, and 346 have an exception that is not masked and may or may not be found.
 

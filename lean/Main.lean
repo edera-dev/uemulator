@@ -12,6 +12,7 @@ look runs only with `--full`.
 `hwcorpus opcodes DIR [--show N]`: the model's decoder on every encoding of the opcode maps.
 `hwcorpus traces DIR [--show N] [CATEGORY...]`: the model on every recorded transition.
 `hwcorpus vectors DIR [--show N] [FILE...]`: the model on the vector forms.
+`hwcorpus integers DIR [--show N] [GROUP...]`: the model on the integer forms.
 `hwcorpus transcendentals DIR [--show N]`: what the model has of fsin and the others.
 -/
 
@@ -23,6 +24,7 @@ def usage : String :=
        hwcorpus opcodes DIR [--show N]
        hwcorpus traces DIR [--show N] [CATEGORY...]
        hwcorpus vectors DIR [--show N] [FILE...]
+       hwcorpus integers DIR [--show N] [GROUP...]
        hwcorpus transcendentals DIR [--show N]"
 
 def corpusFiles (dir : System.FilePath) : IO (Array (String × ByteArray)) := do
@@ -324,6 +326,19 @@ def traces (dir : System.FilePath) (o : Options) : IO UInt32 := do
       for message in messages.toList.take o.show' do IO.println message
     return if messages.isEmpty then 0 else 1
 
+/-- What the lines of totals leave out. -/
+def report (total : VectorOutcome) (o : Options) : IO UInt32 := do
+  for (title, keys) in [("why forms were not checked", total.reasons),
+      ("flags the corpus has and the model leaves undefined", total.disputed)] do
+    unless keys.isEmpty do
+      IO.println s!"\n{title}"
+      for (key, n) in largest (keys.foldl (·.count ·) {}) o.show' do
+        IO.println s!"{padLeft 7 (toString n)}  {key}"
+  unless total.messages.isEmpty do
+    IO.println s!"\n{total.messages.size} failures"
+    for message in total.messages.toList.take o.show' do IO.println message
+  return if total.failed = 0 then 0 else 1
+
 def vectors (dir : System.FilePath) (o : Options) : IO UInt32 := do
   if deriveVectorHash ≠ pinnedVectorHash then
     IO.eprintln s!"the derivation gives {hex deriveVectorHash.toNat}, the recorder {hex pinnedVectorHash.toNat}"
@@ -352,16 +367,44 @@ def vectors (dir : System.FilePath) (o : Options) : IO UInt32 := do
         total := total.add r
   if total.cases = 0 then IO.eprintln "no vector forms"; return 1
   show' "total" total
-  for (title, keys) in [("why forms were not checked", total.reasons),
-      ("flags the corpus has and the model leaves undefined", total.disputed)] do
-    unless keys.isEmpty do
-      IO.println s!"\n{title}"
-      for (key, n) in largest (keys.foldl (·.count ·) {}) o.show' do
-        IO.println s!"{padLeft 7 (toString n)}  {key}"
-  unless total.messages.isEmpty do
-    IO.println s!"\n{total.messages.size} failures"
-    for message in total.messages.toList.take o.show' do IO.println message
-  return if total.failed = 0 then 0 else 1
+  report total o
+
+/-- Adds up what the tasks of each group found, a line to a group. -/
+def reportGroups (title : String) (tasks : Array (String × Task VectorOutcome)) (o : Options) :
+    IO UInt32 := do
+  let mut total : VectorOutcome := {}
+  let mut groups : Array (String × VectorOutcome) := #[]
+  for (group, task) in tasks do
+    let r := task.get
+    total := total.add r
+    groups := match groups.findIdx? (·.1 = group) with
+      | some i => groups.modify i fun (name, all) => (name, all.add r)
+      | none => groups.push (group, r)
+  IO.println (row title ["runs", "passed", "failed", "unspecified", "not modelled"])
+  for (name, r) in groups.push ("total", total) do
+    IO.println (row name ([r.cases, r.passed, r.failed, r.unspecified, r.notModelled].map toString))
+  if total.cases = 0 then IO.eprintln s!"no {title}"; return 1
+  report total o
+
+/-- The integer forms, a group to a line. -/
+def integers (dir : System.FilePath) (o : Options) : IO UInt32 := do
+  match parseIntegers (← IO.FS.readBinFile (dir / "integer.bin")) with
+  | .error message => IO.eprintln message; return 1
+  | .ok file =>
+    let memory := file.memory
+    let mut tasks : Array (String × Task VectorOutcome) := #[]
+    let mut first := 0
+    while first < file.forms.size do
+      let group := file.forms[first]!.group
+      let mut next := first
+      while next < file.forms.size && next < first + chunk && file.forms[next]!.group = group do
+        next := next + 1
+      let forms := file.forms.extract first next
+      if o.categories.isEmpty || o.categories.contains group then
+        tasks := tasks.push (group, Task.spawn fun () =>
+          forms.foldl (fun out form => out.add (form.replay file.tables memory)) {})
+      first := next
+    reportGroups "integer forms" tasks o
 
 def opcodes (dir : System.FilePath) (o : Options) : IO UInt32 := do
   let mut tasks := #[]
@@ -424,6 +467,9 @@ def main : List String → IO UInt32
     | .error message => do IO.eprintln message; return 2
   | "vectors" :: dir :: options => match parseOptions options {} with
     | .ok o => vectors dir o
+    | .error message => do IO.eprintln message; return 2
+  | "integers" :: dir :: options => match parseOptions options {} with
+    | .ok o => integers dir o
     | .error message => do IO.eprintln message; return 2
   | "transcendentals" :: dir :: options => match parseOptions options {} with
     | .ok o => transcendentals dir o

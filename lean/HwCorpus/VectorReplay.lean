@@ -63,26 +63,30 @@ def VectorOutcome.add (a b : VectorOutcome) : VectorOutcome :=
     reasons := a.reasons ++ b.reasons, disputed := a.disputed ++ b.disputed
     messages := a.messages ++ b.messages }
 
+/-- Counts one case. `what` is what a flag the model does not define is listed under. -/
+def VectorOutcome.count (out : VectorOutcome) (title what : String) (verdict : StepVerdict)
+    (disputed : Array String) : VectorOutcome :=
+  let out := { out with
+    cases := out.cases + 1, disputed := out.disputed ++ disputed.map (s!"{·} {what}") }
+  match verdict with
+  | .passed => { out with passed := out.passed + 1 }
+  | .failed found =>
+    let lines := "\n    ".intercalate (found.toList.take 12)
+    { out with failed := out.failed + 1, messages := out.messages.push s!"{title}\n    {lines}" }
+  | .notModelled what =>
+    { out with notModelled := out.notModelled + 1, reasons := out.reasons.push what }
+  | .unspecified what =>
+    { out with unspecified := out.unspecified + 1, reasons := out.reasons.push s!"unspecified: {what}" }
+
 def VectorRow.replay (row : VectorRow) (name : String) : VectorOutcome := Id.run do
   let mut out : VectorOutcome := {}
   for (result, state) in row.results.zipIdx do
-    out := { out with cases := out.cases + 1 }
     let before := row.start state
     let (record, after) := result.record row.code.size before
     let (verdict, disputed) := modelStep before after record
-    for flag in disputed do out := { out with disputed := out.disputed.push s!"{flag} {name}" }
-    match verdict with
-    | .passed => out := { out with passed := out.passed + 1 }
-    | .failed found =>
-      let code := bytesAt before.mem codeBase row.code.size
-      let lines := "\n    ".intercalate (found.toList.take 12)
-      let message := s!"{name}, seed {row.seed}, state {state}, {if row.compat then 32 else 64}-bit {code}\n    {lines}"
-      out := { out with failed := out.failed + 1, messages := out.messages.push message }
-    | .notModelled what =>
-      out := { out with notModelled := out.notModelled + 1, reasons := out.reasons.push what }
-    | .unspecified what =>
-      out := { out with unspecified := out.unspecified + 1
-                        reasons := out.reasons.push s!"unspecified: {what}" }
+    let code := bytesAt before.mem codeBase row.code.size
+    let title := s!"{name}, seed {row.seed}, state {state}, {if row.compat then 32 else 64}-bit {code}"
+    out := out.count title name verdict disputed
   return out
 
 end HwCorpus

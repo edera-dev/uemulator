@@ -855,6 +855,23 @@ def exec (start : Address) : Insn → Exec M Unit
       -- memory is written back with what it held
       if dst.isMem then write a
       setReg w .rax a
+  | .cmpxchgPair w m => do
+    let size := 2 * w.bytes
+    -- only the wide one has to be aligned
+    let a ← vectorAddress m .write size (w = .b64)
+    let s ← get
+    let old := (readVector s.mem a size).setWidth (2 * w.bits)
+    let expected := (← getReg w .rdx).setWidth (2 * w.bits) <<< w.bits |||
+      (← getReg w .rax).setWidth (2 * w.bits)
+    let new := (← getReg w .rcx).setWidth (2 * w.bits) <<< w.bits |||
+      (← getReg w .rbx).setWidth (2 * w.bits)
+    let equal : Bool := old = expected
+    modify fun s => { s with
+      mem := writeVector s.mem a ((if equal then new else old).setWidth 512) size }
+    setFlags { (← getFlags) with zf := some equal }
+    if !equal then
+      setReg w .rax (old.setWidth _)
+      setReg w .rdx ((old >>> w.bits).setWidth _)
   | .wide op w src => execWide op w src
   | .imul w dst a b => do
     let x ← readOperand w a

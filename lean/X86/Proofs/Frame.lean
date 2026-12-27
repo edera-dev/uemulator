@@ -237,6 +237,11 @@ theorem keeps_popValue (h : BesideInteger p) (w : Width) :
     Keeps p (popValue w : Exec M _) := by unfold popValue; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_popValue ‹_› ..)
 
+theorem keeps_vectorAddress (m : MemOperand) (access : Access) (count : Nat) (aligned : Bool) :
+    Keeps p (vectorAddress m access count aligned : Exec M Address) := by
+  unfold vectorAddress; keeps
+macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_vectorAddress ..)
+
 theorem keeps_branchTarget (w : Width) (target : BitVec 64) :
     Keeps p (branchTarget w target : Exec M Address) := by unfold branchTarget; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_branchTarget ..)
