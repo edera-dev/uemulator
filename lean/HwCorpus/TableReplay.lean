@@ -44,7 +44,7 @@ def placeInput (s : State ProcessMemory) (place : Place) (value : Nat) (bytes : 
   | .mxcsr => return { s with mxcsr := BitVec.ofNat 32 value }
   | .memory output offset =>
     let a := BitVec.ofNat 64 ((if output then outputBuffer else inputBuffer) + offset)
-    return { s with mem := writeVector s.mem a (BitVec.ofNat 256 value) bytes }
+    return { s with mem := writeVector s.mem a (BitVec.ofNat 512 value) bytes }
   | .mask _ => throw "opmasks"
   | .stack _ | .fcw | .fsw => throw "x87"
   | .fault => throw "an input that is a fault"

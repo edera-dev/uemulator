@@ -124,6 +124,7 @@ def vectorOf : Exception → Nat × BitVec 32
   | .stack code => (12, code)
   | .protection code => (13, code)
   | .page code _ => (14, code)
+  | .floatingPoint _ => (19, 0)
 
 def hltOpcode : UInt8 := 0xf4
 
