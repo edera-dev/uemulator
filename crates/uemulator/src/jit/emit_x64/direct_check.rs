@@ -798,10 +798,10 @@ impl Checker<'_> {
                 held = state.values[place];
             }
             if stores && let Some((region, offset)) = accessed {
-                for place in GUEST_PLACES..PLACES {
+                for (place, value) in state.values.iter_mut().enumerate().skip(GUEST_PLACES) {
                     let (held, at) = field(place);
                     if held == region && at < offset + bytes && offset < at + 8 {
-                        state.values[place] = Form::of(TOP);
+                        *value = Form::of(TOP);
                     }
                 }
             }

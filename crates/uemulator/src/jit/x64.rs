@@ -546,6 +546,7 @@ pub struct Label(usize);
 /// An instruction with a `Mem::guarded` operand, by its place in the code: first byte (a fault
 /// names that), end of the operand, and where to go on.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(host_mmu), allow(dead_code))]
 pub struct Fault {
     pub start: usize,
     pub end: usize,

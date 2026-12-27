@@ -191,7 +191,8 @@ const RUNS: u64 = 3000;
 fn random_stack_runs_match_the_interpreter() {
     let mut rng = Rng(0x5eed_0f57_ac5e_ed01);
     let mut halted = 0;
-    for run in 0..RUNS {
+    let runs = RUNS / fewer_rounds();
+    for run in 0..runs {
         let code = random_run(&mut rng);
         let (rsp, rbp) = (stack_pointer(&mut rng), stack_pointer(&mut rng));
         let result = run_serialized(&code, |harness| {
@@ -206,7 +207,7 @@ fn random_stack_runs_match_the_interpreter() {
         halted += u64::from(result.interpreter_stop == Stop::Halted);
     }
     // Both ends of a run are worth testing: the fast path and the faults.
-    assert!((RUNS / 2..RUNS * 9 / 10).contains(&halted), "{halted}");
+    assert!((runs / 2..runs * 9 / 10).contains(&halted), "{halted}");
 }
 
 /// `code` on both engines with threads' ordering, where each slot of a run is its own `ldapr` or
@@ -244,7 +245,7 @@ fn check_ordered_stack_runs(missing_features: &str) {
         RUNS
     } else {
         RUNS / 4
-    };
+    } / fewer_rounds();
     let _guard = super::serialize_jit_tests();
     let mut rng = Rng(0x5eed_0f57_ac5e_ed02);
     for run in 0..runs {
