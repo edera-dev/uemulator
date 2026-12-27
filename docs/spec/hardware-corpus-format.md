@@ -98,6 +98,7 @@ Then rsp is set to 0x800000 (its draw is discarded), and the overrides are appli
 | 17 | MXCSR (low 32 bits) |
 | 18 | the x87 control word (low 16 bits) |
 | 19 | the mode: 1 is 64-bit code, 2 is 32-bit code |
+| 20 to 29 | the segments, see "Segmented cases" |
 | 40, 41 | nothing: a general register, and which of its bits are undefined at the end |
 | 42 | nothing: a bit per general register that another processor may answer differently |
 | 60 | where the code mapping is mapped a second time, for reading, writing and execution |
@@ -171,6 +172,25 @@ A region is a window of memory at the end:
 Runs ascend and do not overlap. Every byte that differs from the start is in one. A run can hold bytes that did not change: changes less than 8 bytes apart are merged. FNV-1a is `h = 0xcbf29ce484222325`, then for each byte `h = (h xor byte) * 0x100000001b3` modulo 2^64.
 
 The three regions are scratch (0x400000, 0x100000 bytes), the top of the stack (0x7f0000, 0x10000 bytes) and the blob (0x1000200, its length). **A write anywhere else is not recorded**: below 0x7f0000 or from 0x800000 up in the stack mapping, or in the code mapping outside the blob. A model that writes there has nothing to be compared with.
+
+### Segmented cases
+
+A case with override 20 (all of `segments.bin` and `code16.bin`) starts with segment registers of its own:
+
+| register | value |
+|---|---|
+| 20 | the selectors of CS (bits 15:0), SS (31:16), DS (47:32) and ES (63:48) |
+| 21 | the selectors of FS (bits 15:0) and GS (31:16) |
+| 22 to 29 | descriptors 0 to 7 of the LDT, as they are in memory |
+
+The accessed bit of every descriptor is set, because Linux sets it. CS decides the mode. The code is at the linear address it always has, and **rip, at the start and in the record, is the offset in CS**. A source that starts with `# not compared:` holds a result the manuals leave open, and the reason.
+
+The record goes on after CR2, or where CR2 would be:
+
+| field | type | |
+|---|---|---|
+| selectors | 6 × u16 | CS, SS, DS, ES, FS, GS at the end; a null one of DS, ES, FS or GS may have lost its RPL |
+| bases | 2 × u64 | of FS and GS |
 
 ### The flags mask
 

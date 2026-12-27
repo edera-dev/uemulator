@@ -11,7 +11,7 @@ use super::exception::{
 };
 use super::exec::Loc;
 use super::flags::*;
-use super::legacy::selector_is_null;
+use super::legacy::{SELECTOR_BYTES, selector_is_null};
 use super::legacy_task::general_protection_as_invalid_tss;
 use super::modes::real_mode_segment;
 use super::*;
@@ -637,6 +637,7 @@ impl Cpu {
         let Loc::Mem(address) = self.modrm_location(i, next)? else {
             return Err(Exception::invalid_opcode());
         };
+        self.check_operand_extent(i.opsize + SELECTOR_BYTES, false)?;
         let offset = self.read(address, i.opsize)?;
         let selector = self.read(address.wrapping_add(i.opsize as u64), 2)? as u16;
         let transfer = if i.reg & 7 == 3 {

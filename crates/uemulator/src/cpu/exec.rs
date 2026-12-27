@@ -419,8 +419,8 @@ impl Cpu {
     /// Segment-relative offset `a` to a linear address: the base and limit of the segment the
     /// instruction names (override prefix, else SS for `bp`/`esp`-based operands, else DS). In
     /// 64-bit mode only FS and GS have a base; ES/CS/SS/DS overrides are ignored. The limit is
-    /// checked for the first byte only, so an access that starts inside the limit and ends past
-    /// it is not caught.
+    /// checked for the first byte only: the accesses check the rest (`check_operand_extent`,
+    /// `check_within_segment`).
     pub fn linear_address(&self, i: &Insn, a: u64) -> ExecResult<u64> {
         let seg = Self::operand_segment(i);
         if !self.is_long64() {
@@ -1610,6 +1610,7 @@ impl Cpu {
     /// `0x1xx`.
     pub fn exec(&mut self, i: &Insn) -> ExecResult<()> {
         let result = self.exec_instruction(i);
+        self.checks_segment = false;
         self.forget_ac_translations();
         result
     }
@@ -1667,6 +1668,7 @@ impl Cpu {
             if self.exec_legacy(i, next)? {
                 return Ok(());
             }
+            self.checks_segment = true;
         }
         if i.vex {
             return self.exec_vex(i, next);
@@ -2565,8 +2567,10 @@ impl Cpu {
                     return Err(Exception::invalid_opcode());
                 }
                 let loc = self.modrm_location(i, next)?;
-                let v = self.read_gpr(i.reg, osz, true);
-                self.store_operand(loc, osz, i, v)?;
+                // There is no 16-bit form: 16-bit code stores 32 bits too.
+                let size = osz.max(4);
+                let v = self.read_gpr(i.reg, size, true);
+                self.store_operand(loc, size, i, v)?;
             }
             // cmpxchg8b m64 / cmpxchg16b m128 (group 9 /1 without / with REX.W)
             0x1c7 => {

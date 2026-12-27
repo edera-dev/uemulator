@@ -171,11 +171,12 @@ def assemble(cases, extra_flags=()):
 def runner_path():
     os.makedirs(BUILD, exist_ok=True)
     binary = os.path.join(BUILD, "runner")
-    sources = [os.path.join(HERE, "runner.c"), os.path.join(HERE, "enter.S")]
+    sources = [os.path.join(HERE, "runner.c"), os.path.join(HERE, "enter.S"),
+               os.path.join(HERE, "segments.h")]
     if not os.path.exists(binary) or any(
             os.path.getmtime(s) > os.path.getmtime(binary) for s in sources):
         subprocess.run(["gcc", "-O2", "-mfsgsbase", "-fno-stack-protector", "-Wall", "-Wextra", "-fPIE", "-pie", "-mavx512f",
-                        "-o", binary, *sources], check=True)
+                        "-o", binary, *sources[:2]], check=True)
     return binary
 
 
@@ -290,9 +291,21 @@ def case_names(category):
     return names
 
 
+def merged(tests, least):
+    """`tests` with neighbours joined until each has at least `least` cases."""
+    groups = [[]]
+    for test in tests:
+        if sum(count for _, _, count in groups[-1]) >= least:
+            groups.append([])
+        groups[-1].append(test)
+    return [(group[0][0] if len(group) == 1 else f"{group[0][0]}_to_{group[-1][0]}", group[0][1],
+             sum(count for _, _, count in group)) for group in groups]
+
+
 def write_tests(category, names, doc, grouped=False):
     """Writes <category>.rs: one test per case, or with `grouped` per run of cases whose names
-    differ only in their number, ignored when known_failures.txt lists it."""
+    differ only in their number, ignored when known_failures.txt lists it. `grouped` above 1 puts
+    neighbouring runs together until a test has that many cases: a test is a process under nextest."""
     known = known_failures()
     lines = [
         f"//! {doc}",
@@ -315,6 +328,8 @@ def write_tests(category, names, doc, grouped=False):
             count = len(list(run))
             tests.append((base, first, count))
             first += count
+        if grouped > 1:
+            tests = merged(tests, grouped)
     for name, index, count in tests:
         lines.append("#[test]")
         reason = known.get(f"{category}::{name}")
