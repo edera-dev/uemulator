@@ -319,3 +319,85 @@ An unmasked group is u16 form, u8 sink, u8 preloaded, u16 length and code (the s
 | memory changed | u8 | 1: the 10 bytes at the operand follow |
 
 FCW does not change. The code is a loop of `frstor [rsi]`, `cmp r9, r9`, the instruction with `[rdx]` as its memory operand, and `fnsave [rdi]`. The instruction pointers in the image are not recorded.
+
+## Vector forms (`vector_*.bin`)
+
+One instruction with several starting states, in a few dozen bytes a case. `vector_runner.c` records them, `vector.rs` replays them and `vector.py` drives both.
+
+| field | type | |
+|---|---|---|
+| magic | 4 bytes | `HWV1` |
+| processor | 3 × u8 | family, model, stepping the recording processor reports. Two processors can report the same ones; `hack/hwcorpus/provenance.json` says which one it was |
+| section count | u16 | |
+| sections | | each: u8 length and the name, a mnemonic; u32 row count; u32 bytes; the rows |
+
+A row:
+
+| field | type | |
+|---|---|---|
+| code | u8 length, bytes | exactly one instruction |
+| flags | u8 | bit 0: 32-bit code, otherwise 64-bit; bit 1: the x87 state is drawn; bits 2 and 3: number of registers set; bit 4: a vector register is shaped |
+| registers | | each: u8 general register, i32 value, sign-extended to 64 bits |
+| shaped | | if bit 4: u8 vector register, u8 shape |
+| seed | u32 | |
+| state count | u8 | |
+| results | | one for each state |
+
+State `i` starts from seed + `i`. A case is the instruction alone, in ring 3 as in [The environment](#the-environment), and its address is not part of the data: no instruction here depends on it.
+
+### The starting state of a vector form
+
+`draw()`, `integer()` and `BOUNDARIES` are those of HWC1. In this order:
+
+1. `pool`: 4 × `integer()`.
+2. The 16 general registers, `integer()` each, rsp included.
+3. RFLAGS: `draw() & 0x8d5`.
+4. MXCSR: `d = draw()`; 0x1f80 if `d` is odd, else bits 31:16 of `d`.
+5. k0 to k7. `p = draw() mod 8`: 0 for 0; all ones for 1; `1 << (draw() mod 64)` for 2; `draw() & draw()` for 3; `draw() | draw()` for 4; `draw() & 0xff` for 5; `draw()` for 6 and 7.
+6. zmm0 to zmm31: `shape = draw() mod 12`, then `fill(shape)`. For the shaped register that draw is made and discarded, and the row's shape is used.
+7. The window: 16 lines of 64 bytes from 0x404e00, each `draw() mod 12` and `fill`.
+8. If the x87 state is drawn: TOP is `draw() mod 8`, the abridged tag word the low byte of `draw()`; then for each *physical* register from 0: `fill(draw() mod 12)`, of which the first 8 bytes are the mantissa, and the low 16 bits of `draw()` as sign and exponent. Otherwise it is as after `fninit`. The control word is 0x37f in both cases, and the status word has only TOP.
+
+Then the row's registers are set, and in 32-bit code every general register is truncated to 32 bits.
+
+`fill(shape)` makes 64 bytes. "By nibbles" means that a new `draw()` is made for every 16 lanes and lane `i` takes its bits `4(i mod 16)` and up.
+
+| shape | |
+|---|---|
+| 0 | 8 × `draw()` |
+| 1, 2, 3 | byte, word, doubleword lanes from `BYTES`, `WORDS`, `DWORDS` by nibbles |
+| 4 | 8 × `integer()` |
+| 5 | `w = 1 << (draw() mod 4)`; lanes of `w` bytes, each `draw() mod (16w + 3)`: counts up to and past twice the width |
+| 6 | `p = draw() mod 8`, `b = 8 << (draw() mod 4)`; the low quadword is `draw() mod b` for `p` under 3, `b + (draw() mod 3) - 1` for `p` under 7, else `integer()`; then 7 × `draw()` |
+| 7 | `w = 1 << (draw() mod 4)`; lanes of `w` bytes, each the low bytes of `pool[n]`, `n` being two bits of a draw: a new one for every 32 lanes, lowest bits first |
+| 8 | 8 × `draw()`, then `keep = draw() & draw()`: byte `i` is zero unless bit `i` of `keep` is set |
+| 9 | bytes by nibbles: `n` is `'a' + (n mod 4)`, 15 is zero |
+| 10 | all ones if `draw()` is odd, else zero |
+| 11 | one `integer()` in all 8 quadwords |
+| 12 | 16 doubleword indices: `d = draw()`; if `d mod 4` is 0 and this is not the first, a copy of index `(d >> 2) mod i`; else `((d >> 2) mod 112) - 56` |
+| 13 | 8 of them, sign-extended to quadwords |
+| 14 | 8 of them (all drawn first), zero-extended from 32 bits, with the low half of `draw()` as the upper half |
+
+    BYTES   00 01 02 07 08 0f 10 3f 40 7e 7f 80 81 aa fe ff
+    WORDS   0000 0001 000f 0010 007f 0080 00ff 0100 7ffe 7fff 8000 8001 ff7f ff80 fffe ffff
+    DWORDS  00000000 00000001 0000001f 00000020 00007fff 00008000 0000ffff 00010000
+            7ffffffe 7fffffff 80000000 80000001 ffff7fff ffff8000 fffffffe ffffffff
+
+The two pages from 0x404000 are zero outside the window. `vector_runner --derive-hash` prints an FNV-1a hash over 64 states, and the test `state_derivation_matches_the_recorder` says over which bytes.
+
+### The result of a vector form
+
+| field | type | |
+|---|---|---|
+| outcome | u8 | 0xff: completed, rip is after the instruction. Otherwise the vector of its fault, with rip at the instruction; only 13 occurs, with error code 0 |
+| parts | u8 | which of the following there are, by bit |
+| 0: vectors | u8 count | each: u8 register, u8 form, bytes |
+| 1: masks | u8 count | each: u8 register, u8 size, the low bytes; the rest is zero |
+| 2: general registers | u8 count | the same |
+| 3: RFLAGS | u16 | the six arithmetic flags |
+| 4: memory | u8 count | runs, each: u16 offset in the window, u8 length, the bytes |
+| 5: x87 | | u16 control word, u16 status word, u8 abridged tag word, u8 bitmap of the *physical* registers that changed, 10 bytes for each |
+
+A size `n` stands for 0, 1, 2, 4, 8, 16, 32 or 64 bytes. The form of a vector is a size in bits 2:0 with bit 3 set if the rest of the register is zero and clear if it is as before; or 0x10, and then a u16 bitmap of the doublewords that changed and those doublewords.
+
+What is not listed is unchanged, and that is part of the expectation: all 32 vectors, the masks, the general registers, the six flags, MXCSR, the x87 state and both pages. The recorder refuses a row that writes outside the window, changes MXCSR or ends in any other exception. There is no mask of undefined flags, because every instruction here defines the ones it writes.
