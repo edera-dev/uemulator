@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::jit_cache::MemoryJitCacheStore;
-use crate::machine::{ExitReason, JitMode, MachineConfig, SmpMode};
+use crate::machine::{ExitReason, HostMmuMode, JitMode, MachineConfig, SmpMode};
 use crate::testkit::{MachineRun, fake_bzimage, run_machine};
 use std::time::Duration;
 
@@ -45,6 +45,8 @@ fn run(
 ) -> MachineRun {
     let store = store.clone();
     run_machine(fake_bzimage(code), JitMode::On, LIMIT, move |config| {
+        // Blocks of the direct tier are not kept, whatever the other tests run on.
+        let config = config.host_mmu(HostMmuMode::Off);
         configure(config.jit_cache(store, CACHE_BYTES))
     })
 }

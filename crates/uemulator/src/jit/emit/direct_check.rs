@@ -64,8 +64,10 @@ const UPPER_HALF_BIT: u32 = 63;
 const ZERO_REGISTER: usize = 31;
 /// `State` has sp here; register number 31 is it or zero depending on the instruction.
 const STACK_POINTER: usize = 31;
-/// Times a jump back may change what is known where it goes before what still changes is `Any`.
-const PATIENCE: u32 = 6;
+/// Times a jump back may change what is known where it goes before what still changes is `Any`,
+/// which only makes loops end. The slow paths of a run of pushes jump back too, and each has rsp
+/// a slot further down.
+const PATIENCE: u32 = 64;
 
 impl Value {
     fn below(low: i64, high: i64) -> Value {
