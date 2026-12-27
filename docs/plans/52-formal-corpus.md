@@ -111,31 +111,31 @@ A transaction may abort for no reason of the program's, so those cases retry unt
 
 **The reader and the model** are the Lean package in `lean/` (its README has the details). `hack/hwcorpus/lean.sh` builds it, compares its counts with Python's and runs the model on every case, in about a minute. The reader checks each record against its own seed: the scratch it derives, with the recorded changes laid over it, must have the hash the recorder took of the real memory. All 47,812 cases do, so the derivation, the runs and the hashes are right for a reader written from the spec alone.
 
-The model covers the general-register instructions in 64-bit and 32-bit user code: the ALU group, shifts and rotates, multiplies and divides, bit tests and scans, BMI and ADX, moves, extensions and exchanges, the stack, branches, string instructions, all addressing forms, the BCD adjustments, and page, protection, stack, divide and invalid-opcode faults with their error codes and CR2. It also has the integer, logic, shuffle, blend and move instructions on xmm and ymm registers, SSE2 to SSE4.2 and AVX2, in both encodings, with what each does to the bits above its result and which operands must be aligned. It writes and runs code through the second mapping of the `smc` cases. It stops a case at the first instruction it does not have.
+The model covers the general-register instructions in 64-bit and 32-bit user code: the ALU group, shifts and rotates, multiplies and divides, bit tests and scans, BMI and ADX, moves, extensions and exchanges, the stack, branches, string instructions, all addressing forms, the BCD adjustments, and page, protection, stack, divide and invalid-opcode faults with their error codes and CR2. It also has the integer, logic, shuffle, blend and move instructions on xmm and ymm registers, SSE2 to SSE4.2 and AVX2, in both encodings, with what each does to the bits above its result and which operands must be aligned. Floating point is IEEE 754 on bit patterns, written from the standard and the SDM and not on Lean's `Float`: binary16, 32 and 64, every rounding mode, DAZ and FTZ, the NaN rules, the MXCSR flags and #XM, for the scalar and packed arithmetic, compares and conversions of SSE to AVX2, FMA3 and F16C. It writes and runs code through the second mapping of the `smc` cases. It stops a case at the first instruction it does not have.
 
 | category | cases | passed | failed | unspecified | not modelled | too long |
 |---|---|---|---|---|---|---|
 | alu, shifts, muldiv, bmi, flow, strings, addressing | 4946 | 4946 | 0 | 0 | 0 | 0 |
 | bits | 564 | 552 | 0 | 12 | 0 | 0 |
 | moves | 829 | 809 | 0 | 0 | 20 | 0 |
-| faults | 1193 | 673 | 0 | 1 | 515 | 4 |
+| faults | 1193 | 693 | 0 | 1 | 495 | 4 |
 | system | 1069 | 151 | 0 | 0 | 918 | 0 |
-| sse_int | 584 | 570 | 0 | 0 | 14 | 0 |
-| sse_fp | 515 | 175 | 0 | 0 | 340 | 0 |
-| avx | 1227 | 796 | 0 | 0 | 431 | 0 |
-| lanes | 343 | 106 | 0 | 0 | 237 | 0 |
-| smc | 1114 | 820 | 0 | 0 | 294 | 0 |
+| sse_int | 584 | 576 | 0 | 0 | 8 | 0 |
+| sse_fp | 515 | 515 | 0 | 0 | 0 | 0 |
+| avx | 1227 | 1189 | 0 | 0 | 38 | 0 |
+| lanes | 343 | 118 | 0 | 0 | 225 | 0 |
+| smc | 1114 | 823 | 0 | 0 | 291 | 0 |
 | undefined | 1145 | 914 | 0 | 15 | 216 | 0 |
-| sweep64 | 13256 | 9728 | 0 | 3 | 3525 | 0 |
-| sweep32 | 7017 | 5126 | 0 | 2 | 1889 | 0 |
-| sweep_vex, sweep_vex32 | 3104 | 1851 | 0 | 0 | 1253 | 0 |
-| programs (10,000 instructions at most) | 1395 | 538 | 0 | 0 | 371 | 486 |
-| approx_forms, avx512, crypto, mmx, state, sweep_evex, sweep_evex32, undefined_state, x87 | 9511 | 13 | 0 | 0 | 9498 | 0 |
-| all | 47812 | 27768 | 0 | 33 | 19521 | 490 |
+| sweep64 | 13256 | 10104 | 0 | 3 | 3149 | 0 |
+| sweep32 | 7017 | 5314 | 0 | 2 | 1701 | 0 |
+| sweep_vex, sweep_vex32 | 3104 | 2817 | 0 | 0 | 287 | 0 |
+| programs (10,000 instructions at most) | 1395 | 590 | 0 | 0 | 207 | 598 |
+| approx_forms, avx512, crypto, mmx, state, sweep_evex, sweep_evex32, undefined_state, x87 | 9511 | 28 | 0 | 0 | 9483 | 0 |
+| all | 47812 | 30139 | 0 | 33 | 17038 | 602 |
 
-With `--fuel 300000`, 942 of the compiled programs run to their end and match, 379 reach an instruction the model does not have (mostly floating point and EVEX), and 74 are longer still.
+With `--fuel 300000`, in a run from before the model had floating point, 942 of the compiled programs run to their end and match, 379 reach an instruction the model does not have (mostly floating point and EVEX), and 74 are longer still.
 
-**The tables** are the stronger evidence for each operation. The model reproduces all 324 integer tables (`int/`, `int32/`) that are not of 2^32 inputs, over every one of their inputs: 87.6 million executions with no difference but for 168 the model leaves open, scans of zero, in about nine minutes (`lean.sh --full`). The other six integer tables were replayed on one block of 2^20 inputs each. The vector, floating-point and x87 tables wait for those instructions. In the default mode `lean.sh` takes a sample of each table.
+**The tables** are the stronger evidence for each operation. The model reproduces all 324 integer tables (`int/`, `int32/`) that are not of 2^32 inputs, over every one of their inputs: 87.6 million executions with no difference but for 168 the model leaves open, scans of zero, in about nine minutes (`lean.sh --full`). The other six integer tables were replayed on one block of 2^20 inputs each. Of the floating-point tables it reproduces the 84 of SSE, AVX and FMA3 instructions, every one of their 4.1 million executions: arithmetic, compares and conversions over grids of special values, all rounding modes, DAZ, FTZ and unmasked exceptions. The EVEX, AES and x87 tables wait for those instructions. In the default mode `lean.sh` takes a sample of each table.
 
 A flag the manuals leave undefined is `none` in the model, not a value. Of the 33 unspecified cases 23 are scans of zero, whose destination the SDM long left undefined, 8 double shifts past the width and one a `bswap` of 16 bits; the last is a call to a non-canonical address. Corrupting one byte of a record (a register, RFLAGS, MXCSR, rip, a memory run, a hash, the seed) made exactly that case fail or contradict its seed, each time.
 
