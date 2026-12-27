@@ -318,10 +318,10 @@ def execBcd (op : BcdOp) : Exec M Unit := do
 
 /-! ### Vectors -/
 
-def getVec (r : VecReg) : Exec M (BitVec 256) := return ((← get).vec[r]).setWidth 256
+def getVec (r : VecReg) : Exec M (BitVec 512) := return ((← get).vec[r]).setWidth 512
 
 /-- Writes a result of the form's size. -/
-def setVec (form : VecForm) (dst : VecReg) (value : BitVec 256) : Exec M Unit := do
+def setVec (form : VecForm) (dst : VecReg) (value : BitVec 512) : Exec M Unit := do
   let s ← get
   let mask := BitVec.twoPow 512 (8 * form.bytes) - 1
   let above := if form.vex then 0 else s.vec[dst] &&& ~~~mask
@@ -335,36 +335,60 @@ def vectorAddress (m : MemOperand) (access : Access) (count : Nat) (aligned : Bo
   checkAccess through access a count
   return a
 
-def readVec (src : VecOperand) (count : Nat) (aligned : Bool) : Exec M (BitVec 256) := do
+def readVec (src : VecOperand) (count : Nat) (aligned : Bool) : Exec M (BitVec 512) := do
   match src with
   | .reg r => getVec r
   | .mem m =>
     let a ← vectorAddress m .read count aligned
     return readVector (← get).mem a count
 
-def writeVecMemory (m : MemOperand) (count : Nat) (aligned : Bool) (value : BitVec 256) :
+def writeVecMemory (m : MemOperand) (count : Nat) (aligned : Bool) (value : BitVec 512) :
     Exec M Unit := do
   let a ← vectorAddress m .write count aligned
   modify fun s => { s with mem := writeVector s.mem a value count }
+
+/-- Reports what the elements of an instruction raised. Invalid operands, denormals and divisions by
+zero are found before any result is made, so where one of them is not masked, no other element's
+result is, nor reported (SDM vol. 1, 11.5.3). -/
+def reportFloat (found : List Fp.Exceptions) (earlier : Fp.Exceptions := 0) :
+    Exec M Fp.Exceptions := do
+  let s ← get
+  let masked := (Fp.Control.ofMxcsr s.mxcsr).masked
+  let all := found.foldl (· ||| ·) 0
+  let before := all &&& (Fp.invalid ||| Fp.denormal ||| Fp.divideByZero)
+  if before &&& ~~~masked ≠ 0 then raise (.floatingPoint (earlier ||| before))
+  if all &&& ~~~masked ≠ 0 then raise (.floatingPoint (earlier ||| all))
+  set { s with mxcsr := s.mxcsr ||| all.setWidth 32 }
+  return earlier ||| all
+
+/-- An operation's elements put together, and their exceptions reported. -/
+def finishFloat {n : Nat} (elements : List (Nat × Fp.Outcome n)) : Exec M (BitVec 512) := do
+  discard <| reportFloat (elements.map (·.2.exceptions))
+  return elements.foldl (fun r (i, e) => r ||| e.value.setWidth 512 <<< (n * i)) 0
+
+/-- `value` in the low `n` bits of the lane, the rest of it from `a`. -/
+def lowElement (n : Nat) (a value : BitVec 512) : BitVec 512 :=
+  let mask := BitVec.twoPow 512 n - 1
+  a &&& ~~~mask ||| value &&& mask
 
 def execVector (form : VecForm) (insn : VecInsn) : Exec M Unit := do
   let bits := 8 * form.bytes
   let put := setVec form
   let full (src : VecOperand) := readVec src form.bytes (!form.vex)
   match insn with
-  | .lanes op dst a b => put dst (op.eval256 (← getVec a) (← full b))
+  | .lanes op dst a b => put dst (op.evalLanes (form.bytes / 16) (← getVec a) (← full b))
   | .shift kind n dst a count =>
     let count := (← readVec count 16 (!form.vex)).setWidth 64
     put dst (Vec.mapElements n (Vec.shift kind · count.toNat) (← getVec a))
   | .extend signed narrow broad dst src =>
     let source ← readVec src (form.bytes * narrow / broad) false
-    put dst <| Vec.build 256 broad (256 / broad) fun i =>
+    put dst <| Vec.build 512 broad (bits / broad) fun i =>
       let e := Vec.element narrow source i
       if signed then e.signExtend broad else e.setWidth broad
   | .load count aligned dst src =>
-    put dst ((← readVec src count aligned) &&& (BitVec.twoPow 256 (8 * count) - 1))
+    put dst ((← readVec src count aligned) &&& (BitVec.twoPow 512 (8 * count) - 1))
   | .store count aligned first dst src =>
-    let value := (← getVec src) >>> (8 * count * first) &&& (BitVec.twoPow 256 (8 * count) - 1)
+    let value := (← getVec src) >>> (8 * count * first) &&& (BitVec.twoPow 512 (8 * count) - 1)
     match dst with
     -- vextracti128 has VEX.L for its source, and clears its destination above the lane as any
     | .reg r => put r value
@@ -372,18 +396,18 @@ def execVector (form : VecForm) (insn : VecInsn) : Exec M Unit := do
   | .insert n to from' dst a src =>
     let new := Vec.element n (← readVec src (n / 8) false) from'
     let old ← getVec a
-    put dst (Vec.build 256 n (256 / n) fun i => if i = to then new else Vec.element n old i)
+    put dst (Vec.build 512 n (bits / n) fun i => if i = to then new else Vec.element n old i)
   | .insertSingle imm dst a src =>
     let from' := match src with | .reg _ => imm >>> 6 &&& 3 | .mem _ => 0
     let new := Vec.element 32 (← readVec src 4 false) from'
     let old ← getVec a
-    put dst (Vec.build 256 32 4 fun i =>
+    put dst (Vec.build 512 32 4 fun i =>
       if imm.testBit i then 0 else if i = imm >>> 4 &&& 3 then new else Vec.element 32 old i)
-  | .fromGeneral w dst src => put dst ((← readOperand w src).setWidth 256)
+  | .fromGeneral w dst src => put dst ((← readOperand w src).setWidth 512)
   | .insertGeneral w to dst a src =>
     let new ← readOperand w src
     let old ← getVec a
-    put dst (Vec.build 256 w.bits (256 / w.bits) fun i =>
+    put dst (Vec.build 512 w.bits (bits / w.bits) fun i =>
       if i = to then new else Vec.element w.bits old i)
   | .toGeneral w first dst src =>
     let value := Vec.element w.bits (← getVec src) first
@@ -395,9 +419,9 @@ def execVector (form : VecForm) (insn : VecInsn) : Exec M Unit := do
   | .test signsOf a b =>
     let x ← getVec a
     let y ← full b
-    let looked : BitVec 256 := match signsOf with
-      | none => BitVec.twoPow 256 bits - 1
-      | some n => Vec.build 256 n (bits / n) fun _ => BitVec.twoPow n (n - 1)
+    let looked : BitVec 512 := match signsOf with
+      | none => BitVec.twoPow 512 bits - 1
+      | some n => Vec.build 512 n (bits / n) fun _ => BitVec.twoPow n (n - 1)
     let f ← getFlags
     setFlags { f with zf := some (x &&& y &&& looked == 0), cf := some (~~~x &&& y &&& looked == 0)
                       of := some false, af := some false, pf := some false, sf := some false }
@@ -405,22 +429,22 @@ def execVector (form : VecForm) (insn : VecInsn) : Exec M Unit := do
     put dst (Vec.blendBySign n (← getVec a) (← full b) (← getVec mask))
   | .broadcast n dst src =>
     let e := Vec.element n (← readVec src (n / 8) false) 0
-    put dst (Vec.build 256 n (256 / n) fun _ => e)
+    put dst (Vec.build 512 n (bits / n) fun _ => e)
   | .permuteQwords imm dst src =>
     let source ← full src
-    put dst (Vec.build 256 64 4 fun i => Vec.element 64 source (imm >>> (2 * i) &&& 3))
+    put dst (Vec.build 512 64 4 fun i => Vec.element 64 source (imm >>> (2 * i) &&& 3))
   | .permuteDwords dst a b =>
     let index ← getVec a
     let source ← full b
-    put dst (Vec.build 256 32 8 fun i =>
+    put dst (Vec.build 512 32 8 fun i =>
       Vec.element 32 source ((Vec.element 32 index i).toNat &&& 7))
   | .permuteLanes imm dst a b =>
     let x ← getVec a
     let y ← full b
-    put dst (Vec.chooseLane x y (imm >>> 4) ++ Vec.chooseLane x y imm : BitVec 256)
+    put dst (Vec.build 512 128 2 fun i => Vec.chooseLane x y (imm >>> (4 * i)))
   | .maskedLoad n dst mask src =>
     let mask ← getVec mask
-    let value ← (List.range (bits / n)).foldlM (init := 0#256) fun r i => do
+    let value ← (List.range (bits / n)).foldlM (init := 0#512) fun r i => do
       if !(Vec.element n mask i).msb then return r
       let a ← maskedAddress src .read n i
       return r ||| readVector (← get).mem a (n / 8) <<< (n * i)
@@ -433,11 +457,111 @@ def execVector (form : VecForm) (insn : VecInsn) : Exec M Unit := do
     let addresses ← selected.mapM fun i => return (i, ← maskedAddress dst .write n i)
     for (i, a) in addresses do
       modify fun s => { s with mem := writeVector s.mem a (value >>> (n * i)) (n / 8) }
+  | .float op f scalar dst a b =>
+    let c := Fp.Control.ofMxcsr (← get).mxcsr
+    let n := f.width
+    let y ← readVec b (if scalar then n / 8 else form.bytes) (!form.vex && !scalar)
+    let x ← getVec a
+    let d ← getVec dst
+    let r ← finishFloat <| (List.range (if scalar then 1 else bits / n)).map fun i =>
+      (i, op.eval f c i (Vec.element _ d i) (Vec.element _ x i) (Vec.element _ y i))
+    -- a scalar multiply-add leaves the rest of its destination, which is also an operand
+    let rest := match op with | .fma .. => d | _ => x
+    put dst (if scalar then lowElement n rest r else r)
+  | .floatHorizontal subtract f dst a b =>
+    let c := Fp.Control.ofMxcsr (← get).mxcsr
+    let n := f.width
+    let y ← full b
+    let x ← getVec a
+    let inHalf := 64 / n
+    let r ← finishFloat <| (List.range (bits / n)).map fun i =>
+      -- each lane has the sums of a's pairs and then those of b's
+      let source := if i / inHalf % 2 = 0 then x else y
+      let first := i / (2 * inHalf) * (2 * inHalf) + 2 * (i % inHalf)
+      let compute := if subtract then Fp.sub f c else Fp.add f c
+      (i, compute (Vec.element _ source first) (Vec.element _ source (first + 1)))
+    put dst r
+  | .dotProduct f imm dst a b =>
+    let c := Fp.Control.ofMxcsr (← get).mxcsr
+    let n := f.width
+    let y ← full b
+    let x ← getVec a
+    let inLane := 128 / n
+    let lanes := List.range (form.bytes / 16)
+    let products := lanes.map fun lane => (List.range inLane).map fun i =>
+      if imm.testBit (4 + i) then
+        Fp.mul f c (Vec.element _ x (lane * inLane + i)) (Vec.element _ y (lane * inLane + i))
+      else { value := Fp.zero f false }
+    let mut raised ← reportFloat (products.flatten.map (·.exceptions))
+    -- neighbours are added until one sum is left
+    let mut sums := products
+    for _ in [0:inLane.log2] do
+      sums := sums.map (pairSums f c)
+      raised ← reportFloat (sums.flatten.map (·.exceptions)) raised
+    put dst (Vec.build 512 n (bits / n) fun i =>
+      if imm.testBit (i % inLane) then
+        match sums[i / inLane]? with
+        | some (sum :: _) => sum.value
+        | _ => 0
+      else 0)
+  | .floatFlags signals f a b =>
+    let c := Fp.Control.ofMxcsr (← get).mxcsr
+    let y ← readVec b (f.width / 8) false
+    let x ← getVec a
+    let (o, exceptions) := Fp.compare f c signals (Vec.element _ x 0) (Vec.element _ y 0)
+    discard <| reportFloat [exceptions]
+    let unordered := o = .unordered
+    setFlags { (← getFlags) with
+      zf := some (o = .equal || unordered), pf := some unordered, cf := some (o = .less || unordered)
+      of := some false, sf := some false, af := some false }
+  | .convert source target rounding dst src =>
+    let c := withRounding (Fp.Control.ofMxcsr (← get).mxcsr) rounding
+    let count := bits / max source.bits target.bits
+    let bytes := count * source.bits / 8
+    let x ← readVec src bytes (!form.vex && bytes = 16)
+    let store ← match dst with
+      | .reg r => pure (put r)
+      | .mem m =>
+        -- a page that cannot be written comes before a floating-point exception
+        let a ← vectorAddress m .write (count * target.bits / 8) false
+        pure fun value => modify fun s =>
+          { s with mem := writeVector s.mem a value (count * target.bits / 8) }
+    let elements := (List.range count).map fun i =>
+      Fp.convertElement source target c ((Vec.element source.bits x i).setWidth 64)
+    discard <| reportFloat (elements.map (·.exceptions))
+    store (Vec.build 512 target.bits count fun i =>
+      match elements[i]? with | some e => e.value.setWidth _ | none => 0)
+  | .convertScalar source target dst a src =>
+    let c := Fp.Control.ofMxcsr (← get).mxcsr
+    let x ← readVec src (source.width / 8) false
+    let r := Fp.convertElement (.float source) (.float target) c
+      ((Vec.element source.width x 0).setWidth 64)
+    discard <| reportFloat [r.exceptions]
+    put dst (lowElement target.width (← getVec a) (r.value.setWidth 512))
+  | .fromInteger target w dst a src =>
+    let c := Fp.Control.ofMxcsr (← get).mxcsr
+    let r := Fp.convertElement (.integer true w.bits) (.float target) c
+      ((← readOperand w src).setWidth 64)
+    discard <| reportFloat [r.exceptions]
+    put dst (lowElement target.width (← getVec a) (r.value.setWidth 512))
+  | .toInteger source w rounding dst src =>
+    let c := withRounding (Fp.Control.ofMxcsr (← get).mxcsr) rounding
+    let x ← readVec src (source.width / 8) false
+    let r := Fp.convertElement (.float source) (.integer true w.bits) c
+      ((Vec.element source.width x 0).setWidth 64)
+    discard <| reportFloat [r.exceptions]
+    setReg w dst (r.value.setWidth _)
   | .zero all =>
     modify fun s => { s with vec := Vector.ofFn fun i =>
       -- 32-bit code leaves alone the registers it cannot name
       if i.val ≥ (if s.mode = .long64 then 16 else 8) then s.vec[i] else if all then 0 else (s.vec[i].setWidth 128).setWidth 512 }
 where
+  withRounding (c : Fp.Control) : Option Fp.Rounding → Fp.Control
+    | some rounding => { c with rounding }
+    | none => c
+  pairSums (f : Fp.Format) (c : Fp.Control) : List (Fp.Outcome f.width) → List (Fp.Outcome f.width)
+    | a :: b :: rest => Fp.add f c a.value b.value :: pairSums f c rest
+    | rest => rest
   maskedAddress (m : MemOperand) (access : Access) (n i : Nat) : Exec M Address :=
     vectorAddress { m with displacement := m.displacement + BitVec.ofNat 64 (n / 8 * i) } access
       (n / 8) false
@@ -665,7 +789,20 @@ inductive Result (M : Type) where
 def atException (e : Exception) (s : State M) (next : Address) : State M :=
   match e with
   | .breakpoint => { s with rip := next, resume := none }
+  | .floatingPoint raised =>
+    { s with mxcsr := s.mxcsr ||| raised.setWidth 32, flags := s.resume.getD s.flags, resume := none }
   | _ => { s with flags := s.resume.getD s.flags, resume := none }
+
+/-- Runs a decoded instruction of `size` bytes, to which rip points. -/
+def execute (s : State M) (insn : Insn) (size : Nat) : Result M :=
+  let next := s.rip + BitVec.ofNat 64 size
+  let next := if s.mode = .compat32 then Width.b32.truncate next else next
+  match (exec s.rip insn).run { s with rip := next } with
+  -- a repeated cmps or scas goes on only while rip stays at it
+  | .ok ((), after) => .next (if after.rip = s.rip then after else { after with resume := none })
+  | .error (.exception e) => .exception e (atException e s next)
+  | .error (.notModelled what) => .notModelled what
+  | .error (.unspecified what) => .unspecified what
 
 def step (s : State M) : Result M :=
   let bytes := fetchable s.mem s.rip maxInsnBytes
@@ -674,14 +811,6 @@ def step (s : State M) : Result M :=
   | .error .needMore => fault (fetchFault s.mem s.rip bytes.length)
   | .error .undefined => fault .invalidOpcode
   | .error (.notModelled what) => .notModelled what
-  | .ok (insn, size) =>
-    let next := s.rip + BitVec.ofNat 64 size
-    let next := if s.mode = .compat32 then Width.b32.truncate next else next
-    match (exec s.rip insn).run { s with rip := next } with
-    -- a repeated cmps or scas goes on only while rip stays at it
-    | .ok ((), after) => .next (if after.rip = s.rip then after else { after with resume := none })
-    | .error (.exception e) => .exception e (atException e s next)
-    | .error (.notModelled what) => .notModelled what
-    | .error (.unspecified what) => .unspecified what
+  | .ok (insn, size) => execute s insn size
 
 end X86

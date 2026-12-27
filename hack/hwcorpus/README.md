@@ -26,11 +26,13 @@ same cases; only the expected records could differ, where the vendors do.
 - `opcode_space.py`: enumerates every legacy, VEX and EVEX encoding and asks the host which exist.
   `sweep.py` makes a case with random operands for each, `opcode_map.py` records which are #UD
   (`gen.py opcode_map`).
+- `decode.py`, `decode_probe.c`: how long arbitrary byte strings are as instructions, and what
+  becomes of them (`docs/plans/52-formal-corpus.md`, "Decoding"). It has its own hunting mode.
 - `hunt.py`: records and replays any number of fresh cases without keeping them:
 
       python3 hack/hwcorpus/hunt.py sweep64 --seed 7 --repeats 20
 - `tables.py`, `tables_spec.py`, `tables.c`: one instruction over all its inputs or a dense grid of
-  them (`docs/plans/52-formal-corpus.md`, "Tables"), kept as hashes and, where small, in full.
+  them (`docs/spec/hardware-corpus-format.md`, "Tables"), kept as hashes and, where small, in full.
 - `undefined.py`, `undefined_table.py`, `approx.py`, `host_only.py`, `provenance.py`: what the manuals
   leave undefined or approximate, what only the recording host has, and which host that is
   (`docs/plans/52-formal-corpus.md`). `provenance.json` says which processor recorded each data file.
@@ -43,7 +45,13 @@ same cases; only the expected records could differ, where the vendors do.
 - `runner.c`, `enter.S`: run a case natively and print its record. `runner --derive-hash` prints
   the hash `state_derivation_matches_the_recorder` checks, which pins the state derivation the
   Rust side duplicates.
-- `programs/kernels.c`: the freestanding C kernels.
+- `traces.py`, `trace.c`: single-step traces of the cases the other categories have, a transition
+  per instruction (`data/traces.bin`; `docs/plans/52-formal-corpus.md`). `traces.py --full programs
+  --cases 0:64` records and replays every step under `target/`, and `--show stepping/0` prints a
+  trace. Run `traces.py` after regenerating a category it takes cases from.
+- `trace_cases.py`: the categories made for it, `stepping` and `programs32`.
+- `programs/kernels.c`: the freestanding C kernels. `programs/runtime32.c` is what the compilers
+  call from 32-bit ones.
 - `coverage.py`: which of the encodings the host has are reached by a case, by which categories and
   how often, why the rest are not, and which flags are never compared (`--missing` lists the forms;
   `--counts` only counts the cases of each file). Its tables are in `docs/plans/52-formal-corpus.md`.

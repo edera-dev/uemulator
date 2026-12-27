@@ -2,8 +2,8 @@
 
 Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 
-- `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed.
-- `X86` is a small executable model of the general-register instructions and the vector integer, logic and shuffle instructions of SSE2 to AVX2, in 64-bit and in 32-bit user code. `Alu` and `Vector` have the arithmetic as functions of bit vectors, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
+- `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed; `Tables` parses the operation tables and `TableReplay` runs the model over them.
+- `X86` is a small executable model of the general-register instructions and the vector instructions of SSE to AVX2, FMA3 and F16C, floating point included, in 64-bit and in 32-bit user code. `Alu`, `Vector` and `Float` have the arithmetic as functions of bit vectors, `FloatVector` the elements of a floating-point instruction, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
 - `X86/Proofs` has theorems about the model, for all inputs.
 
 `hwcorpus`, the program, runs the model on every recorded case and compares everything the processor left behind.
@@ -12,8 +12,9 @@ Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
     lake build                                  # here: the libraries, with their proofs, and the program
     .lake/build/bin/hwcorpus counts ../crates/uemulator/src/cpu/hwcorpus/data
     .lake/build/bin/hwcorpus check ../crates/uemulator/src/cpu/hwcorpus/data [--fuel N] [--show N] [CATEGORY...]
+    .lake/build/bin/hwcorpus tables ../crates/uemulator/src/cpu/hwcorpus/data [--full] [--executions N] [--show N] [PREFIX...]
 
-`check` exits with 1 if a case fails or a record contradicts its seed. A case is one of:
+`lean.sh --full` replays whole tables instead of a sample. `check` exits with 1 if a case fails or a record contradicts its seed. A case is one of:
 
 - **passed**: the same end (exception, error code, CR2, rip), general and vector registers, flags and memory, and no change to state the model does not have.
 - **failed**: some difference, listed.
@@ -22,9 +23,17 @@ Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 - **too long**: more than `--fuel` instructions (10000 unless given), which only the compiled programs need.
 - **inconsistent** counts records whose memory hash does not follow from the seed and the recorded changes, whatever the model says of the case.
 
+`tables` decodes each table's instruction once and executes it for each set of inputs. Where the results were kept it compares every output, at 2048 executions spread over the table, and checks that the results have the recorded hashes; where they were not, a whole block has to have the recorded hash. `--full` runs every input of the tables that have fewer than 2^32, and blocks of the others.
+
 ## Undefined flags
 
 A status flag is an `Option Bool`: `none` is a flag the manuals leave undefined, not a guess and not the value one processor happens to give. An instruction that reads one stops the run as unspecified. At the end every flag the model defines is compared with the processor, also where the corpus masks it out, and the reports list the disagreements with the corpus's masks: flags it compares that the manuals leave undefined, and flags it masks that they define.
+
+## Floating point
+
+`Float` is IEEE 754 on bit patterns, for any exponent and fraction width, without Lean's `Float`. A finite operand becomes an integer times a power of two, the operation is exact on integers, and one function rounds: there every rounding mode, tininess (judged after rounding), FTZ and the flags of an unmasked exception are decided. What the standard leaves to the implementation is x86's: the first NaN operand comes out quieted, min and max give the second operand when the two are equal or one is a NaN, and an exception found before the operation in any element hides those found after it.
+
+rcpps, rsqrtps and the AVX-512 approximations are not there: their results are the processor's own.
 
 ## Evidence and proof
 
@@ -41,4 +50,4 @@ The theorems over bit vectors are proved by `bv_decide`: a SAT solver whose cert
 
 `step` is generic in its memory (`class Memory`), so a proof can use a function from addresses to bytes where the program uses the recorder's process. An instruction is a constructor in `Insn`, a line in `Decode`, a function in `Alu` or `Vector` if it computes something new, and a case in `exec`; `check` then says at once what the silicon thinks of it. The next gaps in the corpus's own terms are in the "why cases were not checked" list it prints.
 
-What it does not have: floating-point arithmetic and MXCSR, EVEX and the opmasks, gathers, MMX, x87 and segment state, far transfers, system instructions, I/O, alignment checks, debug traps, an FS base, more than one processor.
+What it does not have: EVEX and the opmasks, gathers, MMX, x87 and segment state, far transfers, system instructions, I/O, alignment checks, debug traps, an FS base, more than one processor.

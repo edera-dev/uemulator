@@ -333,6 +333,10 @@ pub(super) fn decode_block(
         forward_targets,
         ..
     } = decoded;
+    #[cfg(test)]
+    let max_insns = cpu.test_block_insns.min(MAX_INSNS);
+    #[cfg(not(test))]
+    let max_insns = MAX_INSNS;
     insns.clear();
     insn_rips.clear();
     pages.clear();
@@ -343,7 +347,7 @@ pub(super) fn decode_block(
     let mut offset = 0usize;
     let mut crosses_page = false;
     let mut end_rip = entry_rip;
-    while insns.len() < MAX_INSNS {
+    while insns.len() < max_insns {
         let window = (bytes_left_in_page - offset).min(MAX_INSN_LEN);
         if window == 0 {
             break;

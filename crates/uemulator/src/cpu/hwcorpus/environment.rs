@@ -30,7 +30,7 @@ const USER_DS: u16 = 0x2b;
 const USER_CS: u16 = 0x33;
 /// Linear address of the GDT: in the kernel half, so that no low address is mapped which the
 /// recorder's process did not have.
-const GDT_LINEAR: u64 = 0xffff_8000_0000_0000 + GDT_BASE;
+pub(super) const GDT_LINEAR: u64 = 0xffff_8000_0000_0000 + GDT_BASE;
 const GDT_LIMIT: u16 = 127;
 const RING_3: u8 = 3;
 

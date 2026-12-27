@@ -1,4 +1,5 @@
 import X86.Alu
+import X86.Float
 
 /-!
 The state a program in ring 3 can see, and the ways a step can end.
@@ -54,6 +55,8 @@ inductive Exception where
   | stack (code : BitVec 32)
   | protection (code : BitVec 32)
   | page (code : BitVec 32) (address : Address)
+  /-- #XM: a SIMD floating-point exception MXCSR does not mask, with the flags it leaves there. -/
+  | floatingPoint (flags : Fp.Exceptions)
 deriving DecidableEq, Repr
 
 /-- Why an instruction does not complete. -/
@@ -72,6 +75,7 @@ structure State (M : Type) where
   /-- During an instruction, the address of the next one. -/
   rip : Address
   flags : Flags
+  mxcsr : BitVec 32
   mode : CodeMode
   mem : M
   /-- Between the iterations of a repeated cmps or scas, the flags from before it: a fault gives
@@ -107,11 +111,11 @@ def setReg (width : Width) (r : Reg) (value : BitVec width.bits) : Exec M Unit :
   modify (·.setReg width r value)
 
 /-- `count` bytes of memory, which `checkAccess` has allowed. -/
-def readVector [Memory M] (m : M) (a : Address) (count : Nat) : BitVec 256 :=
+def readVector [Memory M] (m : M) (a : Address) (count : Nat) : BitVec 512 :=
   (List.range count).foldl
-    (fun r i => r ||| (Memory.read m (a + BitVec.ofNat 64 i)).setWidth 256 <<< (8 * i)) 0
+    (fun r i => r ||| (Memory.read m (a + BitVec.ofNat 64 i)).setWidth 512 <<< (8 * i)) 0
 
-def writeVector [Memory M] (m : M) (a : Address) (value : BitVec 256) (count : Nat) : M :=
+def writeVector [Memory M] (m : M) (a : Address) (value : BitVec 512) (count : Nat) : M :=
   (List.range count).foldl
     (fun m i => Memory.write m (a + BitVec.ofNat 64 i) (value.extractLsb' (8 * i) 8)) m
 

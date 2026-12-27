@@ -1068,6 +1068,11 @@ pub(crate) struct Cpu {
     /// `jit::helpers::histogram_key`), counted only when debugging: what is left to lower.
     #[snapshot(skip)]
     pub helper_histogram: Option<alloc::collections::BTreeMap<u64, u64>>,
+    /// Test knob: the instructions a JIT block may have, below `jit::blocks::MAX_INSNS`. With 1,
+    /// `Harness::run(1)` is one instruction on the JIT too (`hwcorpus::trace`).
+    #[cfg(test)]
+    #[snapshot(skip)]
+    pub test_block_insns: usize,
     /// How many #VMEXITs of each exit code (with the port number for I/O exits, see
     /// `svm::exit_histogram_key`) the guest hypervisor took, counted only when debugging.
     #[snapshot(skip)]
@@ -1519,6 +1524,8 @@ impl Cpu {
             slow_access_insn: 0,
             trace: None,
             helper_histogram: None,
+            #[cfg(test)]
+            test_block_insns: usize::MAX,
             svm_exit_histogram: None,
             #[cfg(jit_stats)]
             jit_transitions: [0; crate::jit::transitions::TRANSITION_KINDS],

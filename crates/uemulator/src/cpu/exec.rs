@@ -2207,6 +2207,10 @@ impl Cpu {
             // group 4/5: inc, dec, call, jmp, push
             0xfe | 0xff => {
                 let size = if op == 0xfe { 1 } else { osz };
+                // Before the operand's segment is checked: #UD, not #GP.
+                if i.reg & 7 > if op == 0xfe { GROUP5_DEC } else { GROUP5_PUSH } {
+                    return Err(self.unimplemented_opcode(i));
+                }
                 let loc = self.modrm_location(i, next)?;
                 match i.reg & 7 {
                     GROUP5_INC | GROUP5_DEC => {
