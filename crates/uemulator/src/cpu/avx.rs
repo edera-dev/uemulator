@@ -360,6 +360,14 @@ impl Cpu {
                 return Err(Exception::general_protection(0));
             }
         }
+        const MOVDDUP: u8 = 0x12;
+        let duplicates_qwords = map == OPCODE_MAP_0F && opcode == MOVDDUP && i.rep == 2;
+        if two_lanes && duplicates_qwords && i.md != MODRM_MOD_REGISTER {
+            // The upper half of each lane is read although it goes nowhere, and an operand of 32
+            // bytes is exempt from alignment checks, which the qwords the kernel reads are not.
+            let address = self.linear_address(i, self.effective_address(i, next))?;
+            self.probe(address, 32, super::mem::AccessKind::Read)?;
+        }
         if two_lanes && matches!(form.dest, Dest::Rm) && i.md != MODRM_MOD_REGISTER {
             // The lanes are stored one after the other below.
             let address = self.linear_address(i, self.effective_address(i, next))?;
@@ -374,7 +382,14 @@ impl Cpu {
                 legacy.disp = legacy.disp.wrapping_add(16);
                 legacy.imm = upper_lane_immediate(map, opcode, i.p66, i.imm);
             }
-            let outcome = self.run_vex_lane(&mut legacy, next, form, destination, merges, vvvv);
+            let mut run = |cpu: &mut Cpu| {
+                cpu.run_vex_lane(&mut legacy, next, form, destination, merges, vvvv)
+            };
+            let outcome = if two_lanes {
+                self.unchecked_alignment(run)
+            } else {
+                run(self)
+            };
             if lane == 1 {
                 core::mem::swap(&mut self.xmm, &mut self.ymm_hi);
             }

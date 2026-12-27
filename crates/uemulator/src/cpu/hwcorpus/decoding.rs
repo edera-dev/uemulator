@@ -242,9 +242,6 @@ struct Prober {
     code_page: u64,
     fetch_error: u32,
     jit: bool,
-    mode: Mode,
-    /// Whether to report what `is_known` knows too.
-    strict: bool,
 }
 
 /// What one instruction did: `None` for the fetch fault a string that is too short ends in.
@@ -295,8 +292,6 @@ impl Prober {
             code_page,
             fetch_error: PF_USER_FETCH | if no_execute { PF_PRESENT } else { 0 },
             jit,
-            mode,
-            strict: false,
         }
     }
 
@@ -451,12 +446,6 @@ impl Prober {
             return None;
         }
         let seen = self.run(&string[..length]);
-        if let Ok(Some((got, _))) = seen
-            && !self.strict
-            && is_known(&string[..length], self.mode, expected, got)
-        {
-            return None;
-        }
         match &seen {
             Ok(Some((got, value)))
                 if *got == expected
@@ -480,15 +469,6 @@ fn without_prefixes(string: &[u8], mode: Mode) -> &[u8] {
     &string[string.iter().take_while(prefix).count()..]
 }
 
-/// A bug known and not fixed, told from others by what it looks like. The ignored test below says
-/// when it is gone and this can be deleted.
-fn is_known(string: &[u8], mode: Mode, outcome: Outcome, seen: Outcome) -> bool {
-    // cmps reads [rdi] first on hardware, and CR2 is its address when neither is there.
-    matches!(without_prefixes(string, mode)[0], 0xa6 | 0xa7)
-        && outcome == Outcome::PageFault
-        && matches!(seen, Outcome::PageFault | Outcome::Protection)
-}
-
 /// The opcode a string comes down to, to list like failures together.
 fn opcode_of(string: &[u8], mode: Mode) -> String {
     let code = without_prefixes(string, mode);
@@ -507,7 +487,6 @@ fn replay(
     data: &[u8],
     jit: bool,
     stride: usize,
-    strict: bool,
     wanted: impl Fn(&Section) -> bool,
 ) -> (usize, String) {
     let listed: usize =
@@ -519,7 +498,6 @@ fn replay(
         if jit && !prober.jit {
             return (1, String::new());
         }
-        prober.strict = strict;
         let mut details = section.details.iter();
         for (index, (&packed, &mark)) in section.outcomes.iter().zip(&section.marks).enumerate() {
             let outcome = OUTCOMES[(packed >> 4) as usize];
@@ -569,7 +547,7 @@ fn replay(
 
 #[track_caller]
 fn check(data: &[u8], jit: bool, stride: usize, wanted: impl Fn(&Section) -> bool) {
-    let (replayed, report) = replay(data, jit, stride, false, wanted);
+    let (replayed, report) = replay(data, jit, stride, wanted);
     assert!(replayed > 0, "nothing to replay");
     assert!(report.is_empty(), "{report}");
 }
@@ -626,16 +604,6 @@ fn the_jit_agrees() {
     check(FORMS, true, STRIDE, |_| true);
 }
 
-/// Fails while `is_known` still has something to excuse.
-#[test]
-#[ignore = "cmps reads its operands the other way around"]
-fn known_differences_are_gone() {
-    for data in [RANDOM, FORMS] {
-        let (_, report) = replay(data, false, 1, true, |_| true);
-        assert!(report.is_empty(), "{report}");
-    }
-}
-
 /// `decode.py --hunt`: replays the file `UEMULATOR_HWCORPUS_HUNT` names on both engines.
 #[test]
 #[ignore = "needs a file recorded by hack/hwcorpus/decode.py"]
@@ -644,7 +612,7 @@ fn replay_file() {
     let data = std::fs::read(&path).unwrap();
     let mut failed = false;
     for jit in [false, true] {
-        let (replayed, report) = replay(&data, jit, 1, false, |_| true);
+        let (replayed, report) = replay(&data, jit, 1, |_| true);
         let engine = if jit { "JIT" } else { "interpreter" };
         println!("{engine}: {replayed} strings replayed\n{report}");
         failed |= !report.is_empty();

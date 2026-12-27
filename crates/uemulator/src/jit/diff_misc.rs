@@ -1019,6 +1019,58 @@ fn an_sse_instruction_after_an_mmx_one_still_raises_ud_without_osfxsr() {
     check_stop_with(&code, without_osfxsr, fault(6, None));
 }
 
+/// An MMX instruction reports a pending x87 exception like an x87 one, also when an instruction of
+/// its own block, after another MMX one, has just unmasked it.
+#[test]
+fn an_mmx_instruction_raises_a_pending_x87_exception() {
+    const FCW_UNMASKED: u16 = 0x0340;
+    const FSW_INVALID: u16 = 1;
+    const CR0_NE: u64 = 1 << 5;
+    const VECTOR_X87_FLOATING_POINT: u8 = 16;
+    let forms: [&[u8]; 8] = [
+        &[0x0f, 0x6f, 0xc1],       // movq mm0, mm1
+        &[0x0f, 0x6f, 0x03],       // movq mm0, [rbx]
+        &[0x0f, 0x7f, 0x03],       // movq [rbx], mm0
+        &[0x0f, 0x6e, 0xc0],       // movd mm0, eax
+        &[0x0f, 0xfd, 0xc1],       // paddw mm0, mm1
+        &[0x0f, 0x71, 0xf0, 0x03], // psllw mm0, 3
+        &[0x0f, 0xd7, 0xc1],       // pmovmskb eax, mm1
+        &[0x0f, 0x77],             // emms
+    ];
+    for form in forms {
+        // paddw mm2, mm3; fldcw [rbx]; form; hlt
+        let code = [&[0x0f, 0xfd, 0xd3, 0xd9, 0x2b], form, &[0xf4]].concat();
+        let setup = |harness: &mut Harness| {
+            sse_setup(harness);
+            harness.cpu.cr0 |= CR0_NE;
+            harness.cpu.fsw = FSW_INVALID;
+            let control = harness.cpu.gpr[3];
+            harness.write(control, &FCW_UNMASKED.to_le_bytes());
+        };
+        check_stop_with(&code, setup, fault(VECTOR_X87_FLOATING_POINT, None));
+    }
+}
+
+/// cmps reads [rdi] before [rsi], so its page fault is the one of [rdi] when both are absent.
+#[test]
+fn cmps_reads_the_destination_first() {
+    const RSI: usize = 6;
+    const RDI: usize = 7;
+    const VECTOR_PAGE_FAULT: u8 = 14;
+    // Beyond what the harness's page tables map.
+    const ABSENT: u64 = 0x4000_0000_0000;
+    for size in [&[0xa6][..], &[0xa7], &[0x66, 0xa7], &[0x48, 0xa7]] {
+        let code = [size, &[0xf4]].concat();
+        let setup = |harness: &mut Harness| {
+            sse_setup(harness);
+            harness.cpu.gpr[RSI] = ABSENT;
+            harness.cpu.gpr[RDI] = ABSENT + 0x1000;
+        };
+        let result = check_stop_with(&code, setup, fault(VECTOR_PAGE_FAULT, Some(0)));
+        assert_eq!(result.interpreter.cpu.cr2, ABSENT + 0x1000);
+    }
+}
+
 /// A LOCK prefix on anything but a read-modify-write of memory is #UD, also in the middle of a
 /// block whose other instructions run inline.
 #[test]
