@@ -16,6 +16,7 @@
 
 use super::decode::{CodeMode, Insn, VEX_OP_FLAG};
 use super::exception::Exception;
+use super::mem::AccessKind;
 use super::sse::Prefix;
 use super::sse::ext::{Op, decode_op};
 use super::sys::CR0_TS;
@@ -360,10 +361,15 @@ impl Cpu {
                 return Err(Exception::general_protection(0));
             }
         }
-        if two_lanes && matches!(form.dest, Dest::Rm) && i.md != MODRM_MOD_REGISTER {
-            // The lanes are stored one after the other below.
+        if two_lanes && i.md != MODRM_MOD_REGISTER {
+            // The lanes are read or stored one after the other below, but a page fault for the
+            // upper one comes before anything the lower one does.
+            let access = match form.dest {
+                Dest::Rm => AccessKind::Write,
+                _ => AccessKind::Read,
+            };
             let address = self.linear_address(i, self.effective_address(i, next))?;
-            self.probe(address, 32, super::mem::AccessKind::Write)?;
+            self.probe(address, 32, access)?;
         }
         self.vex_active = true;
         for lane in 0..if two_lanes { 2 } else { 1 } {

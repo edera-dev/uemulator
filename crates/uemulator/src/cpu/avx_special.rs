@@ -5,6 +5,7 @@
 
 use super::decode::{EVEX_OP_FLAG, Insn, VEX_OP_FLAG};
 use super::exception::Exception;
+use super::mem::AccessKind;
 use super::sse::Prefix;
 use super::sse::evex::misc::{VNNI_FIRST_OPCODE, VNNI_LAST_OPCODE, vnni_dword};
 use super::sse::ext::{Op, decode_op};
@@ -766,6 +767,11 @@ impl Cpu {
                     }
                     self.set_vector(reg, halves[0], halves[1], l);
                 } else {
+                    // A store that faults has written nothing.
+                    for k in (0..count).filter(|&k| active(k)) {
+                        let at = address.wrapping_add((k * element_bytes) as u64);
+                        self.probe(at, element_bytes as u64, AccessKind::Write)?;
+                    }
                     for k in 0..count {
                         if active(k) {
                             let source = if k * element_bytes < LANE_BYTES {
