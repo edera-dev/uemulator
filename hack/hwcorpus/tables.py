@@ -1,5 +1,5 @@
 """Operation tables: one instruction over its whole input space where that is small, over a dense
-grid where it is not, recorded on the host by tables.c. docs/plans/52-formal-corpus.md ("Tables")
+grid where it is not, recorded on the host by tables.c. docs/spec/hardware-corpus-format.md ("Tables")
 specifies the format of data/tables.txt and data/tables.bin, which this writes.
 
     python3 hack/hwcorpus/tables.py                      # record every table

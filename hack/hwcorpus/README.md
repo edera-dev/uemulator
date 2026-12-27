@@ -30,7 +30,7 @@ same cases; only the expected records could differ, where the vendors do.
 
       python3 hack/hwcorpus/hunt.py sweep64 --seed 7 --repeats 20
 - `tables.py`, `tables_spec.py`, `tables.c`: one instruction over all its inputs or a dense grid of
-  them (`docs/plans/52-formal-corpus.md`, "Tables"), kept as hashes and, where small, in full.
+  them (`docs/spec/hardware-corpus-format.md`, "Tables"), kept as hashes and, where small, in full.
 - `undefined.py`, `undefined_table.py`, `approx.py`, `host_only.py`, `provenance.py`: what the manuals
   leave undefined or approximate, what only the recording host has, and which host that is
   (`docs/plans/52-formal-corpus.md`). `provenance.json` says which processor recorded each data file.

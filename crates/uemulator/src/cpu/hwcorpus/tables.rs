@@ -1,6 +1,6 @@
 //! Operation tables: one instruction over its whole input space where that is small and over a
 //! dense grid where it is not, recorded by `hack/hwcorpus/tables.py`, which also describes them
-//! (`docs/plans/52-formal-corpus.md`, "Tables", has the format). A table's guest loop reads input
+//! (`docs/spec/hardware-corpus-format.md`, "Tables", has the format). A table's guest loop reads input
 //! records from one buffer and stores the instruction's outputs in another; here it runs on the
 //! interpreter and on the JIT, and the outputs must hash to what the host's did. Enumerating the
 //! inputs, laying out the records and hashing them is duplicated from `tables.c`.

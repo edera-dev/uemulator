@@ -667,6 +667,17 @@ def atException (e : Exception) (s : State M) (next : Address) : State M :=
   | .breakpoint => { s with rip := next, resume := none }
   | _ => { s with flags := s.resume.getD s.flags, resume := none }
 
+/-- Runs a decoded instruction of `size` bytes, to which rip points. -/
+def execute (s : State M) (insn : Insn) (size : Nat) : Result M :=
+  let next := s.rip + BitVec.ofNat 64 size
+  let next := if s.mode = .compat32 then Width.b32.truncate next else next
+  match (exec s.rip insn).run { s with rip := next } with
+  -- a repeated cmps or scas goes on only while rip stays at it
+  | .ok ((), after) => .next (if after.rip = s.rip then after else { after with resume := none })
+  | .error (.exception e) => .exception e (atException e s next)
+  | .error (.notModelled what) => .notModelled what
+  | .error (.unspecified what) => .unspecified what
+
 def step (s : State M) : Result M :=
   let bytes := fetchable s.mem s.rip maxInsnBytes
   let fault (e : Exception) := Result.exception e (atException e s s.rip)
@@ -674,14 +685,6 @@ def step (s : State M) : Result M :=
   | .error .needMore => fault (fetchFault s.mem s.rip bytes.length)
   | .error .undefined => fault .invalidOpcode
   | .error (.notModelled what) => .notModelled what
-  | .ok (insn, size) =>
-    let next := s.rip + BitVec.ofNat 64 size
-    let next := if s.mode = .compat32 then Width.b32.truncate next else next
-    match (exec s.rip insn).run { s with rip := next } with
-    -- a repeated cmps or scas goes on only while rip stays at it
-    | .ok ((), after) => .next (if after.rip = s.rip then after else { after with resume := none })
-    | .error (.exception e) => .exception e (atException e s next)
-    | .error (.notModelled what) => .notModelled what
-    | .error (.unspecified what) => .unspecified what
+  | .ok (insn, size) => execute s insn size
 
 end X86
