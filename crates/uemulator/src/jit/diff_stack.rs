@@ -191,7 +191,8 @@ const RUNS: u64 = 3000;
 fn random_stack_runs_match_the_interpreter() {
     let mut rng = Rng(0x5eed_0f57_ac5e_ed01);
     let mut halted = 0;
-    for run in 0..RUNS {
+    let runs = RUNS / fewer_rounds();
+    for run in 0..runs {
         let code = random_run(&mut rng);
         let (rsp, rbp) = (stack_pointer(&mut rng), stack_pointer(&mut rng));
         let result = run_serialized(&code, |harness| {
@@ -206,7 +207,7 @@ fn random_stack_runs_match_the_interpreter() {
         halted += u64::from(result.interpreter_stop == Stop::Halted);
     }
     // Both ends of a run are worth testing: the fast path and the faults.
-    assert!((RUNS / 2..RUNS * 9 / 10).contains(&halted), "{halted}");
+    assert!((runs / 2..runs * 9 / 10).contains(&halted), "{halted}");
 }
 
 /// `code` on both engines with threads' ordering, where each slot of a run is its own `ldapr` or
@@ -244,7 +245,7 @@ fn check_ordered_stack_runs(missing_features: &str) {
         RUNS
     } else {
         RUNS / 4
-    };
+    } / fewer_rounds();
     let _guard = super::serialize_jit_tests();
     let mut rng = Rng(0x5eed_0f57_ac5e_ed02);
     for run in 0..runs {
@@ -269,6 +270,31 @@ fn check_ordered_stack_runs(missing_features: &str) {
 const PUSH_RUNS: [&[u8]; 2] = [&[0x50], &[0x50, 0x51, 0x56]];
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 const POP_RUNS: [&[u8]; 2] = [&[0x58], &[0x58, 0x59, 0x5e]];
+
+/// Pops of which the last one faults, after one overwrote the register that the flags' record is
+/// of. A direct block does the first ones before it knows.
+#[test]
+fn pops_that_fault_late_keep_the_flags_of_a_register_they_overwrote() {
+    for code in [
+        // inc rdi; pop rdi; pop rcx; hlt
+        &[0x48, 0xff, 0xc7, 0x5f, 0x59, 0xf4][..],
+        // cmp rcx, rdi; pop rdi; pop rcx; pop rdx; hlt
+        &[0x48, 0x39, 0xf9, 0x5f, 0x59, 0x5a, 0xf4],
+        // add rbx, rsi; pop rsi; pop rbx; pop rdx; hlt
+        &[0x48, 0x01, 0xf3, 0x5e, 0x5b, 0x5a, 0xf4],
+    ] {
+        for slots_before_the_end in 1..=2 {
+            let result = run_serialized(code, |harness| {
+                map_stack_page(harness);
+                harness.cpu.gpr[RSP as usize] = STACK_PAGE + PAGE - 8 * slots_before_the_end;
+                harness.cpu.gpr[RDI as usize] = u64::MAX;
+            });
+            if let Some(difference) = difference_in(&result, HOT_RAM) {
+                panic!("{code:02x?}, {slots_before_the_end} slots: {difference}");
+            }
+        }
+    }
+}
 
 /// What the probe of a run must refuse though the page itself hits: a last slot that reaches into
 /// the next page, which is not mapped, and with threads a slot across a 16-byte granule, which

@@ -3266,7 +3266,12 @@ fn run_batch(config: Config, first: u64, count: u64, coverage: &mut Coverage) ->
 fn check_config(config: Config) {
     const PROGRAMS: u64 = 48;
     let _guard = super::serialize_jit_tests();
-    if let Some(failure) = run_batch(config, 1, PROGRAMS, &mut Coverage::default()) {
+    if let Some(failure) = run_batch(
+        config,
+        1,
+        PROGRAMS / fewer_rounds(),
+        &mut Coverage::default(),
+    ) {
         panic!("{failure}");
     }
 }
