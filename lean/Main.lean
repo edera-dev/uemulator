@@ -15,6 +15,9 @@ look runs only with `--full`.
 `hwcorpus integers DIR [--show N] [GROUP...]`: the model on the integer forms.
 `hwcorpus footprints FILE [--full] [--show N] [GROUP...]`: the model on `footprint.bin` or
 `priority.bin`, where outcomes change or at every position.
+`hwcorpus stacks DIR [--show N] [GROUP...]`: the model on the x87 register stacks.
+`hwcorpus operations DIR [--full] [--show N] [PREFIX...]`: the model on the floating-point
+operations, some control words for each form or all.
 `hwcorpus transcendentals DIR [--show N]`: what the model has of fsin and the others.
 -/
 
@@ -28,6 +31,8 @@ def usage : String :=
        hwcorpus vectors DIR [--show N] [FILE...]
        hwcorpus integers DIR [--show N] [GROUP...]
        hwcorpus footprints FILE [--full] [--show N] [GROUP...]
+       hwcorpus stacks DIR [--show N] [GROUP...]
+       hwcorpus operations DIR [--full] [--show N] [PREFIX...]
        hwcorpus transcendentals DIR [--show N]"
 
 def corpusFiles (dir : System.FilePath) : IO (Array (String × ByteArray)) := do
@@ -422,6 +427,25 @@ def stacks (dir : System.FilePath) (o : Options) : IO UInt32 := do
             tasks := tasks.push (file, Task.spawn fun () => g.replay)
   reportGroups "x87 stacks" tasks o
 
+/-- The floating-point operations, a line to a file. -/
+def operations (dir : System.FilePath) (o : Options) : IO UInt32 := do
+  let mut tasks : Array (String × Task VectorOutcome) := #[]
+  for (file, data) in ← corpusFiles dir do
+    if isOperations data then
+      let parsed := do
+        let f ← runReader readOperationFile data
+        return (f.tables, ← f.sets.mapM (runReader readOperandSet))
+      match parsed with
+      | .error message => IO.eprintln s!"{file}: {message}"; return 1
+      | .ok (tables, sets) =>
+        for (name, bytes) in tables do
+          if o.categories.isEmpty || o.categories.any (name.startsWith ·) then
+            tasks := tasks.push (file, Task.spawn fun () =>
+              match runReader (readOperation name sets) bytes with
+              | .ok t => t.replay o.full
+              | .error message => { cases := 1, failed := 1, messages := #[s!"{name}: {message}"] })
+  reportGroups "operations" tasks o
+
 /-- The footprints or the fault priorities, a group to a line. `--full` replays every position, not
 only where outcomes change. -/
 def footprints (path : System.FilePath) (o : Options) : IO UInt32 := do
@@ -515,6 +539,9 @@ def main : List String → IO UInt32
     | .error message => do IO.eprintln message; return 2
   | "stacks" :: dir :: options => match parseOptions options {} with
     | .ok o => stacks dir o
+    | .error message => do IO.eprintln message; return 2
+  | "operations" :: dir :: options => match parseOptions options {} with
+    | .ok o => operations dir o
     | .error message => do IO.eprintln message; return 2
   | "transcendentals" :: dir :: options => match parseOptions options {} with
     | .ok o => transcendentals dir o

@@ -16,4 +16,6 @@ import HwCorpus.Footprints
 import HwCorpus.FootprintReplay
 import HwCorpus.Stacks
 import HwCorpus.StackReplay
+import HwCorpus.Operations
+import HwCorpus.OperationReplay
 import HwCorpus.Approx

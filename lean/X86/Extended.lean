@@ -303,6 +303,9 @@ def remainder (nearest : Bool) (a b : Extended) : Option (Outcome 80 × Nat) :=
       let value := ofParts (if rest = 0 then negative else negative') rest low
       some (operate false [a, b] fun () => { value }, q)
   | .infinite _, _ => whole (operate false [a, b] fun () => invalidResult)
+  -- a pseudo-denormal comes out as the normal number it is
+  | .finite negative m e, .infinite _ =>
+    whole (operate false [a, b] fun () => { value := ofParts negative m e })
   | _, _ => whole (operate false [a, b] fun () => { value := a })
 
 /-- The order and what comparing raises: a quiet comparison takes only a signalling NaN or an

@@ -405,7 +405,9 @@ def reduce (c : Control) (mode : Rounding) (quietly : Bool) (places : Nat) (a : 
     | .finite negative m e =>
       let (n, _) := roundToInteger mode negative m (-places - e)
       let (rest, exponent) := exactSum negative m e (!negative) n (-places)
-      let r := roundInt f { c with rounding := mode } (mode = .down) rest exponent
+      -- it cannot raise underflow, so FZ works with that unmasked too
+      let c := { c with rounding := mode, masked := c.masked ||| underflow }
+      let r := roundInt f c (mode = .down) rest exponent
       -- the difference is seldom inexact, and nothing else is reported of it
       { r with exceptions := if quietly then 0 else r.exceptions &&& inexact }
     | _ => { value := zero f false }
