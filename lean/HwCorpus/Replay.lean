@@ -74,6 +74,10 @@ def directionBit : Nat := 10
 def vectorAt (bytes : ByteArray) (offset : Nat) : BitVec 512 :=
   BitVec.ofNat 512 <| Nat.fold 64 (fun i _ n => n * 256 + (bytes.get! (offset + 63 - i)).toNat) 0
 
+/-- What fninit leaves, but for a control word the case may choose. -/
+def freshX87 (control : Nat) : X86.X87 :=
+  { control := .ofNat 16 control, status := 0, valid := 0, registers := .replicate 8 0 }
+
 def initialState (initial : Initial) (blob : ByteArray) (entry : Nat) : State ProcessMemory :=
   let bit (i : Nat) : Flag := some (initial.rflags >>> i.toUInt64 &&& 1 = 1)
   { gpr := Vector.ofFn fun i => (initial.gpr[i.toNat]!).toBitVec
@@ -82,6 +86,8 @@ def initialState (initial : Initial) (blob : ByteArray) (entry : Nat) : State Pr
     flags := { cf := bit 0, pf := bit 2, af := bit 4, zf := bit 6, sf := bit 7, of := bit 11
                df := false }
     mxcsr := initial.mxcsr.toBitVec
+    opmask := Vector.ofFn fun i => (initial.opmask[i.toNat]!).toBitVec
+    x87 := freshX87 (initial.fcw.toNat)
     mode := match initial.mode with | .long64 => .long64 | .compat32 => .compat32
     mem := { scratch := initial.scratch, code := blob
              codeAlias := (initial.codeAlias.getD 0).toNat } }
@@ -157,6 +163,21 @@ def memoryDifferences (m : ProcessMemory) (regions : Array Region) : Array Strin
               found := found.push s!"memory {hex a}: unchanged on hardware, model {hex value.toNat}"
   return found
 
+def x87Differences (start : X86.X87) (expected : Option X87) (s : X86.X87) : Array String := Id.run do
+  let top := s.status.toNat >>> 11 % 8
+  -- the corpus has the registers from the top of the stack
+  let register (i : Nat) := (s.registers[(top + i) % 8]!).toNat
+  let (control, status, valid, st) := match expected with
+    | some x => (x.fcw.toNat, x.fsw.toNat, x.ftw.toNat, fun i =>
+      Nat.fold 10 (fun j _ n => n * 256 + (x.st.get! (10 * i + 9 - j)).toNat) 0)
+    | none => (start.control.toNat, start.status.toNat, start.valid.toNat, fun _ => 0)
+  let mut found := #[]
+  for (name, want, have') in [("fcw", control, s.control.toNat), ("fsw", status, s.status.toNat),
+      ("x87 tags", valid, s.valid.toNat)]
+      ++ (List.range 8).map fun i => (s!"st{i}", st i, register i) do
+    if want ≠ have' then found := found.push s!"{name}: hardware {hex want}, model {hex have'}"
+  return found
+
 def compare (case : Case) (initial : Initial) (e : Exception) (s : State ProcessMemory) :
     Array String × Array String × Array String := Id.run do
   let x := case.expected
@@ -198,8 +219,12 @@ def compare (case : Case) (initial : Initial) (e : Exception) (s : State Process
   -- The model has none of this state, so an instruction it knows must not have changed it.
   if x.mxcsr.toBitVec ≠ s.mxcsr then
     found := found.push s!"mxcsr: hardware {hex x.mxcsr.toNat}, model {hex s.mxcsr.toNat}"
-  if x.x87.isSome || x.opmask.any Option.isSome then
-    found := found.push "opmask or x87 state changed"
+  found := found ++ x87Differences (freshX87 initial.fcw.toNat) x.x87 s.x87
+  for i in [0:8] do
+    let want := (x.opmask[i]!).getD initial.opmask[i]!
+    let have' := s.opmask[Fin.ofNat 8 i]
+    if want.toBitVec ≠ have' then
+      found := found.push s!"k{i}: hardware {hex want.toNat}, model {hex have'.toNat}"
   for i in [0:zmmCount] do
     let want := match x.zmm[i]! with
       | some bytes => vectorAt bytes 0
