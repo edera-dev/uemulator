@@ -72,6 +72,10 @@ struct Form {
 }
 
 impl Form {
+    fn order(&self) -> ([(Atom, i64); TERMS], i64) {
+        (self.terms, self.constant)
+    }
+
     fn constant(constant: i64) -> Form {
         Form {
             terms: [(TOP, 0); TERMS],
@@ -225,11 +229,27 @@ impl State {
         Form::of(atom)
     }
 
+    /// Drops the proofs that nothing can come to need: every address is made of the values held.
+    /// Fewer proofs allow less, so this is safe whatever it drops.
+    fn forget_unused_proofs(&mut self) {
+        let values = &self.values;
+        let is_held = |atom: Atom| values.iter().any(|value| value.mentions(atom));
+        self.proofs
+            .retain(|proof| proof.terms().iter().all(|term| is_held(term.0)));
+        self.proofs.sort_by_key(Form::order);
+        self.proofs.dedup();
+    }
+
+    /// Whether `form` is known to have bit 63 clear, in a state from `forget_unused_proofs`: the
+    /// proofs are sorted.
     fn proves(&self, form: &Form) -> bool {
-        match form.as_constant() {
-            Some(constant) => constant >= 0,
-            None => self.proofs.contains(form),
-        }
+        // Seen with bit 63 clear, a constant that has it set says that nothing gets here.
+        form.as_constant().is_some_and(|constant| constant >= 0) || self.has_proof(form)
+    }
+
+    fn has_proof(&self, form: &Form) -> bool {
+        let found = self.proofs.binary_search_by_key(&form.order(), Form::order);
+        found.is_ok()
     }
 
     /// Whether `bytes` at `form` are the guest's, or nobody's.
@@ -282,6 +302,11 @@ impl Join {
 
     /// Makes `state` from `ways`, at `pc`. Whether it changed.
     fn update(&mut self, pc: usize) -> bool {
+        /// A proof can be said with any of the names whose values share its atom, so their number
+        /// may double with every name. To leave some out is safe: it allows less.
+        const MOST_CANDIDATES: usize = 512;
+        /// By then every name is given, and what the names are proven of only gets less.
+        const SETTLED: usize = 2 * PLACES;
         let name = |place: Place| atom(Origin::Merge, pc, place);
         let first = self.ways.values().next().expect("a join has a way there");
         let mut values = first.values;
@@ -299,6 +324,9 @@ impl Join {
                 // What was proven of the value, said of its name.
                 let mine = way.values[place];
                 for at in 0..candidates.len() {
+                    if candidates.len() >= MOST_CANDIDATES.max(2 * way.proofs.len()) {
+                        break;
+                    }
                     let proof = candidates[at];
                     // Adding `times * (name - mine)`, which is 0.
                     let times = mine.terms().iter().find_map(|&(atom, coefficient)| {
@@ -307,11 +335,21 @@ impl Join {
                     });
                     if let Some(times) = times {
                         let rest = proof.add(&mine, times.wrapping_neg());
-                        candidates.push(rest.add(&Form::of(name(place)), times));
+                        let renamed = rest.add(&Form::of(name(place)), times);
+                        // The values of a loop's names are often of each other: with a copy for
+                        // each way to say the same there would be no end of them.
+                        if !candidates.contains(&renamed) {
+                            candidates.push(renamed);
+                        }
                     }
                 }
             }
             proofs.extend(candidates);
+        }
+        proofs.sort_by_key(Form::order);
+        proofs.dedup();
+        if self.changes > SETTLED {
+            proofs.retain(|proof| self.state.has_proof(proof));
         }
         // However they were found, only what every way proves with its own values for the names is
         // true here. All names at once: in a loop those values can have the name's last ones in
@@ -335,8 +373,6 @@ impl Join {
                     !there.is_unknown() && way.proves(&there)
                 })
         });
-        proofs.sort_by_key(|proof| (proof.terms, proof.constant));
-        proofs.dedup();
         let state = State {
             values,
             proofs,
@@ -415,8 +451,9 @@ fn writes(insn: &Insn) -> Option<u16> {
     let register_form = insn.md == MODRM_MOD_REGISTER;
     if insn.evex {
         return match insn.op & MAP_AND_OPCODE {
-            // cvt(t)ss2si, cvt(t)ss2usi and what shares their opcodes, pextrw
-            0x12c | 0x12d | 0x178..=0x17d | 0x1c5 => None,
+            // cvt(t)ss2si, cvt(t)ss2usi and pextrw. What shares their opcodes writes a vector
+            // register, for which this only says too much.
+            0x12c | 0x12d | 0x178..=0x17d | 0x1c5 => Some(1 << (insn.reg & 15)),
             // movd, movq, pextr, extractps: to memory only the store
             0x17e | 0x314..=0x317 if register_form => Some(1 << (insn.rm & 15)),
             // The rest is for vector and mask registers alone, but for kmov, which is VEX.
@@ -429,6 +466,7 @@ fn writes(insn: &Insn) -> Option<u16> {
     let bit = |register| 1u16 << lower::named_register(insn, register, size).0;
     let rm = if register_form { bit(insn.rm) } else { 0 };
     let reg = bit(insn.reg);
+    let count = if insn.rep != 0 { 1u16 << RCX } else { 0 };
     const RAX_RDX: u16 = 1 << RAX | 1 << RDX;
     match insn.op & !VEX_OP_FLAG {
         // cmpxchg, xadd, xchg, cmpxchg16b
@@ -449,9 +487,17 @@ fn writes(insn: &Insn) -> Option<u16> {
         0x1ae => Some(0),
         // swapgs exchanges two bases, the others write RFLAGS.AC
         0x101 if matches!(insn.modrm, MODRM_SWAPGS | MODRM_CLAC | MODRM_STAC) => Some(0),
-        // pushfq, popfq, clc, stc, cmc
+        // With memory: sgdt, sidt, lgdt, lidt, smsw, lmsw and invlpg
+        0x101 if !register_form => Some(0),
+        // rdtsc, cpuid
+        0x131 => Some(RAX_RDX),
+        0x1a2 => Some(RAX_RDX | 1 << RCX | 1 << RBX),
+        // pushfq, popfq; hlt, cmc, clc, stc, cli, sti, cld, std
         0x9c | 0x9d => Some(1 << RSP),
-        0xf5 | 0xf8 | 0xf9 => Some(0),
+        0xf4 | 0xf5 | 0xf8..=0xfd => Some(0),
+        // xchg with rax, and pop to memory or a register
+        0x91..=0x97 => Some(1 << RAX | 1 << (insn.op as u8 & 7 | (insn.rex & 1) << 3)),
+        0x8f if insn.reg & 7 == 0 => Some(1 << RSP | rm),
         // shld, shrd, lahf, crc32 and movbe
         0x1a4 | 0x1a5 | 0x1ac | 0x1ad => Some(rm),
         0x9f => Some(1 << RAX),
@@ -467,14 +513,23 @@ fn writes(insn: &Insn) -> Option<u16> {
         0x344 | 0x3cc | 0x3df => Some(0),
         // kmov to a mask. Without the prefix it is setb.
         0x192 if insn.vex => Some(0),
-        // movs and cmps, stos and scas, lods; the count only with a prefix, but that is no matter
-        0xa4..=0xa7 => Some(1 << RCX | 1 << RSI | 1 << RDI),
-        0xaa | 0xab | 0xae | 0xaf => Some(1 << RCX | 1 << RDI),
-        0xac | 0xad => Some(1 << RAX | 1 << RCX | 1 << RSI),
+        // kmov from a mask to a general register, kortest and ktest
+        0x193 if insn.vex => Some(1 << insn.reg),
+        0x198 | 0x199 if insn.vex => Some(0),
+        // vperm2f128 and vperm2i128
+        0x306 | 0x346 if insn.vex => Some(0),
+        // movs and cmps, stos and scas, lods
+        0xa4..=0xa7 => Some(count | 1 << RSI | 1 << RDI),
+        0xaa | 0xab | 0xae | 0xaf => Some(count | 1 << RDI),
+        0xac | 0xad => Some(1 << RAX | count | 1 << RSI),
         // xchg r8, rax: `written_registers` takes every 0x90 for a nop
         0x90 if insn.rex & 1 != 0 => Some(1 << RAX | 1 << R8),
+        // mul, imul, div and idiv of a byte leave rdx alone: product, quotient and remainder are
+        // in ax
+        0xf6 if insn.reg & 7 >= 4 => Some(1 << RAX),
         // mov from a control register, whose ModRM names a general register whatever mod says
         0x120 => Some(1 << insn.rm),
+        0x122 => Some(0),
         0x152 | 0x153 => Some(0),
         0xc9 => Some(1 << RSP | 1 << RBP),
         _ => written_registers(insn),
@@ -490,9 +545,17 @@ impl Checker<'_> {
             .iter()
             .map(|insn| format!("{:x}", insn.op))
             .collect();
+        // Taken to write every register if the interpreter runs them.
+        let unlisted = self
+            .block
+            .insns
+            .iter()
+            .filter(|insn| writes(insn).is_none());
+        let unlisted: BTreeSet<_> = unlisted.map(|insn| (insn.op, insn.reg & 7)).collect();
         let bytes: Vec<_> = code.iter().map(|byte| format!("{byte:02x}")).collect();
         panic!(
-            "direct block: {problem} at host offset {pc:#x}\nguest opcodes: {}\nfault sites: {:x?}\n\
+            "direct block: {problem} at host offset {pc:#x}\nguest opcodes: {}, not in \
+             `writes`: {unlisted:x?}\nfault sites: {:x?}\n\
              host code: {}",
             guest.join(" "),
             self.block.compiled.fault_sites,
@@ -572,11 +635,13 @@ impl Checker<'_> {
     /// `from` tells the way there from the others.
     fn flow_to(&mut self, pc: usize, from: usize, state: &State) {
         assert!(self.join_at.contains(&pc));
+        let mut state = state.clone();
+        state.forget_unused_proofs();
         let join = self.joins.entry(pc).or_insert_with(Join::new);
-        if join.ways.get(&from) == Some(state) {
+        if join.ways.get(&from) == Some(&state) {
             return;
         }
-        join.ways.insert(from, state.clone());
+        join.ways.insert(from, state);
         if join.update(pc) {
             const ENDLESS: usize = 10_000;
             if self.checking || join.changes > ENDLESS {

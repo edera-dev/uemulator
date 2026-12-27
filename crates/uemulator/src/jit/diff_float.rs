@@ -568,9 +568,24 @@ fn only_min_and_max_ignore_mxcsr() {
         if cfg!(target_family = "wasm") && !selects {
             continue;
         }
+        // An exact result raises nothing, and then only a flag that other code left in the host's
+        // MXCSR sends it to the interpreter. The VM's starts without any.
+        if cfg!(target_arch = "x86_64") && !selects && !raises(name, code) {
+            continue;
+        }
         let raises_inline = cfg!(target_arch = "aarch64") && scalar;
         assert_inline(name, code, MXCSR_RESET, selects || raises_inline);
     }
+}
+
+/// Whether `code`, as `assert_inline` runs it under `MXCSR_RESET`, sets a flag in MXCSR.
+#[cfg(feature = "jit")]
+fn raises(name: &str, code: &[u8]) -> bool {
+    let mut harness = Harness::new(code);
+    let double = is_double(name);
+    fill(&mut harness, Operands::Positive, double, 0, MXCSR_RESET);
+    harness.run_to_halt();
+    harness.cpu.mxcsr != MXCSR_RESET
 }
 
 /// Results whose rounding error is far below the smallest denormal, or none: a test for an exact
