@@ -328,12 +328,15 @@ impl Join {
                         break;
                     }
                     let proof = candidates[at];
-                    // Adding `times * (name - mine)`, which is 0.
-                    let times = mine.terms().iter().find_map(|&(atom, coefficient)| {
-                        let term = proof.terms().iter().find(|term| term.0 == atom)?;
-                        (term.1.checked_rem(coefficient)? == 0).then(|| term.1 / coefficient)
-                    });
-                    if let Some(times) = times {
+                    // Adding `times * (name - mine)`, which is 0. Each atom they share may say
+                    // another `times`: rbx + 8 * rbp with rbp = rbx + 8 * rsp has rbx 9 times.
+                    for &(atom, coefficient) in mine.terms() {
+                        let shared = proof.terms().iter().find(|term| term.0 == atom);
+                        let Some(times) = shared.and_then(|term| {
+                            (term.1.checked_rem(coefficient)? == 0).then(|| term.1 / coefficient)
+                        }) else {
+                            continue;
+                        };
                         let rest = proof.add(&mine, times.wrapping_neg());
                         let renamed = rest.add(&Form::of(name(place)), times);
                         // The values of a loop's names are often of each other: with a copy for
@@ -1305,6 +1308,19 @@ mod tests {
             assert_eq!(compiled.fault_sites.len(), 2);
         });
         assert_eq!(accesses, 2);
+    }
+
+    /// rbx is in the address twice, itself and in rbp, and the join behind the first store names
+    /// rbp.
+    #[test]
+    fn one_check_covers_both_stores_through_registers_made_of_each_other() {
+        // jle over the push; push rbp; mov rbp, rsp; lea rbp, [rbx + rbp * 8];
+        // mov [rbx + rbp * 8 + 0x52], r14; mov [rbx + rbp * 8 + 0xd0], rcx; hlt
+        let stores: &[u8] = &[
+            0x7e, 0x01, 0x55, 0x48, 0x89, 0xe5, 0x48, 0x8d, 0x2c, 0xeb, 0x4c, 0x89, 0x74, 0xeb,
+            0x52, 0x48, 0x89, 0x8c, 0xeb, 0xd0, 0, 0, 0, 0xf4,
+        ];
+        assert_eq!(check_damaged(stores, |_| {}), 3);
     }
 
     #[test]
