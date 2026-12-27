@@ -331,7 +331,10 @@ fn reduce_element(env: &mut FpEnv, format: Format, bits: u64, immediate: u8) -> 
     if immediate & RNDSCALE_USE_MXCSR == 0 {
         env.rounding = (immediate & RNDSCALE_MODE_MASK) as u32;
     }
+    // It cannot raise underflow, so FTZ flushes whatever MXCSR's underflow mask is.
+    let underflow_masked = core::mem::replace(&mut env.underflow_masked, true);
     let difference = arithmetic(env, format, Arithmetic::Subtract, bits, rounded);
+    env.underflow_masked = underflow_masked;
     env.rounding = mxcsr_rounding;
     let reported = if immediate & RNDSCALE_SUPPRESS_PRECISION != 0 {
         FLAG_INVALID

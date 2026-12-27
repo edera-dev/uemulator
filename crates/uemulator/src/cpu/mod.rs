@@ -87,6 +87,15 @@ use flags::LazyFlagsOp;
 pub(crate) use exception::Exception;
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "wasm32")))]
 pub(crate) use exec::EFLAGS_ALWAYS_LOADABLE;
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+))]
+pub(crate) use fpu::FSW_ERROR_SUMMARY;
 /// The interpreter's own semantics for the instructions the JIT computes through
 /// `jit::helpers::helper_whole_vector`.
 #[cfg(all(

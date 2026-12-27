@@ -755,7 +755,8 @@ const DOT_OUTPUT_MASK: u8 = 0xf;
 
 /// dpps/dppd: imm8 bits 7:4 pick which products take part, bits 3:0 which result lanes receive the
 /// sum (the others are zeroed). The sum is `(p0 + p1) + (p2 + p3)` with unselected products as
-/// +0.0, the order the SDM pseudocode gives.
+/// +0.0, the order the SDM pseudocode gives. The multiplications and each round of additions are
+/// separate stages in `fp.flags`: an unmasked exception in one keeps the next from running.
 fn dot_product(fp: &mut FpEnv, double: bool, dst: u128, src: u128, selector: u8) -> u128 {
     let format = if double { DOUBLE } else { SINGLE };
     let product_mask = selector >> DOT_PRODUCT_MASK_SHIFT;
@@ -772,16 +773,20 @@ fn dot_product(fp: &mut FpEnv, double: bool, dst: u128, src: u128, selector: u8)
             );
         }
     }
-    let mut add = |a: u64, b: u64| arithmetic(fp, format, Arithmetic::Add, a, b);
+    let multiplied = fp.flags;
+    fp.flags = 0;
+    let mut added = *fp;
+    let mut summed = *fp;
+    let add = |fp: &mut FpEnv, a: u64, b: u64| arithmetic(fp, format, Arithmetic::Add, a, b);
     // Hardware adds the products to shuffles of themselves, so every lane has the same sum but,
     // of several NaNs, keeps the one its own operand order puts first.
     let mut sum_for = |lane: usize| {
         if double {
-            return add(products[lane], products[lane ^ 1]);
+            return add(&mut added, products[lane], products[lane ^ 1]);
         }
-        let own = add(products[lane ^ 1], products[lane]);
-        let other = add(products[lane ^ 3], products[lane ^ 2]);
-        add(own, other)
+        let own = add(&mut added, products[lane ^ 1], products[lane]);
+        let other = add(&mut added, products[lane ^ 3], products[lane ^ 2]);
+        add(&mut summed, own, other)
     };
     let mut result = 0;
     for lane in 0..format.lanes() {
@@ -793,6 +798,8 @@ fn dot_product(fp: &mut FpEnv, double: bool, dst: u128, src: u128, selector: u8)
         // The exceptions are raised all the same.
         sum_for(0);
     }
+    fp.flags =
+        multiplied | added.flags << FLAG_STAGE_SHIFT | summed.flags << (2 * FLAG_STAGE_SHIFT);
     result
 }
 
@@ -1317,6 +1324,7 @@ impl Cpu {
             return Err(Exception::invalid_opcode());
         }
         self.fpu_check()?;
+        self.x87_pending_check()?;
         let source = if i.md == MODRM_MOD_REGISTER {
             self.mm_get(i.rm)
         } else {

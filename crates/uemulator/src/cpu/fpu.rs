@@ -38,7 +38,7 @@ const FCW_WRITABLE: u16 = 0x1f3f;
 
 /// FSW: exception flags in bits 0-5, stack fault 6, error summary 7, TOP in bits 11-13,
 /// condition codes C0 (8), C1 (9), C2 (10), C3 (14), busy 15.
-const FSW_ERROR_SUMMARY: u16 = 1 << 7;
+pub(crate) const FSW_ERROR_SUMMARY: u16 = 1 << 7;
 /// The 8087's busy bit; since the 387 a copy of ES.
 const FSW_BUSY: u16 = 1 << 15;
 const FSW_TOP_SHIFT: u32 = 11;
@@ -314,9 +314,15 @@ impl Cpu {
 
     /// Merges what one instruction raised into FSW: the exception flags and SF (sticky), C1, and
     /// ES and B when any of them is unmasked.
+    /// After an unmasked IE, DE or ZE nothing was rounded, though `env` may say so.
     fn x87_finish(&mut self, env: &Env) {
-        self.fsw |= env.flags;
-        if let Some(condition_1) = env.condition_1 {
+        let (raised, condition_1) = if env.proceeds() {
+            (env.flags, env.condition_1)
+        } else {
+            env.before_computation()
+        };
+        self.fsw |= raised;
+        if let Some(condition_1) = condition_1 {
             self.fsw = (self.fsw & !FSW_C1) | (condition_1 as u16 * FSW_C1);
         }
         if env.unmasked() != 0 {
@@ -512,6 +518,8 @@ impl Cpu {
             if pops {
                 self.fpop();
             }
+        } else {
+            env.forget_rounding();
         }
         self.x87_finish(&env);
         Ok(())

@@ -240,14 +240,41 @@ impl Env {
         self.unmasked() & (PRE_COMPUTATION | EXCEPTION_OVERFLOW | EXCEPTION_UNDERFLOW) == 0
     }
 
+    /// The flags and C1 of an instruction that an unmasked IE, DE or ZE stopped before it computed
+    /// anything.
+    pub(super) fn before_computation(&self) -> (u16, Option<bool>) {
+        let condition_1 = if self.flags & EXCEPTION_STACK_FAULT != 0 {
+            self.condition_1
+        } else {
+            self.condition_1.and(Some(false))
+        };
+        (
+            self.flags & (PRE_COMPUTATION | EXCEPTION_STACK_FAULT),
+            condition_1,
+        )
+    }
+
+    /// An unmasked overflow or underflow of a store to memory leaves the value in its register as
+    /// it was, so nothing was inexact and C1 is clear.
+    pub(super) fn forget_rounding(&mut self) {
+        if self.flags & EXCEPTION_STACK_FAULT == 0 {
+            self.flags &= !EXCEPTION_PRECISION;
+            self.condition_1 = Some(false);
+        }
+    }
+
     pub(super) fn stack_underflow(&mut self) {
         self.flags |= EXCEPTION_INVALID | EXCEPTION_STACK_FAULT;
         self.condition_1 = Some(false);
     }
 
+    /// An instruction that also underflowed (fld of an empty register onto a full stack) reports
+    /// the underflow.
     pub(super) fn stack_overflow(&mut self) {
+        if self.flags & EXCEPTION_STACK_FAULT == 0 {
+            self.condition_1 = Some(true);
+        }
         self.flags |= EXCEPTION_INVALID | EXCEPTION_STACK_FAULT;
-        self.condition_1 = Some(true);
     }
 
     fn invalid(&mut self) -> Extended {
@@ -413,11 +440,15 @@ fn round(env: &mut Env, range: Range, sign: bool, exponent: i32, significand: u1
         let tiny = !carries_to_normal;
         if tiny && !env.masked(EXCEPTION_UNDERFLOW) {
             env.flags |= EXCEPTION_UNDERFLOW;
-            // Past the reach of one wrap (only fscale gets there) the masked response follows,
-            // as for an overflow too large to wrap: the biased exponent would go negative and
-            // its top bit land in the sign.
-            if range.wraps && exponent + WRAP_BIAS >= range.min_exponent {
-                return round_normal(env, range, sign, exponent + WRAP_BIAS, significand);
+            if range.wraps {
+                if exponent + WRAP_BIAS >= range.min_exponent {
+                    return round_normal(env, range, sign, exponent + WRAP_BIAS, significand);
+                }
+                // Past the reach of one wrap (only fscale gets there) the result is zero in every
+                // rounding mode (SDM vol. 1, 8.5.5).
+                env.flags |= EXCEPTION_PRECISION;
+                env.condition_1 = Some(false);
+                return Rounded::Zero;
             }
         }
         let shift = normal_shift.saturating_add((range.min_exponent - exponent) as u32);
@@ -469,6 +500,8 @@ fn round_normal(
         } else {
             env.flags |= EXCEPTION_PRECISION;
             let to_infinity = match env.rounding {
+                // Past the reach of one wrap, infinity in every rounding mode (SDM vol. 1, 8.5.4).
+                _ if range.wraps && !env.masked(EXCEPTION_OVERFLOW) => true,
                 ROUND_NEAREST_EVEN => true,
                 ROUND_DOWN => sign,
                 ROUND_UP => !sign,
@@ -853,7 +886,8 @@ pub(super) fn remainder(
             env.forget_denormal(before);
             return done(env.invalid());
         }
-        (Kind::Zero, _) | (_, Kind::Infinity) => return done(dividend),
+        (Kind::Zero, _) => return done(dividend),
+        (_, Kind::Infinity) => return done(unchanged(&x)),
         _ => {}
     }
     let difference = x.exponent - y.exponent;
@@ -863,14 +897,19 @@ pub(super) fn remainder(
         let scaled = (x.significand as u128) << step;
         let left = scaled % y.significand as u128;
         return Remainder {
-            value: exact_remainder(x.sign, x.exponent - step, left),
+            value: exact_remainder(env, x.sign, x.exponent - step, left),
             quotient: 0,
             partial: true,
         };
     }
     if difference < -1 || (difference < 0 && !nearest) {
         // |x| < |y| / 2 (or < |y| when truncating): the quotient is 0 and x is the remainder.
-        return done(dividend);
+        return done(exact_remainder(
+            env,
+            x.sign,
+            x.exponent,
+            x.significand as u128,
+        ));
     }
     // Both significands in units of the smaller exponent's last bit. The difference is below 64,
     // so neither shift reaches bit 128.
@@ -889,21 +928,28 @@ pub(super) fn remainder(
         sign = x.sign;
     }
     Remainder {
-        value: exact_remainder(sign, base, left),
+        value: exact_remainder(env, sign, base, left),
         quotient: quotient as u64,
         partial: false,
     }
 }
 
-/// `left` x 2^(exponent - 63), which is exact in extended precision (possibly as a denormal).
-fn exact_remainder(sign: bool, exponent: i32, left: u128) -> Extended {
+/// What fprem by an infinity and fscale by zero make of a finite value: a denormal is not an
+/// underflow even with that unmasked, unlike in every other case where it is the result.
+fn unchanged(x: &Unpacked) -> Extended {
+    let mut masked = Env::new(EXCEPTION_FLAGS);
+    exact_remainder(&mut masked, x.sign, x.exponent, x.significand as u128)
+}
+
+/// `left` x 2^(exponent - 63), which is exact in extended precision (possibly as a denormal, which
+/// is an underflow when that is unmasked). A pseudo-denormal comes out as the normal number it is.
+fn exact_remainder(env: &mut Env, sign: bool, exponent: i32, left: u128) -> Extended {
     if left == 0 {
         return Extended::zero(sign);
     }
     let leading = leading_bit(left);
-    let mut scratch = Env::new(EXCEPTION_FLAGS);
     round_extended(
-        &mut scratch,
+        env,
         EXTENDED_PRECISION_BITS,
         sign,
         exponent - 63 + leading as i32,
@@ -926,13 +972,13 @@ pub(super) fn scale(env: &mut Env, value: Extended, scale: Extended) -> Extended
         (Kind::Zero | Kind::Infinity, _) => return value,
         (_, Kind::Infinity) if s.sign => return Extended::zero(x.sign),
         (_, Kind::Infinity) => return Extended::infinity(x.sign),
+        (_, Kind::Zero) => return unchanged(&x),
         _ => {}
     }
-    let count = match s.kind {
-        Kind::Zero => 0,
-        _ if s.exponent < 0 => 0,
-        _ if s.exponent >= 17 => SCALE_LIMIT,
-        _ => ((s.significand >> (63 - s.exponent)) as i64).min(SCALE_LIMIT),
+    let count = match s.exponent {
+        ..0 => 0,
+        17.. => SCALE_LIMIT,
+        exponent => ((s.significand >> (63 - exponent)) as i64).min(SCALE_LIMIT),
     };
     let count = if s.sign { -count } else { count };
     round_extended(
@@ -1402,8 +1448,9 @@ mod tests {
     // overflow too large to wrap does, rather than packing a negative biased exponent whose
     // top bit lands in the sign.
     #[test]
-    fn an_underflow_too_deep_to_wrap_takes_the_masked_response() {
-        let mut env = Env::new(ALL_MASKED & !EXCEPTION_UNDERFLOW);
+    fn an_underflow_too_deep_to_wrap_is_zero_in_every_rounding_mode() {
+        let rounds_up = (ROUND_UP as u16) << ROUNDING_CONTROL_SHIFT;
+        let mut env = Env::new(ALL_MASKED & !EXCEPTION_UNDERFLOW | rounds_up);
         let tiny = scale(&mut env, ext(1.0), ext(-100_000.0));
         assert_eq!(tiny, raw(0, 0));
         assert_eq!(
