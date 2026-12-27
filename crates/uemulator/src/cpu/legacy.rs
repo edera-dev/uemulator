@@ -570,7 +570,7 @@ impl Cpu {
             let linear = self.stack_linear(sp, size, true)?;
             self.write_stack(linear, size, frame_pointer)?;
         }
-        // As in 64-bit mode: a fault if a push at the new stack pointer would.
+        // As in 64-bit mode: nothing is stored there, but the new top must be writable.
         let top = sp.wrapping_sub(i.imm as u64 & WORD_MASK) & stack_mask;
         let linear = self.stack_linear(top, size, true)?;
         self.check_stack_store(linear, size)?;
@@ -688,10 +688,12 @@ impl Cpu {
                     self.write_address_register(GPR_RSI, source.wrapping_add(step), i);
                 }
                 0xa6 | 0xa7 => {
-                    let from = self.segment_access(source_segment, source, size, false)?;
+                    // In the order of the 64-bit `cmps`: a page fault at [rdi] comes even before the
+                    // segment limit at [rsi].
                     let to = self.segment_access(SEG_ES, destination, size, false)?;
-                    let a = self.read(from, size)?;
                     let b = self.read(to, size)?;
+                    let from = self.segment_access(source_segment, source, size, false)?;
+                    let a = self.read(from, size)?;
                     self.set_lazy_flags(
                         LazyFlagsOp::Sub,
                         size,

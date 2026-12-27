@@ -289,7 +289,8 @@ impl Cpu {
     /// through XSTATE_BV, which saying "in use" keeps correct.
     pub(super) fn xsave(&mut self, address: u64, wide: bool) -> ExecResult<()> {
         let requested = self.xsave_prologue(address)?;
-        let size = enabled_area_size(self.xcr0) as u64;
+        // Only what is asked for has to be there.
+        let size = enabled_area_size(requested) as u64;
         self.translate(address + size - 1, mem::AccessKind::Write, false)?;
         self.save_legacy_region(
             address,

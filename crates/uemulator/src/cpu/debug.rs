@@ -1,8 +1,9 @@
 //! The debug registers in action (APM vol. 2 ch. 13, SDM vol. 3 ch. 18): instruction, data and
 //! I/O breakpoints, single-step (with DEBUGCTL.BTF), general detect, the task-switch T bit,
-//! bus-lock detect (DEBUGCTL.BLD) and the BPEXT address masks (with AdMskExtn).
+//! bus-lock detect (DEBUGCTL.BLD) and the BPEXT address masks (with AdMskExtn). Alignment checks
+//! (#AC) take the same way: hardly anything runs with them on, and they too are about each access.
 //!
-//! Generated code never checks for any of it. Whenever something could raise a #DB
+//! Generated code never checks for any of it. Whenever something could raise a #DB or an #AC
 //! (`Cpu::debug_slow_path`) the run loop executes one instruction at a time through
 //! `Cpu::step_debug` instead of a JIT block, and `helper_exec` ends a block as soon as an
 //! instruction it runs turns any of it on, so the JIT and the interpreter agree without the JIT
@@ -11,7 +12,7 @@
 //! (Linux enables it by default), and `Cpu::exec` catches split locks on any engine.
 
 use super::exception::Exception;
-use super::flags::{RF, TF};
+use super::flags::{AC, RF, TF};
 use super::*;
 use crate::snapshot::Snapshot;
 
@@ -86,6 +87,9 @@ pub(crate) struct DebugState {
     /// or I/O breakpoint or take a bus lock; false everywhere else, so accesses made by event
     /// delivery never match (which is what CPUID's NO_NESTED_DATA_BP promises for #DB).
     pub watch_accesses: bool,
+    /// The instruction `step_debug` runs is subject to alignment checks; `watch_accesses` is on too.
+    #[snapshot(skip)]
+    pub alignment_checks: bool,
     /// DR6 bits the running instruction collected so far.
     pub trap_bits: u64,
     /// The running instruction made an access that crosses a cache line.
@@ -123,13 +127,43 @@ fn breakpoint_control(dr7: u64, index: usize) -> Option<(u64, u64)> {
 }
 
 impl Cpu {
-    /// Whether the next instruction must go through `step_debug`: something may raise a #DB.
+    /// Whether a misaligned access is an #AC: only in ring 3, so a kernel that sets RFLAGS.AC for
+    /// SMAP keeps running generated code.
+    fn alignment_checked(&self) -> bool {
+        self.eflags & AC != 0 && self.cpl == USER_CPL && self.cr0 & CR0_AM != 0
+    }
+
+    /// Raises #AC for an operand at `linear` that needs `alignment` (a power of two), for what
+    /// reads or writes the operand in smaller pieces, or probes it first. A non-canonical address
+    /// is left to the access itself: its #GP or #SS comes first, and only a page fault after #AC.
+    pub(crate) fn check_alignment(&self, linear: u64, alignment: u64) -> ExecResult<()> {
+        if self.debug.alignment_checks
+            && linear & (alignment - 1) != 0
+            && self.is_canonical_linear(linear)
+            && self.is_canonical_linear(linear.wrapping_add(alignment - 1))
+        {
+            return Err(Exception::alignment_check());
+        }
+        Ok(())
+    }
+
+    /// Runs `access` without alignment checks, as the packed operands of SSE and AVX are.
+    pub(crate) fn unchecked_alignment<T>(&mut self, access: impl FnOnce(&mut Self) -> T) -> T {
+        let checks = core::mem::take(&mut self.debug.alignment_checks);
+        let result = access(self);
+        self.debug.alignment_checks = checks;
+        result
+    }
+
+    /// Whether the next instruction must go through `step_debug`: something may raise a #DB, or an
+    /// #AC.
     #[inline]
     pub(crate) fn debug_slow_path(&self) -> bool {
         self.eflags & (TF | RF) != 0
             || self.dr[7] & DR7_ENABLES != 0
             || self.debug.needs_attention()
             || self.gdb.armed
+            || self.alignment_checked()
     }
 
     /// `dispatch_step` for the instruction in the shadow of `sti` or `mov ss`: it runs alone,
@@ -214,6 +248,7 @@ impl Cpu {
         self.debug.watch_accesses
             && (self.access_breakpoints_armed()
                 || self.eflags & TF != 0
+                || self.debug.alignment_checks
                 || !self.gdb.watchpoints.is_empty()
                 || self.pmu.ibs.capture.is_some())
     }
@@ -316,12 +351,15 @@ impl Cpu {
         self.debug.watch_accesses = self.access_breakpoints_armed()
             || self.debug.debugctl & DEBUGCTL_BUS_LOCK_DETECT != 0
             || flags_before & TF != 0
-            || !self.gdb.watchpoints.is_empty();
+            || !self.gdb.watchpoints.is_empty()
+            || self.alignment_checked();
+        self.debug.alignment_checks = self.alignment_checked();
         let result = self.fetch_decode().and_then(|insn| {
             self.trace_step();
             self.exec_interpreted(&insn).map(|()| insn)
         });
         self.debug.watch_accesses = false;
+        self.debug.alignment_checks = false;
         let insn = match result {
             Ok(insn) => insn,
             Err(error) => {

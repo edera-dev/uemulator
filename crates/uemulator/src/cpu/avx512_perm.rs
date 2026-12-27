@@ -132,7 +132,7 @@ impl Cpu {
                 self.exec_vector_op(
                     i,
                     next,
-                    // The control is elementwise, but not of a class that suppresses faults.
+                    // of class E4NF: the whole control is read, whatever the mask
                     OpShape::elementwise(size).crossing(),
                     |_, _, source, control, bytes| {
                         let per_lane = LANE_BYTES / size;
@@ -323,6 +323,9 @@ impl Cpu {
         }
         let address = self.evex_address(i, next, result_bytes)?;
         let mask = self.write_mask(i);
+        if result_bytes < LANE_BYTES {
+            self.check_alignment(address, result_bytes as u64)?;
+        }
         self.store_vector(address, &narrowed, result_bytes, destination, mask)
     }
 
@@ -395,7 +398,9 @@ impl Cpu {
             self.zmm(i.rm as usize)
         } else {
             let address = self.evex_address(i, next, size)?;
-            self.load_vector(address, count * size, size, None)?
+            self.unchecked_alignment(|cpu| {
+                cpu.load_unchecked_vector(address, count * size, size, None)
+            })?
         };
         let old = self.zmm(i.reg as usize);
         let mut taken = 0;

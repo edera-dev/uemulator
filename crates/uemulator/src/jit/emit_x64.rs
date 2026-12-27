@@ -65,8 +65,8 @@ use crate::cpu::flags::{
 use crate::cpu::sys::{CR8_MASK, CR8_TPR_SHIFT};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{
-    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, SEG_GS, Seg, TLB_ENTRIES_PER_MODE,
-    TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
+    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, FSW_ERROR_SUMMARY, SEG_GS, Seg,
+    TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
 mod host_float;
@@ -114,7 +114,6 @@ const CR4: i32 = offset_of!(Cpu, cr4) as i32;
 const XMM: i32 = offset_of!(Cpu, xmm) as i32;
 const ST: i32 = offset_of!(Cpu, st) as i32;
 const FSW: i32 = offset_of!(Cpu, fsw) as i32;
-const FSW_ERROR_SUMMARY: u64 = 1 << 7;
 const FTW: i32 = offset_of!(Cpu, ftw) as i32;
 const OPMASK: i32 = offset_of!(Cpu, opmask) as i32;
 const OPMASK_SIZE: i32 = size_of::<u64>() as i32;
@@ -5747,16 +5746,16 @@ impl<'a> Gen<'a> {
             self.branch_if_backwards(backwards);
             let reads_source = matches!(insn.op, 0xa6 | 0xa7);
             if reads_source {
-                // The first operand waits in the frame while the second load's slow path
-                // clobbers the scratch registers.
-                self.mem_load(source, VALUE, size, false, insn_index, rip);
+                // [rdi] first, as the interpreter reads them. It waits in the frame while the
+                // second load's slow path clobbers the scratch registers.
+                self.mem_load(destination, VALUE, size, false, insn_index, rip);
                 self.a.st(mem(RSP, CARRY_IN_SLOT), VALUE, 8);
-            }
-            self.mem_load(destination, OPERAND, size, false, insn_index, rip);
-            if reads_source {
-                self.a.ld(ACC, mem(RSP, CARRY_IN_SLOT));
+                self.mem_load(source, VALUE, size, false, insn_index, rip);
+                self.a.mov_rr(ACC, VALUE, true);
+                self.a.ld(OPERAND, mem(RSP, CARRY_IN_SLOT));
                 self.step_register(GUEST_RSI, size);
             } else {
+                self.mem_load(destination, OPERAND, size, false, insn_index, rip);
                 self.read_reg(ACC, GUEST_RAX, false, size);
             }
             self.step_register(GUEST_RDI, size);
@@ -8707,9 +8706,9 @@ impl<'a> Gen<'a> {
                 self.test_control_bits(CR0, CR0_EM | CR0_TS);
                 self.a.jcc(NE, slow);
             }
-            // A pending x87 exception is #MF. x87 instructions do not end a block, so unlike the
-            // gate this is checked for each instruction.
-            self.test_control_bits(FSW, FSW_ERROR_SUMMARY);
+            // A pending x87 exception is #MF. Not once a block: x87 instructions of the same block
+            // can leave one.
+            self.test_control_bits(FSW, FSW_ERROR_SUMMARY as u64);
             self.a.jcc(NE, slow);
             return (slow, resume);
         }

@@ -543,6 +543,7 @@ impl Cpu {
     fn locked_load(&mut self, linear: u64, size: u8) -> ExecResult<u64> {
         self.check_operand_extent(size, true)?;
         if self.debug.watch_accesses {
+            self.check_alignment(linear, size as u64)?;
             self.watch_access(linear, size as u64, true);
         }
         if (linear & PAGE_OFFSET_MASK) + size as u64 > PAGE_SIZE {
@@ -1356,8 +1357,9 @@ impl Cpu {
                 }
                 // cmps: flags of [rsi] - [rdi]
                 0xa6 | 0xa7 => {
-                    let a = self.read(src, size)?;
+                    // In this order on hardware: with both absent, CR2 is rdi's.
                     let b = self.read(dst, size)?;
+                    let a = self.read(src, size)?;
                     self.set_lazy_flags(
                         LazyFlagsOp::Sub,
                         size,
@@ -1732,7 +1734,7 @@ impl Cpu {
             // movsxd
             0x63 => {
                 let loc = self.modrm_location(i, next)?;
-                let v = self.load_operand(loc, 4, i)?;
+                let v = self.load_operand(loc, osz.min(4), i)?;
                 if osz == 8 {
                     self.gpr[i.reg as usize] = v as u32 as i32 as i64 as u64;
                 } else {
@@ -2008,8 +2010,7 @@ impl Cpu {
             }
             // enter: the nesting level is taken modulo 32. Registers are committed only after the
             // last push, so a fault leaves RSP and RBP as they were (the pushes already made
-            // stay in memory, as on hardware). It faults too if a push at the new RSP would (SDM
-            // vol. 2, ENTER), though it writes nothing there.
+            // stay in memory, as on hardware).
             0xc8 => {
                 let size = stack_operand_size(i);
                 let width = size as u64;
@@ -2029,6 +2030,8 @@ impl Cpu {
                     sp = sp.wrapping_sub(width);
                     self.write_stack(sp, size, frame_pointer)?;
                 }
+                // Nothing is stored there, but the new top of the stack must be writable (SDM
+                // vol. 2, ENTER: #PF).
                 let top = sp.wrapping_sub(i.imm as u64);
                 self.check_stack_store(top, size)?;
                 self.write_gpr(GPR_RBP as u8, size, true, frame_pointer);

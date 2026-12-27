@@ -1,8 +1,9 @@
 //! Hardware breakpoints, single-step, general detect and bus-lock detect (`debug.rs`), on the
 //! interpreter and with the JIT enabled (which must hand every armed step to the interpreter).
 
+use super::CR0_AM;
 use super::debug::*;
-use super::flags::{RF, TF};
+use super::flags::{AC, RF, TF};
 use crate::testkit::*;
 
 const DEBUG_TRAP: Stop = Stop::Fault {
@@ -668,4 +669,22 @@ fn bus_lock_detect_leaves_a_resumed_rep_string_on_the_bulk_path() {
     assert_eq!(h.read(SCRATCH + LENGTH, 8), vec![0; 8]);
     assert_eq!(h.cpu.gpr[RCX], 0);
     assert_eq!(h.cpu.dr[6], DR6_RESET);
+}
+
+/// A kernel sets AC around its accesses to user memory (SMAP). It means nothing else in ring 0, and
+/// must not send the kernel to the interpreter.
+#[test]
+fn ac_in_ring_0_neither_faults_nor_leaves_generated_code() {
+    on_both_engines(
+        &LOAD_DWORD,
+        |h| {
+            h.cpu.cr0 |= CR0_AM;
+            h.cpu.eflags |= AC;
+            h.cpu.gpr[RBX] = WATCHED + 1;
+        },
+        |h, engine| {
+            assert!(!h.cpu.debug_slow_path(), "{engine}");
+            assert_eq!(h.run(100), Stop::Halted, "{engine}");
+        },
+    );
 }

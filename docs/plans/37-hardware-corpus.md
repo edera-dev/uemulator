@@ -100,7 +100,7 @@ The opcode map, the sweeps and the user-mode categories found these:
 
 ## Not covered
 
-#AC is not implemented, so the corpus has no alignment-check cases. Intel's results are left out, not copied, wherever the vendors differ or the manuals leave it open: undefined flags, approximations, CR2 of a masked store that straddles the end of a page, the upper halves of rsi and rdi after an `addr32 rep` with a zero count, FIP, FDP and FOP, and `cvtps2pi`'s MMX state after an unmasked exception. Ring 0 cannot be recorded from a user process; `hack/kvm/run.sh` and the unit tests cover it.
+Alignment checks (#AC) are not in these categories but in `footprint.bin` ([plan 52](52-formal-corpus.md)). Intel's results are left out, not copied, wherever the vendors differ or the manuals leave it open: undefined flags, approximations, CR2 of a masked store that straddles the end of a page, the upper halves of rsi and rdi after an `addr32 rep` with a zero count, FIP, FDP and FOP, and `cvtps2pi`'s MMX state after an unmasked exception. Ring 0 cannot be recorded from a user process; `hack/kvm/run.sh` and the unit tests cover it.
 
 ## Known failures
 

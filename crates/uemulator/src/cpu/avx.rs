@@ -380,7 +380,14 @@ impl Cpu {
                 legacy.disp = legacy.disp.wrapping_add(16);
                 legacy.imm = upper_lane_immediate(map, opcode, i.p66, i.imm);
             }
-            let outcome = self.run_vex_lane(&mut legacy, next, form, destination, merges, vvvv);
+            let mut run = |cpu: &mut Cpu| {
+                cpu.run_vex_lane(&mut legacy, next, form, destination, merges, vvvv)
+            };
+            let outcome = if two_lanes {
+                self.unchecked_alignment(run)
+            } else {
+                run(self)
+            };
             if lane == 1 {
                 core::mem::swap(&mut self.xmm, &mut self.ymm_hi);
             }
