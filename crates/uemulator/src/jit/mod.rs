@@ -328,6 +328,8 @@ mod diff_flags;
 mod diff_float;
 #[cfg(test)]
 mod diff_flow;
+#[cfg(all(test, host_mmu))]
+mod isolation;
 // Its long run needs a real JIT to compare with.
 #[cfg(all(test, feature = "jit"))]
 mod diff_fuzz;
