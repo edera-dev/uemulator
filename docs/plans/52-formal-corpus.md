@@ -549,7 +549,6 @@ From the decoding part (`cpu/hwcorpus/decoding.rs`):
 
 From the random sequences (`cpu/hwcorpus/sequences.rs`), in the interpreter and the JIT alike:
 
-- A 256-bit load was two of 16 bytes: an unmasked exception in the lower half came before a page fault in the upper.
 - `dppd` whose immediate selects only the lanes it does not have raised no exceptions from its sum.
 - An x87 instruction stopped by an unmasked #IA, #D or #Z reported the rounding (PE, UE, OE, C1) of the result it did not compute.
 - `fscale` with an unmasked overflow or underflow too large to bring back into range by moving the exponent followed the rounding mode. It gives infinity or zero in every one.

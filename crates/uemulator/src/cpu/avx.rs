@@ -16,7 +16,6 @@
 
 use super::decode::{CodeMode, Insn, VEX_OP_FLAG};
 use super::exception::Exception;
-use super::mem::AccessKind;
 use super::sse::Prefix;
 use super::sse::ext::{Op, decode_op};
 use super::sys::CR0_TS;
@@ -361,15 +360,18 @@ impl Cpu {
                 return Err(Exception::general_protection(0));
             }
         }
-        if two_lanes && i.md != MODRM_MOD_REGISTER {
-            // The lanes are read or stored one after the other below, but a page fault for the
-            // upper one comes before anything the lower one does.
-            let access = match form.dest {
-                Dest::Rm => AccessKind::Write,
-                _ => AccessKind::Read,
-            };
+        const MOVDDUP: u8 = 0x12;
+        let duplicates_qwords = map == OPCODE_MAP_0F && opcode == MOVDDUP && i.rep == 2;
+        if two_lanes && duplicates_qwords && i.md != MODRM_MOD_REGISTER {
+            // The upper half of each lane is read although it goes nowhere, and an operand of 32
+            // bytes is exempt from alignment checks, which the qwords the kernel reads are not.
             let address = self.linear_address(i, self.effective_address(i, next))?;
-            self.probe(address, 32, access)?;
+            self.probe(address, 32, super::mem::AccessKind::Read)?;
+        }
+        if two_lanes && matches!(form.dest, Dest::Rm) && i.md != MODRM_MOD_REGISTER {
+            // The lanes are stored one after the other below.
+            let address = self.linear_address(i, self.effective_address(i, next))?;
+            self.probe(address, 32, super::mem::AccessKind::Write)?;
         }
         self.vex_active = true;
         for lane in 0..if two_lanes { 2 } else { 1 } {
