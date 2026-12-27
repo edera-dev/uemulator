@@ -104,7 +104,8 @@ inductive Rounded where
 
 /-- `±m * 2^e`, whose `m` is not zero, in a format with `bits` bits of significand and normal
 exponents from `low` to `high`. Tininess is judged after rounding. A result of a register wraps where
-an exception is not masked, if that brings it into range; only fscale gets further out. -/
+an exception is not masked; one of fscale that is still out of range is infinity or zero then,
+whatever the rounding. -/
 def round (low high : Int) (bits : Nat) (wraps : Bool) (c : Control) (negative : Bool) (m : Nat)
     (e : Int) : Rounded × Exceptions × Bool :=
   let top := e + m.log2
@@ -115,13 +116,16 @@ def round (low high : Int) (bits : Nat) (wraps : Bool) (c : Control) (negative :
   let wrapped (flag : Exceptions) (unit : Int) : Rounded × Exceptions × Bool :=
     (.finite n unit, flag ||| flagIf lost inexact, up)
   if after > high then
-    if wraps && c.masked &&& overflow = 0 && after - wrap ≤ high then wrapped overflow (unit - wrap)
+    if wraps && c.masked &&& overflow = 0 then
+      if after - wrap ≤ high then wrapped overflow (unit - wrap)
+      else (.infinite, overflow ||| inexact, true)
     else
       let toInfinity := match c.rounding with
         | .nearest => true | .down => negative | .up => !negative | .towardZero => false
       (if toInfinity then .infinite else .largest, overflow ||| inexact, toInfinity)
-  else if after < low && wraps && c.masked &&& underflow = 0 && top + wrap ≥ low then
-    wrapped underflow (unit + wrap)
+  else if after < low && wraps && c.masked &&& underflow = 0 then
+    if top + wrap ≥ low then wrapped underflow (unit + wrap)
+    else (.finite 0 unit, underflow ||| inexact, false)
   else
     let unit := max top low - (bits - 1 : Nat)
     let (n, lost, up) := cut c.rounding negative m (unit - e)

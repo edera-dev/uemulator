@@ -1830,7 +1830,7 @@ def evexVector (v : VecContext) (e : EvexBits) (map op : Nat) : Dec Insn := do
     if op = 0x18 ∨ op = 0x58 ∨ op = 0x78 ∨ op = 0x79 then wideIs false
     if op = 0x19 ∨ width = 128 then over128
     if width = 256 then only512
-    let (m, rm, form) ← operands element (.bytes (width / 8)) (suppress := false)
+    let (m, rm, form) ← operands element (.bytes (width / 8))
     if width ≥ 128 then discard <| memOnly rm
     return .vector form (.broadcast width (vecReg m.reg) rm)
   | 2, 1, 0x7a | 2, 1, 0x7b | 2, 1, 0x7c =>
