@@ -209,12 +209,13 @@ def execSegment (insn : SegmentInsn) : Exec M Unit := do
     let offset ← popValue w
     let selector ← popSelector w
     let image ← popValue w
+    -- an unusable cs is found before the rest of the frame is read
+    let target ← farTarget .return w selector (offset.setWidth 64)
     let stack ← if long then do
         let pointer ← popValue w
         let selector ← popSelector w
         pure (some (pointer, selector))
       else pure none
-    let target ← farTarget .return w selector (offset.setWidth 64)
     if let some (pointer, selector) := stack then
       loadSegment .ss selector
       setReg .b64 .rsp (pointer.setWidth _)
@@ -238,9 +239,10 @@ def execSegment (insn : SegmentInsn) : Exec M Unit := do
     setZero answer
   | .adjustPrivilege dst src =>
     let rpl := (← readOperand .b16 src) &&& 3
-    let (old, write) ← modifyOperand .b16 dst
+    -- a read, and a write only if there is something to change
+    let old ← readOperand .b16 dst
     let lower := old &&& 3 < rpl
-    if lower then write (old &&& ~~~3 ||| rpl)
+    if lower then writeOperand .b16 dst (old &&& ~~~3 ||| rpl)
     setZero lower
   | .readBase w segment dst =>
     let r := (← get).segment segment
@@ -253,7 +255,7 @@ def execSegment (insn : SegmentInsn) : Exec M Unit := do
 where
   readFarPointer (w : Width) (m : MemOperand) : Exec M (BitVec w.bits × BitVec 16) := do
     let (segment, a) ← addressOf m
-    discard <| checkAccess segment .read a (w.bytes + 2)
+    discard <| checkAccess segment .read a (w.bytes + 2) (alignment := w.bytes)
     return (← load segment w a, ← load segment .b16 (a + BitVec.ofNat 64 w.bytes))
 
 end X86

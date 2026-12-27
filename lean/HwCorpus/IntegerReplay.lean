@@ -89,7 +89,8 @@ def IntegerRow.compare (row : IntegerRow) (start : IntegerMemory) (e : Exception
       let want := row.rflags.toNat.testBit bit
       if value ≠ want then found := found.push s!"{name}: hardware {want}, model {value}"
     | none => if row.fault.isSome || row.mask.toNat.testBit bit then disputed := disputed.push name
-  let modelled := [(directionBit, s.flags.df), (nestedTaskBit, s.flags.nt), (identificationBit, s.flags.id)]
+  let modelled := [(directionBit, s.flags.df), (nestedTaskBit, s.flags.nt), (identificationBit, s.flags.id),
+    (alignmentCheckBit, s.flags.ac)]
   for (bit, value) in modelled do
     if row.rflags.toNat.testBit bit ≠ value then found := found.push s!"flag {bit}"
   let status := statusFlags.foldl (fun n (_, bit, _) => n ||| 1 <<< bit) 0

@@ -270,7 +270,7 @@ def x87 (c : Context) (op : Nat) : Dec Insn := do
   let m ← c.modrm
   let done (insn : X87Insn) : Dec Insn :=
     return .x87 (BitVec.ofNat 11 ((op &&& 7) <<< 8 + modrmByte)) insn
-  let words := if c.word then Width.b16 else .b32
+  let words := if c.word ∧ !c.p.wide then Width.b16 else .b32
   /- /0 to /7 but for the comparisons: add, mul, sub, subr, div, divr. The opcodes whose destination
   is not ST(0) have the last four the other way round. -/
   let arithmetic (digit : Nat) (dst : Fin 8) (src : X87Operand) (pop swapped : Bool) : Dec Insn :=

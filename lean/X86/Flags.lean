@@ -35,6 +35,8 @@ structure Flags where
   nt : Bool := false
   /-- ID, which says by changing that there is cpuid. -/
   id : Bool := false
+  /-- AC. The model's ring 3 has CR0.AM set, as Linux has it, so this turns on alignment checks. -/
+  ac : Bool := false
 deriving DecidableEq, Repr, Inhabited
 
 inductive Condition where

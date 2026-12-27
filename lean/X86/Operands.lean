@@ -82,14 +82,32 @@ def popValue (w : Width) : Exec M (BitVec w.bits) := do
   setRsp (a + BitVec.ofNat 64 w.bytes)
   return value
 
-/-- The linear address of an operand. A misaligned one is #GP before its pages are looked at. -/
-def vectorAddress (m : MemOperand) (access : Access) (count : Nat) (aligned : Bool) :
-    Exec M Address := do
+/-- What alignment checks ask of an operand of `count` bytes. Packed ones of 16 bytes and more are
+exempt, and an 80-bit number is taken for a significand and the rest. -/
+def checkedAlignment (count : Nat) : Nat :=
+  if count ≥ 16 then 1 else if count = 10 then 8 else count
+
+/-- The linear address of an operand. A misaligned one is #GP before its pages are looked at, if it
+has to be aligned, and otherwise #AC with alignment checks. -/
+def vectorAddress (m : MemOperand) (access : Access) (count : Nat) (aligned : Bool)
+    (alignment : Nat := checkedAlignment count) : Exec M Address := do
   let (segment, offset) ← addressOf m
   let a ← linearAddress segment access offset count
   if aligned ∧ a.toNat % count ≠ 0 then raise (.protection 0)
+  checkAlignment a alignment
   checkPages access a count
   return a
+
+/-- The alignment check of an operand of `size` bytes that may not be accessed as a whole. -/
+def checkOperand (m : MemOperand) (access : Access) (size : Nat) : Exec M Unit := do
+  if (← get).flags.ac then
+    let (segment, offset) ← addressOf m
+    checkAlignment (← linearAddress segment access offset size) size
+
+/-- A masked operand of `count` elements of `n` bits is checked whichever are selected, if it is
+packed and shorter than 16 bytes. -/
+def checkMaskedAlignment (m : MemOperand) (access : Access) (n count : Nat) : Exec M Unit := do
+  if count > 1 && n * count < 128 then checkOperand m access (n * count / 8)
 
 /-! ### Control flow -/
 
@@ -122,8 +140,8 @@ def Flags.setLow (f : Flags) (v : BitVec 64) : Flags :=
   { f with cf := some (v.getLsbD 0), pf := some (v.getLsbD 2), af := some (v.getLsbD 4)
            zf := some (v.getLsbD 6), sf := some (v.getLsbD 7) }
 
-/-- TF and AC: ring 3 may set them, and nothing here models what they do. -/
-def unmodelledFlags : BitVec 64 := 0x40100#64
+/-- TF: ring 3 may set it, and nothing here models what it does. -/
+def unmodelledFlags : BitVec 64 := 0x100#64
 
 /-- RFLAGS from the stack, as ring 3 may change it: IF and IOPL stay, without a word. -/
 def loadFlags (w : Width) (value : BitVec 64) : Exec M Unit := do
@@ -132,7 +150,7 @@ def loadFlags (w : Width) (value : BitVec 64) : Exec M Unit := do
   let f ← getFlags
   setFlags { f.setLow value with
     of := some (value.getLsbD 11), df := value.getLsbD 10, nt := value.getLsbD 14
-    id := if w = .b16 then f.id else value.getLsbD 21 }
+    id := if w = .b16 then f.id else value.getLsbD 21, ac := if w = .b16 then f.ac else value.getLsbD 18 }
 
 def condition (c : Condition) : Exec M Bool := do
   known (c.holds (← getFlags)) "flags"

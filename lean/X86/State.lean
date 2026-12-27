@@ -68,6 +68,8 @@ inductive Exception where
   | stack (code : BitVec 32)
   | protection (code : BitVec 32)
   | page (code : BitVec 32) (address : Address)
+  /-- #AC, whose error code is 0. -/
+  | alignment
   /-- #XM: a SIMD floating-point exception MXCSR does not mask, with the flags it leaves there. -/
   | floatingPoint (flags : Fp.Exceptions)
   /-- #MF: an x87 exception from an earlier instruction, which the control word does not mask. -/
@@ -295,10 +297,25 @@ def checkPages [Memory M] (access : Access) (a : Address) (size : Nat) : Exec M 
   let lastPage := (a + BitVec.ofNat 64 (size - 1)) &&& ~~~pageMask
   if lastPage != a &&& ~~~pageMask then check lastPage
 
-/-- Checks an access before any of its bytes is touched, and gives its linear address. -/
-def checkAccess [Memory M] (segment : Segment) (access : Access) (offset : Address) (size : Nat) :
-    Exec M Address := do
+/-- #AC for a misaligned address, if it is asked for. It comes after the checks of the segment and
+before those of the pages. -/
+def checkAlignment (a : Address) (alignment : Nat) : Exec M Unit := do
+  if (← get).flags.ac ∧ a.toNat % alignment ≠ 0 then raise .alignment
+
+/-- Without alignment checks, whatever AC says. -/
+def exemptFromAlignment {α} (accesses : Exec M α) : Exec M α := do
+  let checked := (← get).flags.ac
+  modify fun s => { s with flags := { s.flags with ac := false } }
+  let result ← accesses
+  modify fun s => { s with flags := { s.flags with ac := checked } }
+  return result
+
+/-- Checks an access of one operand before any of its bytes is touched, and gives its linear
+address. -/
+def checkAccess [Memory M] (segment : Segment) (access : Access) (offset : Address) (size : Nat)
+    (alignment : Nat := size) : Exec M Address := do
   let a ← linearAddress segment access offset size
+  checkAlignment a alignment
   checkPages access a size
   return a
 

@@ -71,6 +71,7 @@ def statusFlags : List (String × Nat × (Flags → Flag)) :=
 def directionBit : Nat := 10
 def nestedTaskBit : Nat := 14
 def identificationBit : Nat := 21
+def alignmentCheckBit : Nat := 18
 
 /-- The 64 bytes at `offset`. -/
 def vectorAt (bytes : ByteArray) (offset : Nat) : BitVec 512 :=
@@ -179,6 +180,7 @@ def vectorOf : Exception → Nat × BitVec 32
   | .protection code => (13, code)
   | .page code _ => (14, code)
   | .floatingPoint _ => (19, 0)
+  | .alignment => (17, 0)
   | .x87 => (16, 0)
 
 def hltOpcode : UInt8 := 0xf4
@@ -270,6 +272,7 @@ def compare (case : Case) (initial : Initial) (e : Exception) (s : State Process
   if s.flags.df ≠ x.rflags.toNat.testBit directionBit then found := found.push "DF"
   if s.flags.nt ≠ x.rflags.toNat.testBit nestedTaskBit then found := found.push "NT"
   if s.flags.id ≠ x.rflags.toNat.testBit identificationBit then found := found.push "ID"
+  if s.flags.ac ≠ x.rflags.toNat.testBit alignmentCheckBit then found := found.push "AC"
   -- The model has none of this state, so an instruction it knows must not have changed it.
   if x.mxcsr.toBitVec ≠ s.mxcsr then
     found := found.push s!"mxcsr: hardware {hex x.mxcsr.toNat}, model {hex s.mxcsr.toNat}"

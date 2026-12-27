@@ -13,6 +13,8 @@ look runs only with `--full`.
 `hwcorpus traces DIR [--show N] [CATEGORY...]`: the model on every recorded transition.
 `hwcorpus vectors DIR [--show N] [FILE...]`: the model on the vector forms.
 `hwcorpus integers DIR [--show N] [GROUP...]`: the model on the integer forms.
+`hwcorpus footprints FILE [--full] [--show N] [GROUP...]`: the model on `footprint.bin` or
+`priority.bin`, where outcomes change or at every position.
 `hwcorpus transcendentals DIR [--show N]`: what the model has of fsin and the others.
 -/
 
@@ -25,6 +27,7 @@ def usage : String :=
        hwcorpus traces DIR [--show N] [CATEGORY...]
        hwcorpus vectors DIR [--show N] [FILE...]
        hwcorpus integers DIR [--show N] [GROUP...]
+       hwcorpus footprints FILE [--full] [--show N] [GROUP...]
        hwcorpus transcendentals DIR [--show N]"
 
 def corpusFiles (dir : System.FilePath) : IO (Array (String × ByteArray)) := do
@@ -406,6 +409,29 @@ def integers (dir : System.FilePath) (o : Options) : IO UInt32 := do
       first := next
     reportGroups "integer forms" tasks o
 
+/-- The footprints or the fault priorities, a group to a line. `--full` replays every position, not
+only where outcomes change. -/
+def footprints (path : System.FilePath) (o : Options) : IO UInt32 := do
+  if fnv footprintPattern ≠ pinnedPatternHash then
+    IO.eprintln "the window's pattern is not the recorder's"; return 1
+  match parseFootprints (← IO.FS.readBinFile path) with
+  | .error message => IO.eprintln message; return 1
+  | .ok file => match footprintBase file with
+    | .error message => IO.eprintln message; return 1
+    | .ok base =>
+      let window := footprintPattern
+      let mut tasks : Array (String × Task VectorOutcome) := #[]
+      for (group, forms) in file.groups do
+        if o.categories.isEmpty || o.categories.contains group then
+          let mut first := 0
+          while first < forms.size do
+            let from' := first
+            tasks := tasks.push (group, Task.spawn fun () =>
+              (forms.extract from' (from' + chunk)).zipIdx.foldl (init := {}) fun out (form, i) =>
+                out.add (form.replay file base group (from' + i) window o.full))
+            first := first + chunk
+      reportGroups "forms" tasks o
+
 def opcodes (dir : System.FilePath) (o : Options) : IO UInt32 := do
   let mut tasks := #[]
   for space in ["legacy", "vex", "evex"] do
@@ -470,6 +496,9 @@ def main : List String → IO UInt32
     | .error message => do IO.eprintln message; return 2
   | "integers" :: dir :: options => match parseOptions options {} with
     | .ok o => integers dir o
+    | .error message => do IO.eprintln message; return 2
+  | "footprints" :: file :: options => match parseOptions options {} with
+    | .ok o => footprints file o
     | .error message => do IO.eprintln message; return 2
   | "transcendentals" :: dir :: options => match parseOptions options {} with
     | .ok o => transcendentals dir o
