@@ -349,7 +349,11 @@ Most are undefined by the manuals, or are for the counts the form's few cases ha
 
 The second host calls itself family 6 model 85 (Cascade Lake), but executes SHA, GFNI, VBMI and others that its CPUID does not show, so the hypervisor describes it as less than it is. Probe for a feature; do not trust CPUID.
 
-`python3 hack/hwcorpus/crosshost.py` replays the recorded cases on the host it runs on. On the second host 47,148 of 47,234 cases gave the same record to the last bit, the flags the manuals leave undefined included. The other 86 use AVX-VNNI, BF16, movdiri or movdir64b, which it lacks. So nothing recorded so far is known to depend on which of these two Intel processors ran it; AMD remains unmeasured.
+After a restart a third host had the same family, model, stepping and CPUID, and none of those nine features: they are #UD on it. Nothing but executing them tells the two apart, so `provenance.py` runs one instruction of each feature a hypervisor may hide and calls a host with a known signature and other answers by another name, `intel-6-85-7-number2`.
+
+`python3 hack/hwcorpus/crosshost.py` replays the recorded cases on the host it runs on. On the second host 47,148 of 47,234 cases gave the same record to the last bit, the flags the manuals leave undefined included. The other 86 use AVX-VNNI, BF16, movdiri or movdir64b, which it lacks. AMD remains unmeasured.
+
+On the third host, over a corpus that had grown to 48,152 cases, 738 need an instruction it lacks, 47,409 gave the same record, and 5 did not: `state/xrstor_24`, `xrstor_36`, `xrstor_32_0`, `xrstor_32_32` and `xrstor_32_36`. In these `xrstor` raises #GP(0) for reserved bits in the image's MXCSR, which their `xsave` did not write. All three hosts agree on the fault, but **the third has loaded (or initialized) the x87 state by then, and the first two have not**. So the x87 state after an `xrstor` that faults on MXCSR is up to the processor, and a model has to leave it open. The five records are the first host's, and the emulator, which checks before it changes anything, agrees with them. It is the only result known to differ between the three.
 
 ## Not reachable
 
