@@ -433,8 +433,9 @@ fn writes(insn: &Insn) -> Option<u16> {
     let register_form = insn.md == MODRM_MOD_REGISTER;
     if insn.evex {
         return match insn.op & MAP_AND_OPCODE {
-            // cvt(t)ss2si, cvt(t)ss2usi and what shares their opcodes, pextrw
-            0x12c | 0x12d | 0x178..=0x17d | 0x1c5 => None,
+            // cvt(t)ss2si, cvt(t)ss2usi and pextrw. What shares their opcodes writes a vector
+            // register, for which this only says too much.
+            0x12c | 0x12d | 0x178..=0x17d | 0x1c5 => Some(1 << (insn.reg & 15)),
             // movd, movq, pextr, extractps: to memory only the store
             0x17e | 0x314..=0x317 if register_form => Some(1 << (insn.rm & 15)),
             // The rest is for vector and mask registers alone, but for kmov, which is VEX.
@@ -468,8 +469,11 @@ fn writes(insn: &Insn) -> Option<u16> {
         0x1ae => Some(0),
         // swapgs exchanges two bases, the others write RFLAGS.AC
         0x101 if matches!(insn.modrm, MODRM_SWAPGS | MODRM_CLAC | MODRM_STAC) => Some(0),
-        // invlpg
-        0x101 if insn.reg & 7 == 7 && !register_form => Some(0),
+        // With memory: sgdt, sidt, lgdt, lidt, smsw, lmsw and invlpg
+        0x101 if !register_form => Some(0),
+        // rdtsc, cpuid
+        0x131 => Some(RAX_RDX),
+        0x1a2 => Some(RAX_RDX | 1 << RCX | 1 << RBX),
         // pushfq, popfq; hlt, cmc, clc, stc, cli, sti, cld, std
         0x9c | 0x9d => Some(1 << RSP),
         0xf4 | 0xf5 | 0xf8..=0xfd => Some(0),
