@@ -308,6 +308,8 @@ Most are undefined by the manuals, or are for the counts the form's few cases ha
 
 The second host calls itself family 6 model 85 (Cascade Lake), but executes SHA, GFNI, VBMI and others that its CPUID does not show, so the hypervisor describes it as less than it is. Probe for a feature; do not trust CPUID.
 
+After a restart a third host had the same family, model, stepping and CPUID, and none of those nine features: they are #UD on it. Nothing but executing them tells the two apart, so `provenance.py` runs one instruction of each feature a hypervisor may hide and calls a host with a known signature and other answers by another name, `intel-6-85-7-number2`.
+
 `python3 hack/hwcorpus/crosshost.py` replays the recorded cases on the host it runs on. On the second host 47,148 of 47,234 cases gave the same record to the last bit, the flags the manuals leave undefined included. The other 86 use AVX-VNNI, BF16, movdiri or movdir64b, which it lacks. So nothing recorded so far is known to depend on which of these two Intel processors ran it; AMD remains unmeasured.
 
 ## Not reachable

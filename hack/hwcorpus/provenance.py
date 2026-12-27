@@ -64,6 +64,46 @@ def cpuid():
     return {leaf[:2]: row for leaf, row in zip(LEAVES, rows)}, rows[-1][0], rows[-1][1]
 
 
+# One instruction of each feature a hypervisor may hide. CPUID and /proc/cpuinfo are not to be
+# believed: of two machines with the same family, model, stepping and CPUID, one executed the first
+# nine and the other raised #UD. AMX is left out, as it needs the kernel's permission.
+PROBES = {
+    "sha": "sha1msg1 %xmm1, %xmm0", "gfni": "gf2p8mulb %xmm1, %xmm0",
+    "vaes": "vaesenc %ymm1, %ymm1, %ymm0", "vpclmulqdq": "vpclmulqdq $0, %ymm1, %ymm1, %ymm0",
+    "avx512_vbmi": "vpermb %zmm1, %zmm1, %zmm0", "avx512_vbmi2": "vpshldw $1, %zmm1, %zmm1, %zmm0",
+    "avx512_ifma": "vpmadd52luq %zmm1, %zmm1, %zmm0", "avx512_bitalg": "vpopcntb %zmm1, %zmm0",
+    "avx512_vpopcntdq": "vpopcntd %zmm1, %zmm0", "avx512_vnni": "vpdpbusd %zmm1, %zmm1, %zmm0",
+    "avx512_bf16": "vdpbf16ps %zmm1, %zmm1, %zmm0", "avx_vnni": "{vex} vpdpbusd %ymm1, %ymm1, %ymm0",
+    "avx512_fp16": "vaddph %zmm1, %zmm1, %zmm0", "vp2intersect": "vp2intersectd %zmm1, %zmm1, %k2",
+    "movdiri": "movdiri %eax, (%rsp)", "serialize": "serialize",
+}
+PROBE_PROGRAM = """
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+static sigjmp_buf back;
+static void undefined(int signal) { siglongjmp(back, signal); }
+int main(void) {
+    signal(SIGILL, undefined);
+%s
+    return 0;
+}
+"""
+
+
+def executes():
+    """The names of PROBES this processor executes."""
+    body = "\n".join('    if (!sigsetjmp(back, 1)) { __asm__ volatile("sub $64, %%rsp; ' +
+                     code.replace("%", "%%").replace("{vex}", "%{vex%}") +
+                     f'; add $64, %%rsp" ::: "rax", "memory", "cc"); puts("{name}"); }}'
+                     for name, code in PROBES.items())
+    os.makedirs(BUILD, exist_ok=True)
+    binary = os.path.join(BUILD, "probe")
+    subprocess.run(["gcc", "-O0", "-mno-red-zone", "-x", "c", "-", "-o", binary],
+                   input=PROBE_PROGRAM % body, text=True, check=True)
+    return subprocess.run([binary], capture_output=True, text=True, check=True).stdout.split()
+
+
 def proc_cpuinfo(field):
     with open("/proc/cpuinfo") as f:
         found = re.search(rf"^{field}\s*:\s*(.*)$", f.read(), re.M)
@@ -102,6 +142,7 @@ def describe():
         "mxcsr_mask": f"{mxcsr_mask:#x}",
         "fdp_only_with_exceptions": bool(structured & FDP_ONLY_WITH_EXCEPTIONS),
         "fcs_fds_deprecated": bool(structured & FCS_FDS_DEPRECATED),
+        "executes": executes(),
         "cpuid": recorded,
     }
 
@@ -110,9 +151,15 @@ IDENTITY = ("vendor", "brand", "family", "model", "stepping", "microcode")
 
 
 def host_name(host):
-    """What `files` calls a host: vendor, family, model and stepping."""
+    """What `files` calls a host: vendor, family, model and stepping, and a number after those of a
+    processor that has the same ones as a known host and executes other instructions."""
     vendor = {"GenuineIntel": "intel", "AuthenticAMD": "amd"}.get(host["vendor"], host["vendor"])
-    return f"{vendor}-{host['family']}-{host['model']}-{host['stepping']}"
+    base = name = f"{vendor}-{host['family']}-{host['model']}-{host['stepping']}"
+    known, number = load()["hosts"], 1
+    while name in known and known[name]["executes"] != host["executes"]:
+        number += 1
+        name = f"{base}-number{number}"
+    return name
 
 
 def load():
