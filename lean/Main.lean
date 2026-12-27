@@ -11,6 +11,7 @@ results were not kept takes a whole block at least, and one whose blocks are too
 look runs only with `--full`.
 `hwcorpus opcodes DIR [--show N]`: the model's decoder on every encoding of the opcode maps.
 `hwcorpus traces DIR [--show N] [CATEGORY...]`: the model on every recorded transition.
+`hwcorpus vectors DIR [--show N] [FILE...]`: the model on the vector forms.
 -/
 
 open HwCorpus
@@ -19,7 +20,8 @@ def usage : String :=
   "usage: hwcorpus counts DIR | hwcorpus check DIR [--fuel N] [--show N] [CATEGORY...]
        hwcorpus tables DIR [--full] [--executions N] [--show N] [PREFIX...]
        hwcorpus opcodes DIR [--show N]
-       hwcorpus traces DIR [--show N] [CATEGORY...]"
+       hwcorpus traces DIR [--show N] [CATEGORY...]
+       hwcorpus vectors DIR [--show N] [FILE...]"
 
 def corpusFiles (dir : System.FilePath) : IO (Array (String × ByteArray)) := do
   let entries := (← dir.readDir).filter (·.path.extension == some "bin")
@@ -320,6 +322,45 @@ def traces (dir : System.FilePath) (o : Options) : IO UInt32 := do
       for message in messages.toList.take o.show' do IO.println message
     return if messages.isEmpty then 0 else 1
 
+def vectors (dir : System.FilePath) (o : Options) : IO UInt32 := do
+  if deriveVectorHash ≠ pinnedVectorHash then
+    IO.eprintln s!"the derivation gives {hex deriveVectorHash.toNat}, the recorder {hex pinnedVectorHash.toNat}"
+    return 1
+  let mut total : VectorOutcome := {}
+  let show' (name : String) (r : VectorOutcome) : IO Unit := do
+    IO.println (row name ([r.cases, r.passed, r.failed, r.unspecified, r.notModelled].map toString))
+    (← IO.getStdout).flush
+  IO.println (row "vector forms" ["cases", "passed", "failed", "unspecified", "not modelled"])
+  for (name, file) in ← corpusFiles dir do
+    if isVectors file && (o.categories.isEmpty || o.categories.contains name) then
+      match parseVectorSections file with
+      | .error message => IO.eprintln s!"{name}: {message}"; return 1
+      | .ok sections =>
+        let mut tasks := #[]
+        for s in sections do
+          match s.parse file with
+          | .error message => IO.eprintln s!"{name}: {message}"; return 1
+          | .ok rows =>
+            for i in [0:(rows.size + chunk - 1) / chunk] do
+              tasks := tasks.push <| Task.spawn fun () =>
+                (rows.extract (i * chunk) ((i + 1) * chunk)).foldl
+                  (fun out row => out.add (row.replay s!"{name}/{s.name}")) ({} : VectorOutcome)
+        let r := tasks.foldl (fun out task => out.add task.get) ({} : VectorOutcome)
+        show' name r
+        total := total.add r
+  if total.cases = 0 then IO.eprintln "no vector forms"; return 1
+  show' "total" total
+  for (title, keys) in [("why forms were not checked", total.reasons),
+      ("flags the corpus has and the model leaves undefined", total.disputed)] do
+    unless keys.isEmpty do
+      IO.println s!"\n{title}"
+      for (key, n) in largest (keys.foldl (·.count ·) {}) o.show' do
+        IO.println s!"{padLeft 7 (toString n)}  {key}"
+  unless total.messages.isEmpty do
+    IO.println s!"\n{total.messages.size} failures"
+    for message in total.messages.toList.take o.show' do IO.println message
+  return if total.failed = 0 then 0 else 1
+
 def opcodes (dir : System.FilePath) (o : Options) : IO UInt32 := do
   let mut tasks := #[]
   for space in ["legacy", "vex", "evex"] do
@@ -351,5 +392,8 @@ def main : List String → IO UInt32
     | .error message => do IO.eprintln message; return 2
   | "traces" :: dir :: options => match parseOptions options {} with
     | .ok o => traces dir o
+    | .error message => do IO.eprintln message; return 2
+  | "vectors" :: dir :: options => match parseOptions options {} with
+    | .ok o => vectors dir o
     | .error message => do IO.eprintln message; return 2
   | _ => do IO.eprintln usage; return 2

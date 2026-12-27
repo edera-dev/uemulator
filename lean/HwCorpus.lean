@@ -8,3 +8,5 @@ import HwCorpus.TableReplay
 import HwCorpus.Traces
 import HwCorpus.TraceReplay
 import HwCorpus.OpcodeMap
+import HwCorpus.Vectors
+import HwCorpus.VectorReplay

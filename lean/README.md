@@ -2,7 +2,7 @@
 
 Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 
-- `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed; `Tables` parses the operation tables and `TableReplay` runs the model over them; `Traces` and `TraceReplay` do the same for the single-step traces, and `OpcodeMap` for the opcode maps.
+- `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed; `Tables` parses the operation tables and `TableReplay` runs the model over them; `Traces` and `TraceReplay` do the same for the single-step traces, `Vectors` and `VectorReplay` for the vector forms, and `OpcodeMap` for the opcode maps.
 - `X86` is a small executable model of the general-register instructions and the vector instructions of MMX, SSE to AVX2, FMA3, F16C, AES, SHA, GFNI, pclmulqdq and AVX-512, floating point included, in 64-bit and in 32-bit user code. `Alu`, `Vector` and `Float` have the arithmetic as functions of bit vectors, `FloatVector` the elements of a floating-point instruction, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
 - `X86/Proofs` has theorems about the model, for all inputs.
 
@@ -14,6 +14,7 @@ Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
     .lake/build/bin/hwcorpus check ../crates/uemulator/src/cpu/hwcorpus/data [--fuel N] [--show N] [CATEGORY...]
     .lake/build/bin/hwcorpus tables ../crates/uemulator/src/cpu/hwcorpus/data [--full] [--executions N] [--show N] [PREFIX...]
     .lake/build/bin/hwcorpus traces ../crates/uemulator/src/cpu/hwcorpus/data [--show N] [CATEGORY...]
+    .lake/build/bin/hwcorpus vectors ../crates/uemulator/src/cpu/hwcorpus/data [--show N] [FILE...]
     .lake/build/bin/hwcorpus opcodes ../crates/uemulator/src/cpu/hwcorpus/data [--show N]
 
 `lean.sh --full` replays whole tables instead of a sample. `check` exits with 1 if a case fails or a record contradicts its seed. A case is one of:
@@ -28,6 +29,8 @@ Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 `tables` decodes each table's instruction once and executes it for each set of inputs. Where the results were kept it compares every output, at 2048 executions spread over the table, and checks that the results have the recorded hashes; where they were not, a whole block has to have the recorded hash. `--full` runs every input of the tables that have fewer than 2^32, and blocks of the others.
 
 `traces` runs one instruction for every recorded step, always from the processor's state before it and never from the model's, and compares all of the state after it but for the bits the trace marks as undefined. A trace that ends where its case did is also compared with the case's own end (*whole*), which was recorded at full speed: that checks the recorder and no model.
+
+`vectors` runs one instruction from each starting state of the vector forms, with drawn MXCSR and x87 stacks among them, and compares the same state as `traces`.
 
 `opcodes` gives the decoder every encoding of the opcode maps: it must say #UD where the processor did and nowhere else.
 
