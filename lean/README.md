@@ -3,7 +3,7 @@
 Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 
 - `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed; `Tables` parses the operation tables and `TableReplay` runs the model over them.
-- `X86` is a small executable model of the general-register instructions and the vector instructions of SSE to AVX2, FMA3 and F16C, floating point included, in 64-bit and in 32-bit user code. `Alu`, `Vector` and `Float` have the arithmetic as functions of bit vectors, `FloatVector` the elements of a floating-point instruction, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
+- `X86` is a small executable model of the general-register instructions and the vector instructions of MMX, SSE to AVX2, FMA3, F16C, AES, SHA, GFNI, pclmulqdq and AVX-512, floating point included, in 64-bit and in 32-bit user code. `Alu`, `Vector` and `Float` have the arithmetic as functions of bit vectors, `FloatVector` the elements of a floating-point instruction, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
 - `X86/Proofs` has theorems about the model, for all inputs.
 
 `hwcorpus`, the program, runs the model on every recorded case and compares everything the processor left behind.
@@ -35,6 +35,10 @@ A status flag is an `Option Bool`: `none` is a flag the manuals leave undefined,
 
 rcpps, rsqrtps and the AVX-512 approximations are not there: their results are the processor's own.
 
+## EVEX
+
+`VecForm` has what the prefix adds to an instruction: the write mask and whether it zeroes, the bits of an element it counts, whether an element left out cannot fault, embedded rounding and sae. `Decode` says which of them an encoding may have. The instructions themselves are those of the VEX forms: `setVec` masks the result and `readElements` reads only what the mask selects. A gather or scatter that faults leaves the elements it has done and a mask that says which are left; `perform` runs those two outside `Exec`, whose stops have no state.
+
 ## Evidence and proof
 
 They answer different questions. The corpus says that a formula is what a processor computed, at the inputs it was given. A theorem says what the formula means at every input, and nothing about processors. `Alu.add` is one definition for every width, so each add, adc, inc, xadd and adcx in the corpus is evidence for the same few lines, and
@@ -50,4 +54,4 @@ The theorems over bit vectors are proved by `bv_decide`: a SAT solver whose cert
 
 `step` is generic in its memory (`class Memory`), so a proof can use a function from addresses to bytes where the program uses the recorder's process. An instruction is a constructor in `Insn`, a line in `Decode`, a function in `Alu` or `Vector` if it computes something new, and a case in `exec`; `check` then says at once what the silicon thinks of it. The next gaps in the corpus's own terms are in the "why cases were not checked" list it prints.
 
-What it does not have: EVEX and the opmasks, gathers, MMX, x87 and segment state, far transfers, system instructions, I/O, alignment checks, debug traps, an FS base, more than one processor.
+What it does not have: x87 arithmetic, segment state, far transfers, system instructions, I/O, alignment checks, debug traps, an FS base, more than one processor.
