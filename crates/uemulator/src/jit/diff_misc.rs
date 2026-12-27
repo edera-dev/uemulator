@@ -1019,6 +1019,26 @@ fn an_sse_instruction_after_an_mmx_one_still_raises_ud_without_osfxsr() {
     check_stop_with(&code, without_osfxsr, fault(6, None));
 }
 
+/// cmps reads [rdi] before [rsi], so its page fault is the one of [rdi] when both are absent.
+#[test]
+fn cmps_reads_the_destination_first() {
+    const RSI: usize = 6;
+    const RDI: usize = 7;
+    const VECTOR_PAGE_FAULT: u8 = 14;
+    // Beyond what the harness's page tables map.
+    const ABSENT: u64 = 0x4000_0000_0000;
+    for size in [&[0xa6][..], &[0xa7], &[0x66, 0xa7], &[0x48, 0xa7]] {
+        let code = [size, &[0xf4]].concat();
+        let setup = |harness: &mut Harness| {
+            sse_setup(harness);
+            harness.cpu.gpr[RSI] = ABSENT;
+            harness.cpu.gpr[RDI] = ABSENT + 0x1000;
+        };
+        let result = check_stop_with(&code, setup, fault(VECTOR_PAGE_FAULT, Some(0)));
+        assert_eq!(result.interpreter.cpu.cr2, ABSENT + 0x1000);
+    }
+}
+
 /// A LOCK prefix on anything but a read-modify-write of memory is #UD, also in the middle of a
 /// block whose other instructions run inline.
 #[test]

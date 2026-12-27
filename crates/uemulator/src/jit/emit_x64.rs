@@ -5746,16 +5746,16 @@ impl<'a> Gen<'a> {
             self.branch_if_backwards(backwards);
             let reads_source = matches!(insn.op, 0xa6 | 0xa7);
             if reads_source {
-                // The first operand waits in the frame while the second load's slow path
-                // clobbers the scratch registers.
-                self.mem_load(source, VALUE, size, false, insn_index, rip);
+                // [rdi] first, as the interpreter reads them. It waits in the frame while the
+                // second load's slow path clobbers the scratch registers.
+                self.mem_load(destination, VALUE, size, false, insn_index, rip);
                 self.a.st(mem(RSP, CARRY_IN_SLOT), VALUE, 8);
-            }
-            self.mem_load(destination, OPERAND, size, false, insn_index, rip);
-            if reads_source {
-                self.a.ld(ACC, mem(RSP, CARRY_IN_SLOT));
+                self.mem_load(source, VALUE, size, false, insn_index, rip);
+                self.a.mov_rr(ACC, VALUE, true);
+                self.a.ld(OPERAND, mem(RSP, CARRY_IN_SLOT));
                 self.step_register(GUEST_RSI, size);
             } else {
+                self.mem_load(destination, OPERAND, size, false, insn_index, rip);
                 self.read_reg(ACC, GUEST_RAX, false, size);
             }
             self.step_register(GUEST_RDI, size);
