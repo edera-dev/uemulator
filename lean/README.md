@@ -3,7 +3,7 @@
 Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 
 - `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed; `Tables` parses the operation tables and `TableReplay` runs the model over them.
-- `X86` is a small executable model of the general-register instructions and the vector integer, logic and shuffle instructions of SSE2 to AVX2, in 64-bit and in 32-bit user code. `Alu` and `Vector` have the arithmetic as functions of bit vectors, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
+- `X86` is a small executable model of the general-register instructions and the vector instructions of SSE to AVX2, FMA3 and F16C, floating point included, in 64-bit and in 32-bit user code. `Alu`, `Vector` and `Float` have the arithmetic as functions of bit vectors, `FloatVector` the elements of a floating-point instruction, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
 - `X86/Proofs` has theorems about the model, for all inputs.
 
 `hwcorpus`, the program, runs the model on every recorded case and compares everything the processor left behind.
@@ -29,6 +29,12 @@ Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 
 A status flag is an `Option Bool`: `none` is a flag the manuals leave undefined, not a guess and not the value one processor happens to give. An instruction that reads one stops the run as unspecified. At the end every flag the model defines is compared with the processor, also where the corpus masks it out, and the reports list the disagreements with the corpus's masks: flags it compares that the manuals leave undefined, and flags it masks that they define.
 
+## Floating point
+
+`Float` is IEEE 754 on bit patterns, for any exponent and fraction width, without Lean's `Float`. A finite operand becomes an integer times a power of two, the operation is exact on integers, and one function rounds: there every rounding mode, tininess (judged after rounding), FTZ and the flags of an unmasked exception are decided. What the standard leaves to the implementation is x86's: the first NaN operand comes out quieted, min and max give the second operand when the two are equal or one is a NaN, and an exception found before the operation in any element hides those found after it.
+
+rcpps, rsqrtps and the AVX-512 approximations are not there: their results are the processor's own.
+
 ## Evidence and proof
 
 They answer different questions. The corpus says that a formula is what a processor computed, at the inputs it was given. A theorem says what the formula means at every input, and nothing about processors. `Alu.add` is one definition for every width, so each add, adc, inc, xadd and adcx in the corpus is evidence for the same few lines, and
@@ -44,4 +50,4 @@ The theorems over bit vectors are proved by `bv_decide`: a SAT solver whose cert
 
 `step` is generic in its memory (`class Memory`), so a proof can use a function from addresses to bytes where the program uses the recorder's process. An instruction is a constructor in `Insn`, a line in `Decode`, a function in `Alu` or `Vector` if it computes something new, and a case in `exec`; `check` then says at once what the silicon thinks of it. The next gaps in the corpus's own terms are in the "why cases were not checked" list it prints.
 
-What it does not have: floating-point arithmetic and MXCSR, EVEX and the opmasks, gathers, MMX, x87 and segment state, far transfers, system instructions, I/O, alignment checks, debug traps, an FS base, more than one processor.
+What it does not have: EVEX and the opmasks, gathers, MMX, x87 and segment state, far transfers, system instructions, I/O, alignment checks, debug traps, an FS base, more than one processor.
