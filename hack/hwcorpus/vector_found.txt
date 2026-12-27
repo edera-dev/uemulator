@@ -1,0 +1,7 @@
+# Rows of vector forms (vector.py) that found a bug of the emulator, so that they are recorded
+# whatever the generator draws: the mnemonic, the row up to its results in hexadecimal
+# (docs/spec/hardware-corpus-format.md, "Vector forms"), and what was wrong.
+
+# VEX.W took the lengths from rax and rdx in 32-bit code, where W has no meaning for them.
+vpcmpestri 06c4e3f961c5e70900feffffff02fcffffffb3ec2a0a02
+vpcmpestrm 06c4e3f960e16e1900faffffff0205000000010553579e5802

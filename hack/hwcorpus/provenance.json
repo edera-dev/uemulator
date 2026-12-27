@@ -408,6 +408,12 @@
   "traces.bin": "intel-6-207-2",
   "undefined.bin": "intel-6-207-2",
   "undefined_state.bin": "intel-6-207-2",
+  "vector_evex.bin": "intel-6-85-7",
+  "vector_found.bin": "intel-6-85-7",
+  "vector_hidden.bin": "intel-6-85-7",
+  "vector_immediates.bin": "intel-6-85-7",
+  "vector_legacy.bin": "intel-6-85-7",
+  "vector_vex.bin": "intel-6-85-7",
   "x87.bin": "intel-6-207-2"
  }
 }
