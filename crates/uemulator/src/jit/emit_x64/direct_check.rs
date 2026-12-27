@@ -9,6 +9,10 @@
 //! - a guest address that a `test r, r; js` on every path here showed to have bit 63 clear, moved
 //!   by less than `PROOF_REACH` since. Then the instruction must also be a fault site.
 //!
+//! It takes every way into the block: its two entries, the recovery of each fault site, the landings
+//! whose addresses the block puts in the return ring, and the links by which a loop goes on in the
+//! block, which are not in its code yet (`Checker::loop_target`).
+//!
 //! Pointers into the frame, `Cpu` and the code are the VM's, so no helper may get one but the
 //! first argument, which the host translates.
 
@@ -17,7 +21,9 @@ use crate::cpu::decode::{NO_REG, decode};
 use crate::cpu::{TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
 use crate::jit::blocks::JUMP_CACHE_BITS;
 use crate::jit::helpers::chains_after;
-use crate::jit::native::{CompiledBlock, JUMP_ENTRY_SHIFT, RETURN_RING_ENTRIES, ReturnEntry};
+use crate::jit::native::{
+    CompiledBlock, JUMP_ENTRY_SHIFT, LinkEntry, RETURN_RING_ENTRIES, ReturnEntry,
+};
 use crate::jit::probe_groups::{REPE, REPNE, constant_step, operand_access, written_registers};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -516,6 +522,29 @@ impl Checker<'_> {
         }
     }
 
+    /// Where the jump at `pc` goes once `Jit::install` has filled in its link slot, if that is into
+    /// this block. The compiled code has 0 there still, a jump to the next instruction, and a
+    /// round of `Gen::vector_loop` seems to end the loop.
+    fn loop_target(&self, pc: usize, insn: &Insn) -> Option<usize> {
+        let links = self.block.compiled.links.iter();
+        links
+            .filter_map(|link| match link.entry {
+                LinkEntry::Loop(target) => Some((link.code_offset as usize, target as usize)),
+                LinkEntry::Checked | LinkEntry::Body => None,
+            })
+            .find(|(slot, _)| (pc..pc + insn.len as usize).contains(&(slot + LINK_WORD_OFFSET)))
+            .map(|(_, target)| target)
+    }
+
+    /// The place in the block whose address the instruction at `pc` makes, which is a return
+    /// landing: the ret that takes it comes from generated code, with an entry's state.
+    fn landing(&self, pc: usize, insn: &Insn) -> Option<usize> {
+        let at = (pc + insn.len as usize) as i64 + insn.disp;
+        (insn.op == 0x8d && insn.rip_rel)
+            .then_some(at as usize)
+            .filter(|&at| at < self.block.compiled.code.len())
+    }
+
     fn find_joins(&mut self) {
         let sites = &self.block.compiled.fault_sites;
         let recoveries = sites.iter().map(|site| site.recovery as usize);
@@ -526,9 +555,9 @@ impl Checker<'_> {
         while let Some(mut pc) = work.pop() {
             while seen.insert(pc) {
                 let insn = self.decode(pc);
-                if is_jump(&insn)
-                    && let Ok(target) = self.target(pc, &insn)
-                {
+                let jump = is_jump(&insn).then(|| self.target(pc, &insn).ok());
+                let others = [self.loop_target(pc, &insn), self.landing(pc, &insn)];
+                for target in others.into_iter().chain(jump).flatten() {
                     self.join_at.insert(target);
                     work.push(target);
                 }
@@ -737,6 +766,9 @@ impl Checker<'_> {
     fn step(&mut self, pc: usize, insn: &Insn, state: &mut State) {
         let tested = state.tested.take();
         if is_jump(insn) {
+            if let Some(target) = self.loop_target(pc, insn) {
+                self.flow_to(target, pc, state);
+            }
             let target = self.target(pc, insn);
             match target {
                 Ok(target) => self.flow_to(target, pc, state),
@@ -875,6 +907,9 @@ impl Checker<'_> {
                 }
             }
             0x8d => {
+                if let Some(landing) = self.landing(pc, insn) {
+                    self.flow_to(landing, ENTRY, &State::at_entry());
+                }
                 let value = address.filter(|_| wide);
                 self.write(pc, state, insn.reg, value, result_limit);
             }
@@ -1243,6 +1278,44 @@ mod tests {
         check_damaged(code, |compiled| {
             let second = compiled.code.windows(2).rposition(|window| window == JS);
             compiled.code[second.unwrap() + 1] = JNS[1];
+        });
+    }
+
+    /// 1: mov rax, [rbx + rdx * 8]; sub rdx, 0xffffff8; sub ecx, 1; jnz 1b; hlt
+    const STEPPING_LOOP: &[u8] = &[
+        0x48, 0x8b, 0x04, 0xd3, 0x48, 0x81, 0xea, 0xf8, 0xff, 0xff, 0x0f, 0x83, 0xe9, 0x01, 0x75,
+        0xf0, 0xf4,
+    ];
+
+    /// The offsets where `compiled`'s loops go on.
+    fn loop_entries(compiled: &mut CompiledBlock) -> Vec<&mut u32> {
+        let entries = compiled.links.iter_mut().map(|link| &mut link.entry);
+        entries
+            .filter_map(|entry| match entry {
+                LinkEntry::Loop(target) => Some(target),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_loops_later_rounds_have_a_check_of_their_own() {
+        let accesses = check_damaged(STEPPING_LOOP, |compiled| {
+            assert_eq!(loop_entries(compiled).len(), 1);
+        });
+        assert_eq!(accesses, 2);
+    }
+
+    /// Only the link, which the code does not have yet, leads to the access unchecked.
+    #[test]
+    #[should_panic(expected = "an unproven access")]
+    fn a_loop_that_goes_on_past_its_check_is_refused() {
+        check_damaged(STEPPING_LOOP, |compiled| {
+            let start = *loop_entries(compiled)[0];
+            let mut later_rounds = compiled.code[start as usize..].windows(2);
+            let check = later_rounds.position(|window| window == JS).unwrap();
+            let past_the_check = start + (check + JS.len() + size_of::<i32>()) as u32;
+            *loop_entries(compiled)[0] = past_the_check;
         });
     }
 

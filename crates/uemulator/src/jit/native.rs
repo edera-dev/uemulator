@@ -1937,9 +1937,17 @@ fn check_direct(
     for reloc in &compiled.relocs {
         code[reloc.offset as usize..][..reloc.encoding.bytes()].fill(0);
     }
+    // What the checker goes by and the code does not show.
+    let links = compiled.links.iter().filter_map(|link| match link.entry {
+        LinkEntry::Loop(target) => Some([link.code_offset, target, 0]),
+        LinkEntry::Checked | LinkEntry::Body => None,
+    });
+    let sites = compiled.fault_sites.iter();
+    let sites = sites.map(|site| [site.start, site.end, site.recovery]);
+    let beside_the_code: Vec<_> = links.chain(sites).collect();
     let digest = {
         use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-        BuildHasherDefault::<DefaultHasher>::default().hash_one(&code)
+        BuildHasherDefault::<DefaultHasher>::default().hash_one((&code, beside_the_code))
     };
     let checked = || {
         CHECKED
