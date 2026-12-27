@@ -81,6 +81,7 @@ def initialState (initial : Initial) (blob : ByteArray) (entry : Nat) : State Pr
     rip := BitVec.ofNat 64 (codeBase + entry)
     flags := { cf := bit 0, pf := bit 2, af := bit 4, zf := bit 6, sf := bit 7, of := bit 11
                df := false }
+    mxcsr := initial.mxcsr.toBitVec
     mode := match initial.mode with | .long64 => .long64 | .compat32 => .compat32
     mem := { scratch := initial.scratch, code := blob
              codeAlias := (initial.codeAlias.getD 0).toNat } }
@@ -194,8 +195,10 @@ def compare (case : Case) (initial : Initial) (e : Exception) (s : State Process
     | none => if compared then disputed := disputed.push name
   if s.flags.df ≠ x.rflags.toNat.testBit directionBit then found := found.push "DF"
   -- The model has none of this state, so an instruction it knows must not have changed it.
-  if x.mxcsr ≠ initial.mxcsr || x.x87.isSome || x.opmask.any Option.isSome
-  then found := found.push "opmask, x87 or MXCSR state changed"
+  if x.mxcsr.toBitVec ≠ s.mxcsr then
+    found := found.push s!"mxcsr: hardware {hex x.mxcsr.toNat}, model {hex s.mxcsr.toNat}"
+  if x.x87.isSome || x.opmask.any Option.isSome then
+    found := found.push "opmask or x87 state changed"
   for i in [0:zmmCount] do
     let want := match x.zmm[i]! with
       | some bytes => vectorAt bytes 0

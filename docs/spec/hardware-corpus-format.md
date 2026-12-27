@@ -1,6 +1,6 @@
 # Hardware corpus file formats
 
-**Status:** implemented (HWC1 and the opcode maps); readers in Rust (`crates/uemulator/src/cpu/hwcorpus/mod.rs`), Python (`hack/hwcorpus/coverage.py`) and Lean (`lean/HwCorpus/`).
+**Status:** implemented (HWC1, the opcode maps and the tables); readers in Rust (`crates/uemulator/src/cpu/hwcorpus/mod.rs`), Python (`hack/hwcorpus/coverage.py`) and Lean (`lean/HwCorpus/`).
 
 The hardware corpus is what a real x86-64 processor did with some tens of thousands of short programs, one starting state each. This page is enough to read and use the files without the emulator or the recorder. What the categories contain and how they are made is in [plan 37](../plans/37-hardware-corpus.md); what a formal model needs from them, in [plan 52](../plans/52-formal-corpus.md).
 
@@ -204,7 +204,45 @@ To be written with the format (plan 52, "Transitions").
 
 ## Tables
 
-To be written with the format (plan 52, "Tables").
+One instruction over many inputs: all of them where the space is small, a cross product of chosen values where it is not. Every input's result went into a hash, and most tables also keep every result, so that they can be used without an x86 host. `data/tables.txt` says what the tables are, `data/tables.bin` has the hashes and the results. What they cover is in plan 52, "Tables".
+
+`tables.txt` is text, for a reader in any language. First `host`, the processor that recorded the file as `provenance.json` names it, and the named lists of values, one per line: `set NAME V V V ...`, the values in hexadecimal. Then a paragraph per table, separated by blank lines, of `key value` lines:
+
+| line | meaning |
+|---|---|
+| `table fp/addss` | the name: a group and a table |
+| `asm`, `code` | the instruction and its bytes. The location counter does not matter to any of them |
+| `mode` | 64 or 32: the code segment |
+| `lanes L` | how many inputs one execution takes, side by side in a vector register |
+| `note` | why something is not compared, if anything is not |
+| `in PLACE WIDTH each\|once AXIS ...` | an input: where it lives, its bytes, and the values it takes |
+| `out PLACE WIDTH each\|once MASK` | an output, and the bits of it both vendors define (hexadecimal) |
+| `inputs N`, `block B` | the number of inputs (the product of the axes' counts), and how many go into one hash |
+| `hashes AT` | where in `tables.bin` the N/B hashes are, 4 bytes each |
+| `results AT LENGTH` | where the packed outputs are, if they were kept |
+| `loop HEX OP RESUME` | the recorder's loop. Not part of the semantics |
+
+A place is a register, `rflags` (its low 16 bits), `mxcsr`, `fcw`, `fsw`, `st0`, `st1`, `[r14+N]` or `[r15+N]` for a memory operand (`[esi+N]`, `[edi+N]` in 32-bit code), or `fault`: 0 if the instruction completed, 80h plus the vector if it faulted, in which case the other outputs are the state at the fault. Anything the instruction reads is an input, except the parts of registers around a narrow one (the elements above a scalar's are zero, as is every element of a source register that no input names).
+
+### Inputs
+
+An axis is `START:STEP:COUNT` (hexadecimal, hexadecimal, decimal: the values START + k * STEP) or `@NAME`, a list. Input number n is written in mixed radix: going through the operands and through each one's axes in the order of the file, the axis takes its value number n mod COUNT, and n becomes n div COUNT. An operand is the OR of its axes' values, cut to its width.
+
+### Lanes
+
+Execution number g takes inputs g * L to g * L + L - 1, input g * L + e in element e of each `each` operand. An operand marked `once` has one value for the whole execution, that of input g * L; for an output that is one value for all L inputs (a mask register, or the MXCSR flags of all elements together).
+
+### Outputs
+
+The record of an execution is its outputs in order, each `each` output as L elements, little-endian and without padding. MXCSR's sticky flags and FSW are cleared before every execution (`mxcsr` is an input; `fninit` precedes the x87's), so the flags are those of this input alone. Where `rflags` is an output and not an input, the flags an execution started with are not recorded: they are what the recorder's loop left, and a flag the instruction does not write (all of them, if it faults) still holds that.
+
+### Hashes
+
+AND every output with its mask, concatenate the records of a block's B/L executions, pad with zeros to a multiple of 8 bytes and read little-endian 64-bit words w. From h = CBF29CE484222325h, for each w: h = (h XOR w) * 9E3779B97F4A7C15h mod 2^64, then h = h XOR (h >> 32). The hash is the low 32 bits of h.
+
+### Results
+
+The outputs before masking, so with what the host left in undefined bits: for each output in order, for each byte of its width from the lowest, that byte for every input (or every execution if `once`). They are packed as: a count of literal bytes, those bytes, a match length and, unless that is 0, which ends the data, a distance; a match repeats bytes from that far back in the output and may overlap itself. The numbers are LEB128.
 
 ## Decode maps
 

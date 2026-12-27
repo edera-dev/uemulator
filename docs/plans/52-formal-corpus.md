@@ -79,33 +79,7 @@ After applying a record, set TF. The instruction's bytes are in memory at rip.
 
 `data/tables.txt` and `data/tables.bin` (in `crates/uemulator/src/cpu/hwcorpus/`) hold one instruction each over many inputs: all of them where the space is small, a cross product of chosen values where it is not. 903 tables: 53 with 2^32 inputs each and 850 with 98,940,888 together. Every input's result went into a hash; 717 tables also keep every result, so most of them can be used without an x86 host.
 
-`tables.txt` is text, for a reader in any language. First `host`, the processor that recorded the file as `provenance.json` names it, and the named lists of values, one per line: `set NAME V V V ...`, the values in hexadecimal. Then a paragraph per table, separated by blank lines, of `key value` lines:
-
-| line | meaning |
-|---|---|
-| `table fp/addss` | the name: a group and a table |
-| `asm`, `code` | the instruction and its bytes. The location counter does not matter to any of them |
-| `mode` | 64 or 32: the code segment |
-| `lanes L` | how many inputs one execution takes, side by side in a vector register |
-| `note` | why something is not compared, if anything is not |
-| `in PLACE WIDTH each\|once AXIS ...` | an input: where it lives, its bytes, and the values it takes |
-| `out PLACE WIDTH each\|once MASK` | an output, and the bits of it both vendors define (hexadecimal) |
-| `inputs N`, `block B` | the number of inputs (the product of the axes' counts), and how many go into one hash |
-| `hashes AT` | where in `tables.bin` the N/B hashes are, 4 bytes each |
-| `results AT LENGTH` | where the packed outputs are, if they were kept |
-| `loop HEX OP RESUME` | the recorder's loop. Not part of the semantics |
-
-A place is a register, `rflags` (its low 16 bits), `mxcsr`, `fcw`, `fsw`, `st0`, `st1`, `[r14+N]` or `[r15+N]` for a memory operand (`[esi+N]`, `[edi+N]` in 32-bit code), or `fault`: 0 if the instruction completed, 80h plus the vector if it faulted, in which case the other outputs are the state at the fault. Anything the instruction reads is an input, except the parts of registers around a narrow one (the elements above a scalar's are zero, as is every element of a source register that no input names).
-
-**Inputs.** An axis is `START:STEP:COUNT` (hexadecimal, hexadecimal, decimal: the values START + k * STEP) or `@NAME`, a list. Input number n is written in mixed radix: going through the operands and through each one's axes in the order of the file, the axis takes its value number n mod COUNT, and n becomes n div COUNT. An operand is the OR of its axes' values, cut to its width.
-
-**Lanes.** Execution number g takes inputs g * L to g * L + L - 1, input g * L + e in element e of each `each` operand. An operand marked `once` has one value for the whole execution, that of input g * L; for an output that is one value for all L inputs (a mask register, or the MXCSR flags of all elements together).
-
-**Outputs.** The record of an execution is its outputs in order, each `each` output as L elements, little-endian and without padding. MXCSR's sticky flags and FSW are cleared before every execution (`mxcsr` is an input; `fninit` precedes the x87's), so the flags are those of this input alone.
-
-**Hashes.** AND every output with its mask, concatenate the records of a block's B/L executions, pad with zeros to a multiple of 8 bytes and read little-endian 64-bit words w. From h = CBF29CE484222325h, for each w: h = (h XOR w) * 9E3779B97F4A7C15h mod 2^64, then h = h XOR (h >> 32). The hash is the low 32 bits of h.
-
-**Results.** The outputs before masking, so with what the host left in undefined bits: for each output in order, for each byte of its width from the lowest, that byte for every input (or every execution if `once`). They are packed as: a count of literal bytes, those bytes, a match length and, unless that is 0, which ends the data, a distance; a match repeats bytes from that far back in the output and may overlap itself. The numbers are LEB128.
+The format is in `docs/spec/hardware-corpus-format.md`, "Tables"; `tables.rs` and `lean/HwCorpus/Tables.lean` are two readers of it.
 
 **What is covered.** Integers: every pair of 8-bit operands for the two-operand ALU operations, with the carry and the other flags set and clear; `cmpxchg`, `mul`, `imul` over the same; `div` and `idiv` over all 2^24 inputs, #DE among them; every 16-bit pair for `add`, `adc`, `sub`, `sbb`, `mul` and `imul`; shifts and rotates by every count of every 8-bit and 16-bit value; every 16-bit value for the one-operand and bit-scan instructions; `setcc` and `cmovcc` over all 64 flag patterns; the decimal adjustments in 32-bit code; and grids of boundary values, runs of ones and masks at 16, 32 and 64 bits for the rest, BMI, ADX and `crc32` included. Vector integers: every pair of bytes, every pair of words for multiplies and saturating arithmetic, and grids for wider elements, dot products and variable shifts; `pclmulqdq` over a grid, and the AES instructions over all values of two bytes that meet in MixColumns. Floating point, in single and double precision: 62 operands squared (zeros, denormals, halfway cases, NaNs whose payloads tell them apart) for the arithmetic, all 32 compare predicates, `vrange` and `vscalef`; triples for every FMA form; several hundred values for square roots, roundings and conversions; under every rounding mode with and without FTZ and DAZ, and with exceptions unmasked. All 2^32 single-precision operands for the packed square root, conversions, `vgetexp`, `vgetmant`, `vrndscale` and `vreduce`, and all 2^32 integers for the conversions from them. All 65,536 halves. The x87 over 80-bit operands with the encodings only the 8087 produced, under every precision and rounding control.
 
@@ -116,6 +90,46 @@ A place is a register, `rflags` (its low 16 bits), `mxcsr`, `fcw`, `fsw`, `st0`,
 **Commands.** `tables.py` records everything (the 2^32 tables take about half an hour, and are cached under `target/`); `--check` records again without the cache and compares with the committed files, table by table, skipping the instructions this host does not have; `--print TABLE --at N --count K` prints rows from the host, which is how to chase a hash mismatch from another model; `--diff TABLE --block B` prints the rows where the emulator differs; `--hunt SEED --scale K` adds random values to every list and replays the result. `tables_spec.py` says what is recorded. The tests in `hwcorpus/tables.rs` replay all of a table up to 2^18 inputs and a sample of the blocks of a larger one, on both engines; `UEMULATOR_TABLES_INPUTS=N` replays up to N per table instead.
 
 ### Decoding
+
+2,582,944 byte strings, each with how long an instruction it is and what became of it, in 64-, 32- and 16-bit code: `data/decode_random.bin` (580,000 strings) and `data/decode_forms.bin` (2,002,944), 1.65 MB together. The strings are not in the files: `hack/hwcorpus/decode_probe.c` and `cpu/hwcorpus/decode_strings.rs` make the same ones from a family, a mode, a seed and an index, and each section carries a hash of a sample of them.
+
+| Family | Strings per mode | What |
+| --- | --- | --- |
+| `uniform` | 60,000 / 30,000 / 30,000 | 16 random bytes |
+| `prefixed` | 200,000 / 100,000 / 100,000 | random prefixes, REX anywhere, then a random opcode of any map; 20,000 more per mode with a readable, non-executable page after the string |
+| `opcodes` | 262,144 | every opcode of the one-byte, 0F, 0F 38 and 0F 3A maps x ModRM.reg x a register or memory operand x 16 kinds of prefix (LOCK, REX, 66 with F0, F2 with F3 and others) |
+| `prefix_order` | 65,536 | any three of 15 prefixes in any order, REX before a legacy prefix included, on 16 instructions that tell them apart, VEX and EVEX ones among them |
+| `addressing` | 131,072 | every ModRM and SIB byte under 16 opcodes with and without immediates, 67, REX and segment prefixes |
+| `length_limit` | 131,072 | 8 to 15 of one prefix, then every opcode of the first two maps with four lengths of operand: both sides of 15 bytes |
+| `evex_bits` | 12,288 | 16 instructions with each payload byte replaced by every value |
+| `vex_forms` | 65,536 | every opcode of map 0F as two-byte VEX and the same as three-byte, with R, L, pp and four values of vvvv |
+
+How a length is measured: the string's first byte is put at the end of a page whose successor is not there, then one byte more each time until the CPU no longer faults fetching. A fetch fault is a #PF with the instruction-fetch bit, CR2 at the page boundary and RIP at the start; anything else is the outcome of an instruction of that many bytes, single-stepped with registers that point at nothing. So a row also says that every shorter piece of the string faults on its next byte, and that this fault comes before the #UD of what is already there: that holds even for LOCK, for a REX, 66, F2 or F3 before VEX, and for reserved EVEX bits. On this CPU the #GP(0) of a sixteenth byte does not fetch it. It looks like the #GP(0) of a 15-byte instruction, and the two are told apart by measuring again with a redundant prefix taken out.
+
+The outcomes are #UD, too long, completed, branched, #PF, #GP(0), #GP(selector), #SS, #DE, a trap from `int3` or `into`, another vector, and not run (`syscall`, `sysenter`, `int 0x80` and the hypercalls, whose length is known from the bytes that fault). Branch targets, CR2 and vectors are kept as one byte, `(value * 0x9E3779B97F4A7C15) >> 56`. Two more outcomes are #UD and too long for bytes that are no instruction even without their prefixes (`unassigned`): how many bytes such an opcode takes is in no manual, so the length is the recorder's and only the #UD is compared. So are the lengths in AVX512-FP16's maps.
+
+Marks say which rows bind the modelled CPU: `host-only` (AMX, TSX, FP16 and the rest of `sweep.py`'s list: #UD there), `vendor` (not compared: 66 on a near branch in 64-bit code, where Intel ignores it and AMD takes a 16-bit displacement; hint nops; AMD's own instructions; `lock mov cr0`; `sysret` outside 64-bit code) and `length-only` (only the length is compared: instructions Linux emulates under UMIP, and faults of instructions that touch several places in an order no manual gives: far returns, `iret`, `maskmovq`, `maskmovdqu`, the xsave family; `vmaskmov`, a string instruction under a repeat prefix, which traps after one iteration, and `monitor` and `mwait` where they complete).
+
+File format, little endian. `HWD1`, u16 length and text of the provenance, u32 number of sections. A section is u8 family (the table's order), u8 mode (0, 1, 2 for 64, 32, 16), u8 1 if the next page is mapped non-executable, u8 0, u64 seed, u32 count, u64 FNV-1a of every `max(1, count / 1024)`th string; the packed outcomes, a byte each, `outcome << 4 | length`; the packed details, a byte for each outcome that has one, in order; u32 length and the runs of marks, LEB128 of `run << 2 | mark`. Packed is u8 coding, u32 length and the bytes as they are (0) or (byte, LEB128 count) pairs (1). `decode.py --print FAMILY` writes the same as text, a string a line.
+
+    python3 hack/hwcorpus/decode.py                      records the two files again
+    python3 hack/hwcorpus/decode.py --check              records them and compares
+    python3 hack/hwcorpus/decode.py --hunt prefixed --mode 16 --seed 7 --count 1000000 [--no-execute]
+
+`cpu/hwcorpus/decoding.rs` replays every string on the decoder (its length, and that every shorter piece is truncated) and the interpreter (outcome, detail, and the fetch fault one byte short), and one in eleven on the JIT. A hunt replays all of its strings on both.
+
+Both files are from one host, family 6 model 207, and which bytes are #UD is that CPU's answer: `decode.py` does not record over them on another CPU, and `--check` there lists what that CPU does differently. On family 6 model 85 (Cascade Lake) 1,270 of the 2,582,944 strings differ:
+
+- 1,193 are instructions it does not have: AVX512-FP16, BF16, AVX-VNNI, `movdiri`, `movdir64b`, `enqcmd`, `ptwrite`, `xresldtrk`, and undefined neighbours of `enqcmd`'s opcode.
+- 52 are `sldt`, `str` and `smsw` with 66 and REX.W, which the two hosts' kernels treat differently under UMIP (only their length is compared).
+- 25 are `mwait` at CPL 3, which completes there (and so does `monitor`) and is #UD on the first host. The emulator raises #UD, as the manuals describe it.
+- Nothing else: no length, and no CR2 or branch target, not even where the manuals leave the order of accesses open.
+
+One difference the outcomes do not show: model 85 fetches the sixteenth byte of an instruction that is too long, so that a page fault there comes before the #GP(0), and model 207 does not. The emulator does as model 207.
+
+Two bugs are known and not fixed here, and `is_known` in `decoding.rs` excuses them: `cmps` reads [rdi] first on hardware, so that CR2 is its address when neither operand is there, and x87, vector and system stores through CS in 16- and 32-bit code do not ask whether the segment is writable. `cargo test --release -p uemulator --lib -- --ignored known_differences_are_gone` passes once both are, and then `is_known` goes.
+
+Left out: the length of a #UD is what this CPU fetched, and no manual says when an unassigned opcode's bytes end, so a model may stop earlier. The strings run at CPL 3 with memory unmapped, so an instruction's effect is not here, only that it exists. Real mode and virtual-8086 mode cannot be entered. 16-bit code runs from an LDT segment.
 
 ### Segmentation and 16-bit code
 
@@ -209,6 +223,8 @@ The model covers the general-register instructions in 64-bit and 32-bit user cod
 | all | 47812 | 27768 | 0 | 33 | 19521 | 490 |
 
 With `--fuel 300000`, 942 of the compiled programs run to their end and match, 379 reach an instruction the model does not have (mostly floating point and EVEX), and 74 are longer still.
+
+**The tables** are the stronger evidence for each operation. The model reproduces all 324 integer tables (`int/`, `int32/`) that are not of 2^32 inputs, over every one of their inputs: 87.6 million executions with no difference but for 168 the model leaves open, scans of zero, in about nine minutes (`lean.sh --full`). The other six integer tables were replayed on one block of 2^20 inputs each. The vector, floating-point and x87 tables wait for those instructions. In the default mode `lean.sh` takes a sample of each table.
 
 A flag the manuals leave undefined is `none` in the model, not a value. Of the 33 unspecified cases 23 are scans of zero, whose destination the SDM long left undefined, 8 double shifts past the width and one a `bswap` of 16 bits; the last is a call to a non-canonical address. Corrupting one byte of a record (a register, RFLAGS, MXCSR, rip, a memory run, a hash, the seed) made exactly that case fail or contradict its seed, each time.
 
@@ -343,3 +359,14 @@ The recorder is a user process, so ring 0 (paging structures, control registers,
 - An aligned 16-byte EVEX store (`vmovdqa64 [m], xmm`) was made an element at a time in the interpreter, which the JIT falls back to for forms it does not compile, so another vCPU could see half of it; both manuals promise one access (SDM vol. 3, 9.1.1; APM vol. 2, 7.3.2) and the host never tore it. A long litmus run found it (3 times in 60000), `smp_litmus.rs` shows it every time. `Cpu::store_vector` now writes a whole lane at once.
 - Self-modifying code: none found, in the 1114 cases and 8 `hunt.py smc` runs with other seeds, on both engines.
 - `vpcmpestri` and `vpcmpestrm` with VEX.W set took the string lengths from rax and rdx in 32-bit code too, so a negative length in eax counted as a long one. W has no meaning there.
+
+From the decoding part (`cpu/hwcorpus/decoding.rs`):
+
+- `mov` to and from control and debug registers read a SIB byte and displacement when ModRM.mod was not 3. The CPU ignores mod.
+- `mov` with DR8 to DR15 was #GP outside ring 0. It is #UD at any CPL.
+- A disp8 under EVEX was not scaled by the operand size with 16-bit addressing.
+- A VEX or EVEX gather or scatter with 16-bit addressing, which has no SIB byte, ran. It is #UD.
+- VEX or EVEX behind a 66, F2, F3, LOCK or REX was #UD at once. Fetching the rest of the instruction, and the limit of 15 bytes, come first.
+- In 64-bit code an ES, CS, SS or DS prefix after an FS or GS one cancelled it. The four are ignored there.
+- An opmask register above k7 in ModRM.reg (VEX.R, EVEX.R and R') or in vvvv ran as another register, and so did EVEX.R' with a general register. All are #UD.
+- `blsr`'s group with an undefined digit, groups 4, 5, 6 and 7, `rstorssp`, `clrssbsy`, `wrss` and the undefined x87 memory forms looked at the operand's segment or memory before the #UD.

@@ -28,7 +28,7 @@ theorem step_add_rax_rcx {M : Type} [Memory M] (s : State M) (rest : List UInt8)
       rip := s.rip + 3
       gpr := s.gpr.set 0 (s.gpr[0] + s.gpr[1])
       flags := (Alu.add s.flags s.gpr[0] s.gpr[1] false).2 } := by
-  simp [step, add_result, fresh, code, mode, decode_add_rax_rcx, exec, readOperand, modifyOperand, writeRegister,
+  simp [step, execute, add_result, fresh, code, mode, decode_add_rax_rcx, exec, readOperand, modifyOperand, writeRegister,
     getReg, setReg, getFlags, setFlags, aluCompute, State.reg, State.setReg, merge, Reg.rax, Reg.rcx,
     StateT.run, bind, StateT.bind, Except.bind, pure, StateT.pure, Except.pure, get, getThe,
     MonadStateOf.get, StateT.get, modify, modifyGet, MonadStateOf.modifyGet, StateT.modifyGet]

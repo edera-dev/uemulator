@@ -2,7 +2,7 @@
 // feeds them to the table's guest loop a buffer at a time, and hashes (and, for small tables,
 // keeps) what the loop stored. crates/uemulator/src/cpu/hwcorpus/tables.rs does the same on the
 // emulator with the same loop: change the enumeration, the record layout or the hash in both, and
-// in docs/plans/52-formal-corpus.md, which specifies them.
+// in docs/spec/hardware-corpus-format.md, which specifies them.
 //
 // Input on stdin, one job, little-endian:
 //   u32 loop length, loop bytes, u32 op offset, u32 resume offset, u8 compat32, u32 lanes,

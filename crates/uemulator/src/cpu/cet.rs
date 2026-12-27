@@ -572,7 +572,7 @@ impl Cpu {
         Ok(Some(ssp))
     }
 
-    fn need_shadow_stack(&self) -> ExecResult<()> {
+    pub(super) fn need_shadow_stack(&self) -> ExecResult<()> {
         if self.shadow_stack_active() {
             Ok(())
         } else {
@@ -607,6 +607,15 @@ impl Cpu {
     /// 0F 38 F6 (memory form): wrssd/wrssq, a store to the current privilege's shadow stack, if
     /// WR_SHSTK_EN allows it.
     pub(super) fn wrss(&mut self, address: u64, size: u8, value: u64) -> ExecResult<()> {
+        self.need_wrss()?;
+        if address & (size as u64 - 1) != 0 {
+            return Err(Exception::general_protection(0));
+        }
+        self.shadow_write(address, size, value, self.cpl == USER_CPL)
+    }
+
+    /// #UD unless wrss is enabled at this CPL.
+    fn need_wrss(&self) -> ExecResult<()> {
         self.need_shadow_stack()?;
         let control = if self.cpl == USER_CPL {
             self.cet.u_cet
@@ -616,10 +625,7 @@ impl Cpu {
         if control & CET_WR_SHSTK_EN == 0 {
             return Err(Exception::invalid_opcode());
         }
-        if address & (size as u64 - 1) != 0 {
-            return Err(Exception::general_protection(0));
-        }
-        self.shadow_write(address, size, value, self.cpl == USER_CPL)
+        Ok(())
     }
 
     /// 66 0F 38 F5 (memory form): wrussd/wrussq, the kernel's store to a user shadow stack. Needs
@@ -644,8 +650,12 @@ impl Cpu {
         next: u64,
         user: bool,
     ) -> ExecResult<()> {
-        if i.md == 3 {
+        // Before the operand's segment is checked: #UD, not #GP.
+        if i.md == 3 || user && self.cr4 & CR4_CET == 0 {
             return Err(Exception::invalid_opcode());
+        }
+        if !user {
+            self.need_wrss()?;
         }
         let size = if i.opsize == 8 { 8 } else { 4 };
         let address = self.linear_address(i, self.effective_address(i, next))?;
@@ -658,7 +668,7 @@ impl Cpu {
     }
 
     /// The checks setssbsy and clrssbsy share: CR4.CET and S_CET.SH_STK_EN (#UD), CPL 0 (#GP).
-    fn supervisor_token_instruction(&self) -> ExecResult<()> {
+    pub(super) fn supervisor_token_instruction(&self) -> ExecResult<()> {
         if self.cr4 & CR4_CET == 0 || self.cet.s_cet & CET_SH_STK_EN == 0 {
             return Err(Exception::invalid_opcode());
         }

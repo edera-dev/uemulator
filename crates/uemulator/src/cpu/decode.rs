@@ -263,6 +263,8 @@ const REP_F2: u8 = 2;
 const OPCODE_MOV_FROM_CR: u8 = 0x20;
 const OPCODE_MOV_TO_CR: u8 = 0x22;
 const CR8: u8 = 8;
+/// 0F 20 to 0F 23: mov from and to control and debug registers.
+const MOV_CR_DR: core::ops::RangeInclusive<u8> = 0x20..=0x23;
 /// 0F 78: the SSE4A forms that carry two immediates.
 const OPCODE_SSE4A_IMMEDIATE_FORMS: u8 = 0x78;
 const PREFIX_SEG_ES: u8 = 0x26;
@@ -607,6 +609,9 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
             PREFIX_LOCK => i.lock = true,
             PREFIX_REPNE => i.rep = REP_F2,
             PREFIX_REP => i.rep = 1,
+            // 64-bit code ignores these four, so an FS or GS before one stays in force.
+            PREFIX_SEG_ES | PREFIX_SEG_CS | PREFIX_SEG_SS | PREFIX_SEG_DS
+                if long && (i.seg == SEG_FS as u8 || i.seg == SEG_GS as u8) => {}
             PREFIX_SEG_ES => i.seg = SEG_ES as u8,
             PREFIX_SEG_CS => i.seg = SEG_CS as u8,
             PREFIX_SEG_SS => i.seg = SEG_SS as u8,
@@ -639,17 +644,22 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
     // Whether vvvv (with EVEX.V') is anything but all ones, as encoded.
     let mut vvvv_used = false;
     let mut evex_vvvv = 0;
+    // An operand-size, repeat, lock or REX prefix before VEX or EVEX is #UD (SDM 2.3.2, 2.7.1), but
+    // only once the whole instruction is there: a fault fetching the rest, or #GP(0) for a
+    // sixteenth byte, comes first.
+    let refused_prefix = i.p66 || i.rep != 0 || i.lock || rex != 0;
     // Outside 64-bit mode 62 is `bound` unless ModRM.mod would be 3, as with les and VEX.
     let is_evex = op == EVEX_PREFIX
         && (long
             || bytes
                 .get(r.pos)
                 .is_some_and(|&b| b >> 6 == MODRM_MOD_REGISTER));
+    if is_evex || is_vex {
+        // From here on these are what the payload's pp says.
+        i.p66 = false;
+        i.rep = 0;
+    }
     if is_evex {
-        // Same restriction as VEX: legacy operand-size, repeat, lock and REX prefixes are #UD.
-        if i.p66 || i.rep != 0 || i.lock || rex != 0 {
-            return Err(DecodeErr::Invalid);
-        }
         let (p0, p1, p2) = (r.u8()?, r.u8()?, r.u8()?);
         let evex_map = (p0 & EVEX_MAP_MASK) as u16;
         if p0 & EVEX_P0_MUST_BE_ZERO != 0
@@ -699,10 +709,6 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
         i.opsize = if w { 8 } else { 4 };
         i.op = EVEX_OP_FLAG | (map << 8) | opb as u16;
     } else if is_vex {
-        // A legacy operand-size, repeat, lock or REX prefix before VEX is #UD (SDM 2.3.2).
-        if i.p66 || i.rep != 0 || i.lock || rex != 0 {
-            return Err(DecodeErr::Invalid);
-        }
         let first = r.u8()?;
         let (inverted_rxb, vex_map, payload) = if op == VEX_TWO_BYTE {
             // R is the only extension bit; X, B and W are implied 0 and the map is 0F.
@@ -784,7 +790,11 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
     }
 
     if has_modrm(map, opb) || i.evex {
-        let m = r.u8()?;
+        let mut m = r.u8()?;
+        if map == MAP_0F && !i.vex && !i.evex && MOV_CR_DR.contains(&opb) {
+            // The operand is always a register: mod is ignored (SDM and APM, MOV CRn and DRn).
+            m |= MODRM_MOD_REGISTER << 6;
+        }
         i.has_modrm = true;
         i.modrm = m;
         i.md = m >> 6;
@@ -803,7 +813,10 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
                 i.disp = r.int(2)?;
             }
             match i.md {
-                MODRM_MOD_DISP8 => i.disp = r.int(1)?,
+                MODRM_MOD_DISP8 => {
+                    i.disp = r.int(1)?;
+                    i.evex_disp8 = i.evex;
+                }
                 MODRM_MOD_DISP32 => i.disp = r.int(2)?,
                 _ => {}
             }
@@ -896,6 +909,11 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
         return Err(DecodeErr::Invalid);
     }
     if i.vex || i.evex {
+        // A vector index needs a SIB byte, which 16-bit addressing does not have.
+        let vsib_without_sib = map == MAP_0F38 && is_gather_opcode(opb, i.evex) && i.addr16;
+        if refused_prefix || vsib_without_sib {
+            return Err(DecodeErr::Invalid);
+        }
         // V' belongs to the index of a gather or scatter, whose vvvv must still be all ones.
         if i.evex && is_gather_opcode(opb, true) && map == MAP_0F38 {
             vvvv_used = evex_vvvv != 0;
@@ -1206,7 +1224,9 @@ mod decode_tests {
         fn last_segment_override_wins() {
             assert_eq!(decoded(&[0x64, 0x65, 0x90]).seg as usize, SEG_GS);
             assert_eq!(decoded(&[0x65, 0x64, 0x90]).seg as usize, SEG_FS);
-            assert_eq!(decoded(&[0x2e, 0x64, 0x3e, 0x90]).seg as usize, SEG_DS);
+            assert_eq!(decoded(&[0x2e, 0x64, 0x3e, 0x90]).seg as usize, SEG_FS);
+            let compat = decode_in_mode(&[0x2e, 0x64, 0x3e, 0x90], CodeMode::Bits32).unwrap();
+            assert_eq!(compat.seg as usize, SEG_DS);
         }
 
         #[test]
