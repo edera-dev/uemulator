@@ -446,8 +446,14 @@ pub(crate) fn run_machine(
     limit: Duration,
     configure: impl FnOnce(MachineConfig) -> MachineConfig,
 ) -> MachineRun {
+    // `On` without the JIT is a line in the log, which is not what the tests of either are about.
+    let host_mmu = match jit {
+        JitMode::Off => HostMmuMode::Off,
+        _ => test_host_mmu_mode(),
+    };
     let config = configure(
         MachineConfig::new()
+            .host_mmu(host_mmu)
             // Tests are deterministic and never wait out a guest timer, and the device layout is
             // exactly what a test configures; one that wants the host clock or the entropy
             // device asks for it in `configure`.

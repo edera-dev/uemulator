@@ -38,7 +38,7 @@ use crate::sys::{ExecMem, WordPatches};
 /// first boot runs ~2.6M distinct blocks of ~1 KiB in five minutes, and when a full buffer
 /// threw everything away instead, three quarters of its translations were of blocks a flush had
 /// just dropped (`docs/plans/44-windows-11.md`).
-pub(crate) const SEGMENT_SIZE: usize = 96 << 20;
+const SEGMENT_SIZE: usize = 96 << 20;
 const SEGMENT_COUNT: usize = 5;
 const CODE_SIZE: usize = SEGMENT_SIZE * SEGMENT_COUNT;
 /// Free space required before translating a block; below it the whole cache is flushed. Assumed to

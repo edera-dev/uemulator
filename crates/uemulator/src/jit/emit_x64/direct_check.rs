@@ -17,9 +17,7 @@ use crate::cpu::decode::{NO_REG, decode};
 use crate::cpu::{TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
 use crate::jit::blocks::JUMP_CACHE_BITS;
 use crate::jit::helpers::chains_after;
-use crate::jit::native::{
-    CompiledBlock, JUMP_ENTRY_SHIFT, RETURN_RING_ENTRIES, ReturnEntry, SEGMENT_SIZE,
-};
+use crate::jit::native::{CompiledBlock, JUMP_ENTRY_SHIFT, RETURN_RING_ENTRIES, ReturnEntry};
 use crate::jit::probe_groups::{REPE, REPNE, constant_step, operand_access, written_registers};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -173,6 +171,12 @@ fn field(place: Place) -> (Atom, i64) {
     }
 }
 
+/// The place at a field of the frame or `Cpu`, if it is a followed one.
+fn place_at(accessed: Option<(Atom, i64)>) -> Option<Place> {
+    let accessed = accessed?;
+    (GUEST_PLACES..PLACES).find(|&place| field(place) == accessed)
+}
+
 #[derive(Clone, PartialEq, Debug)]
 struct State {
     values: [Form; PLACES],
@@ -241,57 +245,101 @@ impl State {
             })
             && !form.is_unknown()
     }
+}
 
-    /// Weakens this state, of the code at `pc`, by another way to get there. Whether it changed.
-    fn merge(&mut self, pc: usize, other: &State) -> bool {
-        let before = self.clone();
-        self.tested = self.tested.filter(|_| self.tested == other.tested);
-        let mut merged = Vec::new();
-        for place in 0..PLACES {
-            let (mine, theirs) = (self.values[place], other.values[place]);
-            let name = atom(Origin::Merge, pc, place);
-            if mine == Form::of(name) {
-                merged.push((name, theirs));
-                continue;
-            }
-            if mine == theirs {
-                continue;
-            }
-            // What was proven of the value is still proven of it under its new name.
-            let renamed: Vec<Form> = self
-                .proofs
-                .iter()
-                .filter_map(|proof| {
-                    let &(first, 1) = mine.terms().first()? else {
-                        return None;
-                    };
-                    let &(_, times) = proof.terms().iter().find(|term| term.0 == first)?;
-                    let rest = proof.add(&mine, times.wrapping_neg());
-                    Some(rest.add(&Form::of(name), times))
-                })
-                .filter(|proof| !proof.is_unknown())
-                .collect();
-            self.proofs.extend(renamed);
-            self.values[place] = Form::of(name);
-            merged.push((name, theirs));
+/// `Join::ways`: added to the instruction's offset if the way is past it, or its fault, not its jump.
+const NEXT: usize = 1 << 32;
+const FAULT: usize = 1 << 33;
+/// The way from outside the block.
+const ENTRY: usize = 1 << 34;
+
+/// Code that is reached in more than one way.
+struct Join {
+    /// What each way there comes with, by the instruction it is from.
+    ways: BTreeMap<usize, State>,
+    /// The places where the ways did not agree once, whose values are unknowns of the join since.
+    named: [bool; PLACES],
+    /// What holds whichever way was taken.
+    state: State,
+    changes: usize,
+}
+
+impl Join {
+    fn new() -> Join {
+        Join {
+            ways: BTreeMap::new(),
+            named: [false; PLACES],
+            state: State::at_entry(),
+            changes: 0,
         }
-        self.proofs.retain(|proof| {
-            // What it says there. A name of this merge in `other`'s own values is the value of
-            // the last time around, hence all at once.
-            let mut theirs = Form::constant(proof.constant);
-            for &(name, times) in proof.terms() {
-                let value = merged.iter().find(|merged| merged.0 == name);
-                if value.is_none() && is_merge_at(name, pc) {
-                    return false;
-                }
-                theirs = theirs.add(&value.map_or(Form::of(name), |value| value.1), times);
+    }
+
+    /// Makes `state` from `ways`, at `pc`. Whether it changed.
+    fn update(&mut self, pc: usize) -> bool {
+        let name = |place: Place| atom(Origin::Merge, pc, place);
+        let first = self.ways.values().next().expect("a join has a way there");
+        let mut values = first.values;
+        for (place, value) in values.iter_mut().enumerate() {
+            self.named[place] |= value.terms().iter().any(|term| is_merge_at(term.0, pc))
+                || self.ways.values().any(|way| way.values[place] != *value);
+            if self.named[place] {
+                *value = Form::of(name(place));
             }
-            !theirs.is_unknown() && other.proves(&theirs)
+        }
+        let mut proofs = Vec::new();
+        for way in self.ways.values() {
+            let mut candidates = way.proofs.clone();
+            for place in (0..PLACES).filter(|&place| self.named[place]) {
+                // What was proven of the value, said of its name.
+                let mine = way.values[place];
+                for at in 0..candidates.len() {
+                    let proof = candidates[at];
+                    // Adding `times * (name - mine)`, which is 0.
+                    let times = mine.terms().iter().find_map(|&(atom, coefficient)| {
+                        let term = proof.terms().iter().find(|term| term.0 == atom)?;
+                        (term.1.checked_rem(coefficient)? == 0).then(|| term.1 / coefficient)
+                    });
+                    if let Some(times) = times {
+                        let rest = proof.add(&mine, times.wrapping_neg());
+                        candidates.push(rest.add(&Form::of(name(place)), times));
+                    }
+                }
+            }
+            proofs.extend(candidates);
+        }
+        // However they were found, only what every way proves with its own values for the names is
+        // true here. All names at once: in a loop those values can have the name's last ones in
+        // them.
+        proofs.retain(|proof| {
+            !proof.is_unknown()
+                && self.ways.values().all(|way| {
+                    let mut there = Form::constant(proof.constant);
+                    for &(atom, times) in proof.terms() {
+                        let value = if is_merge_at(atom, pc) {
+                            let place = (atom & 0xffff) as Place;
+                            if !self.named[place] {
+                                return false;
+                            }
+                            way.values[place]
+                        } else {
+                            Form::of(atom)
+                        };
+                        there = there.add(&value, times);
+                    }
+                    !there.is_unknown() && way.proves(&there)
+                })
         });
-        self.proofs
-            .sort_by_key(|proof| (proof.terms, proof.constant));
-        self.proofs.dedup();
-        *self != before
+        proofs.sort_by_key(|proof| (proof.terms, proof.constant));
+        proofs.dedup();
+        let state = State {
+            values,
+            proofs,
+            tested: None,
+        };
+        let changed = self.changes == 0 || self.state != state;
+        self.changes += changed as usize;
+        self.state = state;
+        changed
     }
 }
 
@@ -307,8 +355,8 @@ struct Checker<'a> {
     /// The largest each unknown can be.
     limits: BTreeMap<Atom, u64>,
     decoded: Vec<Option<Insn>>,
-    joins: BTreeSet<usize>,
-    states: BTreeMap<usize, State>,
+    join_at: BTreeSet<usize>,
+    joins: BTreeMap<usize, Join>,
     work: Vec<usize>,
     /// Off until the states are final: a limit found too small is only right in the end.
     checking: bool,
@@ -321,8 +369,8 @@ pub(crate) fn check(block: &Block) -> usize {
         block,
         limits: BTreeMap::new(),
         decoded: vec![None; block.compiled.code.len()],
-        joins: BTreeSet::new(),
-        states: BTreeMap::new(),
+        join_at: BTreeSet::new(),
+        joins: BTreeMap::new(),
         work: Vec::new(),
         checking: false,
         checked_accesses: 0,
@@ -333,7 +381,7 @@ pub(crate) fn check(block: &Block) -> usize {
     }
     checker.find_joins();
     for entry in [0, block.compiled.body_offset as usize] {
-        checker.flow_to(entry, &State::at_entry());
+        checker.flow_to(entry, ENTRY, &State::at_entry());
     }
     // The limits grow on the way and are no part of the states, so until a whole round changes
     // nothing.
@@ -341,12 +389,12 @@ pub(crate) fn check(block: &Block) -> usize {
         while let Some(pc) = checker.work.pop() {
             checker.walk(pc);
         }
-        for pc in checker.states.keys().copied().collect::<Vec<_>>() {
+        for pc in checker.joins.keys().copied().collect::<Vec<_>>() {
             checker.walk(pc);
         }
     }
     checker.checking = true;
-    for pc in checker.states.keys().copied().collect::<Vec<_>>() {
+    for pc in checker.joins.keys().copied().collect::<Vec<_>>() {
         checker.walk(pc);
     }
     checker.work.clear();
@@ -383,8 +431,11 @@ fn writes(insn: &Insn) -> Option<u16> {
         0x17e if insn.rep != REPE => Some(rm),
         0x314..=0x317 => Some(rm),
         0x110..=0x117 | 0x128..=0x12b | 0x12e | 0x12f | 0x16e => Some(0),
-        // ldmxcsr, stmxcsr and the fences
+        // rdfsbase and rdgsbase. Else ldmxcsr, stmxcsr, the fences and the like
+        0x1ae if insn.rep == REPE && insn.reg & 7 < 2 => Some(rm),
         0x1ae => Some(0),
+        // swapgs exchanges two bases, the others write RFLAGS.AC
+        0x101 if matches!(insn.modrm, MODRM_SWAPGS | MODRM_CLAC | MODRM_STAC) => Some(0),
         // pushfq, popfq, clc, stc, cmc
         0x9c | 0x9d => Some(1 << RSP),
         0xf5 | 0xf8 | 0xf9 => Some(0),
@@ -397,8 +448,12 @@ fn writes(insn: &Insn) -> Option<u16> {
         } else {
             reg
         }),
-        // pinsrb and pinsrd, vinserti128, pclmulqdq, sha1rnds4, aeskeygenassist, kmov to a mask
-        0x320 | 0x322 | 0x338 | 0x318 | 0x344 | 0x3cc | 0x3df | 0x192 => Some(0),
+        // pinsrb, insertps and pinsrd, vinserti128, vextractf128 and vextracti128, vcvtps2ph,
+        // pclmulqdq, sha1rnds4, aeskeygenassist: to a vector register or memory
+        0x320 | 0x321 | 0x322 | 0x338 | 0x318 | 0x319 | 0x339 | 0x31d => Some(0),
+        0x344 | 0x3cc | 0x3df => Some(0),
+        // kmov to a mask. Without the prefix it is setb.
+        0x192 if insn.vex => Some(0),
         // The string instructions
         0xa4..=0xaf => Some(1 << RAX | 1 << RCX | 1 << RSI | 1 << RDI),
         0x152 | 0x153 => Some(0),
@@ -454,14 +509,14 @@ impl Checker<'_> {
         let mut work: Vec<usize> = recoveries.collect();
         work.extend([0, self.block.compiled.body_offset as usize]);
         let mut seen = BTreeSet::new();
-        self.joins.extend(&work);
+        self.join_at.extend(&work);
         while let Some(mut pc) = work.pop() {
             while seen.insert(pc) {
                 let insn = self.decode(pc);
                 if is_jump(&insn)
                     && let Ok(target) = self.target(pc, &insn)
                 {
-                    self.joins.insert(target);
+                    self.join_at.insert(target);
                     work.push(target);
                 }
                 if ends_flow(&insn) {
@@ -472,32 +527,35 @@ impl Checker<'_> {
         }
     }
 
-    fn flow_to(&mut self, pc: usize, state: &State) {
-        assert!(self.joins.contains(&pc));
-        let changed = match self.states.get_mut(&pc) {
-            Some(held) => held.merge(pc, state),
-            None => {
-                self.states.insert(pc, state.clone());
-                true
+    /// `from` tells the way there from the others.
+    fn flow_to(&mut self, pc: usize, from: usize, state: &State) {
+        assert!(self.join_at.contains(&pc));
+        let join = self.joins.entry(pc).or_insert_with(Join::new);
+        if join.ways.get(&from) == Some(state) {
+            return;
+        }
+        join.ways.insert(from, state.clone());
+        if join.update(pc) {
+            const ENDLESS: usize = 10_000;
+            if self.checking || join.changes > ENDLESS {
+                self.fail(pc, "the states have no fixpoint");
             }
-        };
-        if changed {
-            assert!(!self.checking, "the states were final");
             self.work.push(pc);
         }
     }
 
     fn walk(&mut self, mut pc: usize) {
-        let mut state = self.states[&pc].clone();
+        let mut state = self.joins[&pc].state.clone();
         loop {
             let insn = self.decode(pc);
             self.step(pc, &insn, &mut state);
             if ends_flow(&insn) {
                 return;
             }
+            let from = pc;
             pc += insn.len as usize;
-            if self.joins.contains(&pc) {
-                self.flow_to(pc, &state);
+            if self.join_at.contains(&pc) {
+                self.flow_to(pc, from | NEXT, &state);
                 return;
             }
         }
@@ -587,8 +645,22 @@ impl Checker<'_> {
         if let [(pointer, 1)] = pointers[..] {
             let offset = address.add(&Form::of(pointer), -1);
             if pointer == CODE_POINTER {
-                let near = (offset.constant as u64).abs_diff(self.block.addr) < SEGMENT_SIZE as u64;
-                if self.checking && (stores || offset.count != 0 || !near) {
+                // The block's literals, and the masks in its prologue by an index in bounds.
+                let first = offset.constant as u64;
+                let varying = self.limit(&offset.plus(offset.constant.wrapping_neg()));
+                let last = first.checked_add(varying);
+                let last = last.and_then(|last| last.checked_add(bytes as u64));
+                let code = self.block.addr;
+                let masks = self.block.addrs.opmask_expansion.unwrap_or(0);
+                let inside = [
+                    (code, self.block.compiled.code.len()),
+                    (masks, size_of_val(&OPMASK_EXPANSION)),
+                ]
+                .into_iter()
+                .any(|(start, size)| {
+                    first >= start && last.is_some_and(|last| last <= start + size as u64)
+                });
+                if self.checking && (stores || !inside) {
                     self.fail(pc, "a bad access to the code");
                 }
                 return None;
@@ -636,7 +708,7 @@ impl Checker<'_> {
         if site.end <= site.start || site.end as usize > pc + length as usize {
             self.fail(pc, "a fault site that is not its instruction");
         }
-        self.flow_to(site.recovery as usize, state);
+        self.flow_to(site.recovery as usize, pc | FAULT, state);
         if self.checking {
             self.checked_accesses += 1;
             if !pointers.is_empty() || !state.allows(address, bytes) {
@@ -654,7 +726,7 @@ impl Checker<'_> {
         if is_jump(insn) {
             let target = self.target(pc, insn);
             match target {
-                Ok(target) => self.flow_to(target, state),
+                Ok(target) => self.flow_to(target, pc, state),
                 Err(address) => {
                     let addrs = self.block.addrs;
                     if insn.op != 0xe9
@@ -703,6 +775,8 @@ impl Checker<'_> {
         let address = (!register_form).then(|| self.address(pc, insn, state));
         let nop = insn.op == 0x11f;
         let mut accessed = None;
+        // What a followed field held before the instruction.
+        let mut held = Form::of(TOP);
         if let Some(address) = &address
             && insn.op != 0x8d
             && !nop
@@ -720,16 +794,19 @@ impl Checker<'_> {
             });
             let stores = access.is_none_or(|access| access.stores) && !is_load(insn);
             accessed = self.access(pc, insn.len, address, bytes, stores, state);
+            if let Some(place) = place_at(accessed) {
+                held = state.values[place];
+            }
             if stores && let Some((region, offset)) = accessed {
-                for place in GUEST_PLACES..PLACES {
+                for (place, value) in state.values.iter_mut().enumerate().skip(GUEST_PLACES) {
                     let (held, at) = field(place);
                     if held == region && at < offset + bytes && offset < at + 8 {
-                        state.values[place] = Form::of(TOP);
+                        *value = Form::of(TOP);
                     }
                 }
             }
         }
-        let place = (GUEST_PLACES..PLACES).find(|&place| Some(field(place)) == accessed);
+        let place = place_at(accessed);
         let wide = insn.opsize == 8;
         let source = |checker: &mut Self, state: &mut State| {
             if register_form {
@@ -800,6 +877,20 @@ impl Checker<'_> {
                     self.read(pc, state, to).add(&from, sign)
                 });
                 self.write(pc, state, to, value, u64::MAX);
+            }
+            // The generator's `add` and the like of a guest register that is only in `Cpu`.
+            0x81 | 0x83 if matches!(insn.reg & 7, 0 | 5) && wide && place.is_some() => {
+                let sign = if insn.reg & 7 == 0 { 1 } else { -1 };
+                state.values[place.unwrap()] = held.plus(insn.imm.wrapping_mul(sign));
+            }
+            0xff if insn.reg & 7 < 2 && wide && place.is_some() => {
+                let step = if insn.reg & 7 == 0 { 1 } else { -1 };
+                state.values[place.unwrap()] = held.plus(step);
+            }
+            0x01 | 0x29 if wide && place.is_some() => {
+                let from = self.read(pc, state, insn.reg);
+                let sign = if insn.op < 0x20 { 1 } else { -1 };
+                state.values[place.unwrap()] = held.add(&from, sign);
             }
             0x81 | 0x83 if register_form && matches!(insn.reg & 7, 0 | 5) && wide => {
                 let sign = if insn.reg & 7 == 0 { 1 } else { -1 };
@@ -1035,4 +1126,108 @@ fn ends_flow(insn: &Insn) -> bool {
     matches!(insn.op, 0xe9 | 0xeb | 0xc3 | 0xcc)
         || insn.op == 0x10b
         || insn.op == 0xff && matches!(insn.reg & 7, 4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jit::arch;
+
+    const PROLOGUE: u64 = 0x7000_0000_0000;
+    const RIP: u64 = 0x40_0000;
+    /// mov rax, [rdi]; mov rcx, [rdi+8]; hlt
+    const TWO_LOADS: &[u8] = &[0x48, 0x8b, 0x07, 0x48, 0x8b, 0x4f, 0x08, 0xf4];
+
+    /// Checks `code`'s direct block after `damage` changed it.
+    fn check_damaged(code: &[u8], damage: impl FnOnce(&mut CompiledBlock)) -> usize {
+        let prologue = arch::direct_prologue(PROLOGUE);
+        let addrs = arch::direct_addrs(&prologue, true);
+        let addr = PROLOGUE + prologue.code.len().next_multiple_of(16) as u64;
+        let (mut insns, mut rips, mut at) = (Vec::new(), Vec::new(), 0);
+        while at < code.len() {
+            let insn = decode(&code[at..]).unwrap();
+            rips.push(RIP + at as u64);
+            at += insn.len as usize;
+            insns.push(insn);
+        }
+        let mut compiled = arch::compile_block(
+            addr,
+            &addrs,
+            &insns,
+            &rips,
+            RIP + at as u64,
+            false,
+            false,
+            false,
+            false,
+            &|_| None,
+            &mut Default::default(),
+        );
+        damage(&mut compiled);
+        check(&Block {
+            addr,
+            compiled: &compiled,
+            insns: &insns,
+            addrs: &addrs,
+        })
+    }
+
+    fn replace_first(compiled: &mut CompiledBlock, old: &[u8], new: &[u8]) {
+        assert_eq!(old.len(), new.len());
+        let mut windows = compiled.code.windows(old.len());
+        let at = windows.position(|window| window == old).unwrap();
+        compiled.code[at..][..new.len()].copy_from_slice(new);
+    }
+
+    const JS: &[u8] = &[0x0f, 0x88];
+    const JNS: &[u8] = &[0x0f, 0x89];
+
+    #[test]
+    fn one_check_covers_both_loads_through_a_register() {
+        let accesses = check_damaged(TWO_LOADS, |compiled| {
+            let checks = compiled.code.windows(2).filter(|window| *window == JS);
+            assert_eq!(checks.count(), 1);
+            assert_eq!(compiled.fault_sites.len(), 2);
+        });
+        assert_eq!(accesses, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "an unproven access")]
+    fn an_address_with_bit_63_set_is_refused() {
+        check_damaged(TWO_LOADS, |compiled| replace_first(compiled, JS, JNS));
+    }
+
+    #[test]
+    #[should_panic(expected = "direct block")]
+    fn an_access_without_a_fault_site_is_refused() {
+        check_damaged(TWO_LOADS, |compiled| {
+            compiled.fault_sites.pop();
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "direct block")]
+    fn a_fault_site_that_misses_its_first_byte_is_refused() {
+        check_damaged(TWO_LOADS, |compiled| compiled.fault_sites[0].start += 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "direct block")]
+    fn a_pointer_of_the_vm_in_a_second_argument_is_refused() {
+        // mov rsi, rdx; mov rsi, rbx: the slow path's address, and `Cpu` in its place.
+        let (address, cpu) = (&[0x48, 0x89, 0xd6], &[0x48, 0x89, 0xde]);
+        check_damaged(TWO_LOADS, |compiled| replace_first(compiled, address, cpu));
+    }
+
+    #[test]
+    #[should_panic(expected = "an unproven access")]
+    fn a_check_of_another_register_is_refused() {
+        // mov rax, [rdi]; mov rcx, [rsi]; hlt
+        let code = &[0x48, 0x8b, 0x07, 0x48, 0x8b, 0x0e, 0xf4];
+        check_damaged(code, |compiled| {
+            let second = compiled.code.windows(2).rposition(|window| window == JS);
+            compiled.code[second.unwrap() + 1] = JNS[1];
+        });
+    }
 }
