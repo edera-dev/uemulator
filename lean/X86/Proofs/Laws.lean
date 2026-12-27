@@ -28,10 +28,17 @@ theorem decode_length {mode : CodeMode} {bytes : List UInt8} {insn : Insn} {size
   · cases h
     exact Nat.sub_le ..
 
+theorem codeWindow_length {M : Type} (s : State M) : s.codeWindow.2 ≤ 15 := by
+  unfold State.codeWindow
+  split
+  · exact Nat.le_refl 15
+  · exact Nat.min_le_left ..
+
 /-- No instruction `step` runs is longer than 15 bytes. -/
 theorem step_length {M : Type} [Memory M] (s : State M) {insn : Insn} {size : Nat}
-    (h : decode s.mode (fetchable s.mem s.rip maxInsnBytes) = .ok (insn, size)) : size ≤ 15 :=
-  Nat.le_trans (decode_length h) (fetchable_length ..)
+    (h : decode s.mode (fetchable s.mem s.codeWindow.1 s.codeWindow.2) = .ok (insn, size)) :
+    size ≤ 15 :=
+  Nat.le_trans (decode_length h) (Nat.le_trans (fetchable_length ..) (codeWindow_length s))
 
 /-! ### Memory -/
 

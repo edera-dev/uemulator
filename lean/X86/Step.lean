@@ -1,23 +1,12 @@
 import X86.Decode
 import X86.SavedState
+import X86.Segments
 
 /-! One instruction: fetch, decode, execute. -/
 
 namespace X86
 
 variable {M : Type} [Memory M]
-
-/-! ### Control flow -/
-
-/-- A near branch. A target outside the canonical range is #GP at the branch, as the SDM has it
-(AMD's processors fault on fetching from it instead). -/
-def branch (w : Width) (target : BitVec 64) : Exec M Unit := do
-  let target := w.truncate target
-  if !canonical target then raise (.protection 0)
-  modify ({ · with rip := target })
-
-def branchBy (w : Width) (offset : BitVec 64) : Exec M Unit := do
-  branch w ((← get).rip + offset)
 
 /-! ### RFLAGS as a number -/
 
@@ -30,13 +19,6 @@ def bitAt (b : Bool) (i : Nat) : BitVec 64 := (BitVec.ofBool b).setWidth 64 <<< 
 def lowFlags (f : Flags) : Exec M (BitVec 64) := do
   return bitAt (← known f.cf "CF") 0 ||| bitAt (← known f.pf "PF") 2 ||| bitAt (← known f.af "AF") 4
     ||| bitAt (← known f.zf "ZF") 6 ||| bitAt (← known f.sf "SF") 7 ||| 2#64
-
-def Flags.setLow (f : Flags) (v : BitVec 64) : Flags :=
-  { f with cf := some (v.getLsbD 0), pf := some (v.getLsbD 2), af := some (v.getLsbD 4)
-           zf := some (v.getLsbD 6), sf := some (v.getLsbD 7) }
-
-/-- TF, NT, AC and ID: ring 3 may set them, and nothing here models what they do. -/
-def unmodelledFlags : BitVec 64 := 0x244100#64
 
 /-! ### Execution -/
 
@@ -163,29 +145,27 @@ def execString (start : Address) (op : StringOp) (rep : Repeat) (w aw : Width)
     return
   let source := aw.truncate (s.reg .rsi)
   let destination := aw.truncate (s.reg .rdi)
-  let sourceThrough := if segment = some .ss then Through.stack else .data
+  let from' := segment.getD .ds
   let delta := (if s.flags.df then -(BitVec.ofNat aw.bits w.bytes) else BitVec.ofNat aw.bits w.bytes)
   let step (r : Reg) : Exec M Unit := do setReg aw r ((← getReg aw r) + delta)
   let compare (a b : BitVec w.bits) := setFlags (Alu.sub s.flags a b false).2
   match op with
   | .movs =>
-    throughSegment segment false
-    let value ← load sourceThrough w source
-    store .data w destination value
+    let value ← load from' w source
+    store .es w destination value
     step .rsi
     step .rdi
-  | .stos => store .data w destination (← getReg w .rax); step .rdi
+  | .stos => store .es w destination (← getReg w .rax); step .rdi
   | .lods =>
-    throughSegment segment false
-    setReg w .rax (← load sourceThrough w source)
+    setReg w .rax (← load from' w source)
     step .rsi
   | .cmps =>
-    throughSegment segment false
-    let a ← load sourceThrough w source
-    compare a (← load .data w destination)
+    -- the manuals give no order; the processors measured report a fault at [rdi] first
+    let b ← load .es w destination
+    compare (← load from' w source) b
     step .rsi
     step .rdi
-  | .scas => compare (← getReg w .rax) (← load .data w destination); step .rdi
+  | .scas => compare (← getReg w .rax) (← load .es w destination); step .rdi
   if rep ≠ .none then
     let left := count - 1
     setReg aw .rcx left
@@ -282,6 +262,11 @@ def writeVecMemory (m : MemOperand) (count : Nat) (aligned : Bool) (value : BitV
   let a ← vectorAddress m .write count aligned
   modify fun s => { s with mem := writeVector s.mem a value count }
 
+/-- #GP if the operand is not aligned to its size, though some of it may not be accessed. -/
+def alignedOperand (m : MemOperand) (access : Access) (size : Nat) : Exec M Unit := do
+  let (segment, offset) ← addressOf m
+  if (← linearAddress segment access offset 1).toNat % size ≠ 0 then raise (.protection 0)
+
 /-- `count` elements of `n` bits, of which a form that suppresses faults reads the selected ones. -/
 def readElements (form : VecForm) (src : VecOperand) (n count : Nat) (aligned : Bool) :
     Exec M (BitVec 512) := do
@@ -294,8 +279,7 @@ def readElements (form : VecForm) (src : VecOperand) (n count : Nat) (aligned : 
   | .mem m =>
     if aligned ∧ !selected.isEmpty then
       -- whichever elements they are, all of the operand has to be aligned
-      let a ← offsetOf m
-      if a.toNat % (n * count / 8) ≠ 0 then raise (.protection 0)
+      alignedOperand m .read (n * count / 8)
     selected.foldlM (init := 0#512) fun r i => do
       let a ← elementAddress m .read n i
       return r ||| readVector (← get).mem a (n / 8) <<< (n * i)
@@ -307,8 +291,7 @@ def writeElements (form : VecForm) (m : MemOperand) (n count : Nat) (aligned : B
   let s ← get
   let selected := (List.range count).filter (form.selects s)
   if aligned ∧ !selected.isEmpty then
-    let a ← offsetOf m
-    if a.toNat % (n * count / 8) ≠ 0 then raise (.protection 0)
+    alignedOperand m .write (n * count / 8)
   let addresses ← selected.mapM fun i => return (i, ← elementAddress m .write n i)
   for (i, a) in addresses do
     modify fun s => { s with mem := writeVector s.mem a (value >>> (n * i)) (n / 8) }
@@ -885,24 +868,49 @@ def exec (start : Address) : Insn → Exec M Unit
   | .pushf w => do
     let f ← getFlags
     let value := (← lowFlags f) ||| bitAt f.df 10 ||| bitAt (← known f.of "OF") 11 ||| fixedFlags
+      ||| bitAt f.nt 14 ||| bitAt f.id 21
     pushValue w (value.setWidth _)
   | .popf w => do
-    let value := (← popValue w).setWidth 64
-    if value &&& unmodelledFlags ≠ 0 then notModelled "popf of a system flag"
-    setFlags { (← getFlags).setLow value with
-      of := some (value.getLsbD 11), df := value.getLsbD 10 }
+    loadFlags w ((← popValue w).setWidth 64)
   | .leave w => do
     let frame := (← get).reg .rbp
     setRsp frame
     setReg w .rbp (← popValue w)
-  | .enter w size => do
+  | .enter w size level => do
     pushValue w (← getReg w .rbp)
     let frame := (← get).reg .rsp
-    setReg w .rbp (frame.setWidth _)
-    let bottom ← stackAddress (frame - size)
-    -- the new top has to be writable
-    checkAccess .stack .write bottom 1
-    setRsp bottom
+    afterEffect "what an enter has pushed that faults" do
+      if level > 0 then
+        -- the frame pointers of the levels outside, then this one's
+        for i in List.range (level - 1) do
+          let a ← stackAddress ((← get).reg .rbp - BitVec.ofNat 64 ((i + 1) * w.bytes))
+          pushValue w (← load .ss w a)
+        pushValue w (frame.setWidth _)
+      setReg w .rbp (frame.setWidth _)
+      let bottom ← stackAddress ((← get).reg .rsp - size)
+      -- the new top has to be writable
+      discard <| checkAccess .ss .write bottom 1
+      setRsp bottom
+  | .pushAll w => do
+    let old := (← get).reg .rsp
+    pushValue w (← getReg w .rax)
+    afterEffect "what a pusha has pushed that faults" do
+      for r in [Reg.rcx, .rdx, .rbx, .rsp, .rbp, .rsi, .rdi] do
+        let value ← getReg w r
+        pushValue w (if r = .rsp then old.setWidth _ else value)
+  | .popAll w => do
+    setReg w .rdi (← popValue w)
+    afterEffect "the registers a popa has loaded that faults" do
+      for r in [Reg.rsi, .rbp, .rsp, .rbx, .rdx, .rcx, .rax] do
+        let value ← popValue w
+        if r ≠ .rsp then setReg w r value
+  | .bound w index m => do
+    let (segment, a) ← addressOf m
+    let i ← getReg w index
+    -- an index below the lower bound is #BR even where the upper one cannot be read
+    if i.slt (← load segment w a) then raise .bound
+    if (← load segment w (a + BitVec.ofNat 64 w.bytes)).slt i then raise .bound
+  | .into => do if ← known (← getFlags).of "OF" then raise .overflow
   | .cmov c w dst src => do
     -- the source is read, and a 32-bit destination cleared above, whatever the condition
     let value ← readOperand w src
@@ -914,14 +922,16 @@ def exec (start : Address) : Insn → Exec M Unit
   | .jmpIndirect w target => do branch w ((← readOperand w target).setWidth 64)
   | .callRelative w offset => do
     let next := (← get).rip
-    if !canonical (w.truncate (next + offset)) then raise (.protection 0)
+    discard <| callTarget w (next + offset)
     pushValue w (next.setWidth _)
     branch w (next + offset)
   | .callIndirect w target => do
     let destination := (← readOperand w target).setWidth 64
     -- The SDM raises #GP before the push, AMD's processors after it, and the recorded Intel one
     -- leaves the return address below an unchanged rsp.
-    if !canonical destination then unspecified "call to a non-canonical address"
+    if (← get).mode = .long64 && !canonical destination then
+      unspecified "call to a non-canonical address"
+    discard <| callTarget w destination
     pushValue w ((← get).rip.setWidth _)
     branch w destination
   | .ret w release => do
@@ -968,14 +978,14 @@ def exec (start : Address) : Insn → Exec M Unit
   | .string op rep w aw segment => execString start op rep w aw segment
   | .xlat aw segment => do
     let a := aw.truncate ((← get).reg .rbx + (← getReg .b8 .rax).setWidth 64)
-    throughSegment segment false
-    setReg .b8 .rax (← load .data .b8 a)
+    setReg .b8 .rax (← load (segment.getD .ds) .b8 a)
   | .bcd op => execBcd op
   | .vector form insn => execVector form insn
   | .mask insn => execMask insn
   | .mmx insn => execMmx insn
   | .x87 opcode insn => execX87 start opcode insn
   | .state insn => execState insn
+  | .segment insn => execSegment insn
   | .nop => pure ()
   -- privileged; the recorder uses it to end a case
   | .hlt => raise (.protection 0)
@@ -1069,10 +1079,19 @@ def fetchable (m : M) (a : Address) : (count : Nat) → List UInt8
       ⟨(Memory.read m a)⟩ :: fetchable m (a + 1) n
     else []
 
+/-- Where the next instruction is, and how many bytes of it there may be before the end of the code
+segment. -/
+def State.codeWindow (s : State M) : Address × Nat :=
+  match s.mode with
+  | .long64 => (s.rip, maxInsnBytes)
+  | _ =>
+    let cs := s.segment .cs
+    (lowHalf (cs.base + s.rip), min maxInsnBytes (cs.limit.toNat + 1 - s.rip.toNat))
+
 /-- What an instruction that runs past the fetchable bytes raises. -/
-def fetchFault (m : M) (a : Address) (available : Nat) : Exception :=
+def fetchFault (m : M) (a : Address) (window available : Nat) : Exception :=
   let next := a + BitVec.ofNat 64 available
-  if available ≥ maxInsnBytes ∨ !canonical next then .protection 0
+  if available ≥ window ∨ !canonical next then .protection 0
   else .page (pageFaultCode .fetch (Memory.permission m next .fetch = .protection)) next
 
 /-- What one step comes to. -/
@@ -1088,7 +1107,7 @@ inductive Result (M : Type) where
 /-- The state a handler sees: the one before the instruction, but for a trap, which comes after. -/
 def atException (e : Exception) (s : State M) (next : Address) : State M :=
   match e with
-  | .breakpoint => { s with rip := next, resume := none }
+  | .breakpoint | .overflow => { s with rip := next, resume := none }
   | .floatingPoint raised =>
     { s with mxcsr := s.mxcsr ||| raised.setWidth 32, flags := s.resume.getD s.flags, resume := none }
   | _ => { s with flags := s.resume.getD s.flags, resume := none }
@@ -1096,7 +1115,7 @@ def atException (e : Exception) (s : State M) (next : Address) : State M :=
 /-- Runs a decoded instruction of `size` bytes, to which rip points. -/
 def execute (s : State M) (insn : Insn) (size : Nat) : Result M :=
   let next := s.rip + BitVec.ofNat 64 size
-  let next := if s.mode = .compat32 then Width.b32.truncate next else next
+  let next := if s.mode = .long64 then next else Width.b32.truncate next
   match perform s.rip insn { s with rip := next } with
   -- a repeated cmps or scas goes on only while rip stays at it
   | (after, none) => .next (if after.rip = s.rip then after else { after with resume := none })
@@ -1105,10 +1124,11 @@ def execute (s : State M) (insn : Insn) (size : Nat) : Result M :=
   | (_, some (.unspecified what)) => .unspecified what
 
 def step (s : State M) : Result M :=
-  let bytes := fetchable s.mem s.rip maxInsnBytes
+  let (a, window) := s.codeWindow
+  let bytes := fetchable s.mem a window
   let fault (e : Exception) := Result.exception e (atException e s s.rip)
   match decode s.mode bytes with
-  | .error .needMore => fault (fetchFault s.mem s.rip bytes.length)
+  | .error .needMore => fault (fetchFault s.mem a window bytes.length)
   | .error .undefined => fault .invalidOpcode
   | .error (.notModelled what) => .notModelled what
   | .ok (insn, size) => execute s insn size

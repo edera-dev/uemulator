@@ -24,20 +24,12 @@ structure Hardware where
 
 namespace Hardware
 
-/-- Linux's selectors for a process. -/
-def codeSelector64 : UInt16 := 0x33
-def codeSelector32 : UInt16 := 0x23
-def dataSelector : UInt16 := 0x2b
-
 /-- The state before a trace's first step. -/
 def start (initial : Initial) (blob : ByteArray) (entry : Nat) : Hardware :=
   let s := initialState initial blob entry
-  let compat := initial.mode == .compat32
-  let other := if compat then dataSelector else 0
   { gpr := initial.gpr, rip := ⟨s.rip⟩, rflags := initial.rflags, mxcsr := initial.mxcsr
     x87 := s.x87, zmm := s.vec.toArray, opmask := initial.opmask, mem := s.mem
-    selectors := #[other, if compat then codeSelector32 else codeSelector64, dataSelector, other,
-      0, 0] }
+    selectors := (startSelectors s.mode).map (⟨·⟩) }
 
 def bytesToBits (width : Nat) (bytes : ByteArray) : BitVec width :=
   .ofNat width <| Nat.fold bytes.size (fun i _ n => n * 256 + (bytes.get! (bytes.size - 1 - i)).toNat) 0
@@ -72,7 +64,7 @@ def apply (h : Hardware) (r : Record) : Hardware := Id.run do
            zmm, x87 := { x87 with pointers := none }, mem }
 
 def mode (h : Hardware) : CodeMode :=
-  if h.selectors[1]! = codeSelector32 then .compat32 else .long64
+  if h.selectors[1]!.toBitVec = codeSelector32 then .compat32 else .long64
 
 end Hardware
 
@@ -95,10 +87,11 @@ def Hardware.state (h : Hardware) {M : Type} (mem : M) : State M :=
     vec := Vector.ofFn fun i => h.zmm[i.toNat]!
     rip := h.rip.toBitVec
     flags := { cf := some (bit 0), pf := some (bit 2), af := some (bit 4), zf := some (bit 6)
-               sf := some (bit 7), of := some (bit 11), df := bit directionBit }
+               sf := some (bit 7), of := some (bit 11), df := bit directionBit, nt := bit nestedTaskBit, id := bit identificationBit }
     mxcsr := h.mxcsr.toBitVec
     opmask := Vector.ofFn fun i => (h.opmask[i.toNat]!).toBitVec
-    x87 := h.x87, mode := h.mode, mem }
+    x87 := h.x87, mode := h.mode, mem, tables := ordinaryTables
+    segments := loadedSegments ordinaryTables (h.selectors.map (·.toBitVec)) }
 
 inductive StepVerdict where
   | passed
@@ -106,8 +99,8 @@ inductive StepVerdict where
   | notModelled (what : String)
   | unspecified (what : String)
 
-/-- NT, AC and ID, which a program can change and the model does not have. -/
-def otherFlags : Nat := 0x244000
+/-- AC, which a program can change and the model does not have. -/
+def otherFlags : Nat := 0x40000
 
 /-- What cr2 holds after a page fault. -/
 def faultAddress : Exception → Option Nat
@@ -149,7 +142,13 @@ def compareStep (before after : Hardware) (r : Record) (e : Option Exception)
   if s.flags.df ≠ after.rflags.toNat.testBit directionBit then found := found.push "DF"
   if (before.rflags ^^^ after.rflags).toNat &&& otherFlags ≠ 0 then
     found := found.push "a flag the model does not have changed"
-  if before.selectors ≠ after.selectors then found := found.push "a selector changed"
+  if s.flags.nt ≠ after.rflags.toNat.testBit nestedTaskBit then found := found.push "NT"
+  if s.flags.id ≠ after.rflags.toNat.testBit identificationBit then found := found.push "ID"
+  for i in [0:6] do
+    let (want, have') := (after.selectors[i]!.toBitVec, (s.segments[Fin.ofNat 6 i]).selector)
+    -- the return from the trap may take the last bits of a null selector
+    if want ≠ have' && !(isNull want && isNull have') then
+      found := found.push s!"selector {i}: hardware {hex want.toNat}, model {hex have'.toNat}"
   let number (name : String) (want have' : Nat) : Array String :=
     if want = have' then #[] else #[s!"{name}: hardware {hex want}, model {hex have'}"]
   found := found ++ number "mxcsr" after.mxcsr.toNat s.mxcsr.toNat
@@ -191,20 +190,26 @@ def pushfOpcode : UInt8 := 0x9c
 def bytesAt (m : ProcessMemory) (a count : Nat) : String :=
   String.join ((List.range count).map fun i => Decode.hex2 (m.byte (a + i)).toNat)
 
-def modelStep (before after : Hardware) (r : Record) : StepVerdict × Array String :=
-  let s := before.state { before := before.mem : StepMemory }
-  match decode s.mode (fetchable s.mem s.rip maxInsnBytes) with
-  -- pushf stores TF, which every step starts with and the model does not have
-  | .ok (.pushf _, _) => (.notModelled "pushf with TF set", #[])
-  | _ =>
-    let compared (e : Option Exception) (s : State StepMemory) : StepVerdict × Array String :=
-      let (found, disputed) := compareStep before after r e s
-      (if found.isEmpty then .passed else .failed found, disputed)
+def modelStep (before after : Hardware) (r : Record) : StepVerdict × Array String := Id.run do
+  let compared (e : Option Exception) (s : State StepMemory) : StepVerdict × Array String :=
+    let (found, disputed) := compareStep before after r e s
+    (if found.isEmpty then .passed else .failed found, disputed)
+  let mut s := before.state { before := before.mem : StepMemory }
+  -- the trap that ends a step comes two instructions after a load of ss
+  for _ in [0:2] do
+    let (address, window) := s.codeWindow
+    let insn := match decode s.mode (fetchable s.mem address window) with
+      | .ok (insn, _) => some insn
+      | .error _ => none
+    -- pushf stores TF, which every step starts with and the model does not have
+    if insn matches some (.pushf _) then return (.notModelled "pushf with TF set", #[])
     match step s with
-    | .next s => compared none s
-    | .exception e s => compared (some e) s
-    | .notModelled what => (.notModelled what, #[])
-    | .unspecified what => (.unspecified what, #[])
+    | .next after => s := after
+    | .exception e faulted => return compared (some e) faulted
+    | .notModelled what => return (.notModelled what, #[])
+    | .unspecified what => return (.unspecified what, #[])
+    if !insn.any (·.holdsTraps) then break
+  return compared none s
 
 /-- Every kept step of a trace on the model. A trace that ends where its case did has to add up to
 the state the case ended in at full speed, which checks the recorder alone. -/

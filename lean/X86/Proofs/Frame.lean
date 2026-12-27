@@ -53,6 +53,8 @@ theorem map {x : Exec M α} {f : α → γ} (hx : Keeps p x) : Keeps p (f <$> x)
     cases h
     exact hx s r.1 r.2 heq
 
+theorem discard {x : Exec M α} (hx : Keeps p x) : Keeps p (discard x) := map hx
+
 theorem modify {f : State M → State M} (h : ∀ s, p (f s) = p s) :
     Keeps p (modify f : Exec M PUnit) := by
   intro s a after h'
@@ -63,6 +65,25 @@ theorem set {s' : State M} (h : ∀ s, p s' = p s) : Keeps p (set s' : Exec M PU
   intro s a after h'
   cases h'
   exact h s
+
+theorem afterEffect (what : String) {x : Exec M α} (hx : Keeps p x) :
+    Keeps p (afterEffect what x) := by
+  intro s a after h
+  simp only [StateT.run, X86.afterEffect] at h
+  split at h
+  · cases h
+  · exact hx s a after h
+
+theorem forIn (l : List α) (b : γ) {f : α → γ → Exec M (ForInStep γ)}
+    (hf : ∀ a b, Keeps p (f a b)) : Keeps p (forIn l b f) := by
+  induction l generalizing b with
+  | nil => rw [List.forIn_nil]; exact pure b
+  | cons a l ih =>
+    rw [List.forIn_cons]
+    refine bind (hf a b) fun step => ?_
+    cases step with
+    | done b => exact pure b
+    | yield b => exact ih b
 
 end Keeps
 
@@ -76,7 +97,10 @@ macro_rules | `(tactic| keeps_step) => `(tactic| split)
 macro_rules | `(tactic| keeps_step) => `(tactic| dsimp only)
 macro_rules | `(tactic| keeps_step) => `(tactic| intro _)
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible refine Keeps.map ?_)
+macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible refine Keeps.discard ?_)
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible refine Keeps.bind ?_ ?_)
+macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible refine Keeps.afterEffect _ ?_)
+macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible refine Keeps.forIn _ _ ?_)
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible first
   | assumption
   | exact Keeps.pure _
@@ -107,20 +131,24 @@ theorem keeps_known {α : Type} (flag : Option α) (what : String) :
     Keeps p (known flag what : Exec M α) := by unfold known; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_known ..)
 
-theorem keeps_throughSegment (segment : Option Segment) (writes : Bool) :
-    Keeps p (throughSegment segment writes : Exec M Unit) := by unfold throughSegment; keeps
-macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_throughSegment ..)
-
 theorem keeps_offsetOf (m : MemOperand) :
     Keeps p (offsetOf m : Exec M Address) := by unfold offsetOf; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_offsetOf ..)
 
-theorem keeps_addressOf (m : MemOperand) (writes : Bool) :
-    Keeps p (addressOf m writes : Exec M _) := by unfold addressOf; keeps
+theorem keeps_addressOf (m : MemOperand) :
+    Keeps p (addressOf m : Exec M _) := by unfold addressOf; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_addressOf ..)
 
-theorem keeps_checkAccess (through : Through) (access : Access) (a : Address) (size : Nat) :
-    Keeps p (checkAccess through access a size : Exec M Unit) := by unfold checkAccess; keeps
+theorem keeps_linearAddress (segment : Segment) (access : Access) (a : Address) (size : Nat) :
+    Keeps p (linearAddress segment access a size : Exec M Address) := by unfold linearAddress; keeps
+macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_linearAddress ..)
+
+theorem keeps_checkPages (access : Access) (a : Address) (size : Nat) :
+    Keeps p (checkPages access a size : Exec M Unit) := by unfold checkPages; keeps
+macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_checkPages ..)
+
+theorem keeps_checkAccess (segment : Segment) (access : Access) (a : Address) (size : Nat) :
+    Keeps p (checkAccess segment access a size : Exec M Address) := by unfold checkAccess; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_checkAccess ..)
 
 theorem keeps_getReg (w : Width) (r : Reg) :
@@ -143,8 +171,8 @@ theorem keeps_stackAddress (a : BitVec 64) :
     Keeps p (stackAddress a : Exec M _) := by unfold stackAddress; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_stackAddress ..)
 
-theorem keeps_load (through : Through) (w : Width) (a : Address) :
-    Keeps p (load through w a : Exec M _) := by unfold load; keeps
+theorem keeps_load (segment : Segment) (w : Width) (a : Address) :
+    Keeps p (load segment w a : Exec M _) := by unfold load; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_load ..)
 
 theorem keeps_readOperand (w : Width) (src : Operand) :
@@ -167,9 +195,9 @@ theorem keeps_setFlags (h : BesideInteger p) (f : Flags) :
     Keeps p (setFlags f : Exec M Unit) := by unfold setFlags; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_setFlags ‹_› ..)
 
-theorem keeps_store (h : BesideInteger p) (through : Through) (w : Width) (a : Address)
+theorem keeps_store (h : BesideInteger p) (segment : Segment) (w : Width) (a : Address)
     (value : BitVec w.bits) :
-    Keeps p (store through w a value : Exec M Unit) := by unfold store; keeps
+    Keeps p (store segment w a value : Exec M Unit) := by unfold store; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_store ‹_› ..)
 
 theorem keeps_writeRegister (h : BesideInteger p) (w : Width) (dst : Operand)
@@ -209,6 +237,18 @@ theorem keeps_popValue (h : BesideInteger p) (w : Width) :
     Keeps p (popValue w : Exec M _) := by unfold popValue; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_popValue ‹_› ..)
 
+theorem keeps_branchTarget (w : Width) (target : BitVec 64) :
+    Keeps p (branchTarget w target : Exec M Address) := by unfold branchTarget; keeps
+macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_branchTarget ..)
+
+theorem keeps_callTarget (w : Width) (target : BitVec 64) :
+    Keeps p (callTarget w target : Exec M Address) := by unfold callTarget; keeps
+macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_callTarget ..)
+
+theorem keeps_loadFlags (h : BesideInteger p) (w : Width) (value : BitVec 64) :
+    Keeps p (loadFlags w value : Exec M Unit) := by unfold loadFlags; keeps
+macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_loadFlags ‹_› ..)
+
 theorem keeps_branch (h : BesideInteger p) (w : Width) (target : BitVec 64) :
     Keeps p (branch w target : Exec M Unit) := by unfold branch; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_branch ‹_› ..)
@@ -245,7 +285,7 @@ macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_exec
 
 /-- Whether an instruction is one of the general registers, the flags and memory. -/
 def Insn.isInteger : Insn → Bool
-  | .vector .. | .mask _ | .mmx _ | .x87 .. | .state _ => false
+  | .vector .. | .mask _ | .mmx _ | .x87 .. | .state _ | .segment _ => false
   | _ => true
 
 set_option maxHeartbeats 4000000 in
@@ -253,14 +293,14 @@ theorem keeps_exec (h : BesideInteger p) (start : Address) (insn : Insn)
     (integer : insn.isInteger) : Keeps p (exec start insn : Exec M Unit) := by
   cases insn <;> first | (cases integer; done) | (unfold exec; keeps)
 
-/-- An integer instruction leaves the vector, mask and x87 registers, MXCSR and the code mode as
-they were, whatever its operands. -/
+/-- An integer instruction leaves the vector, mask and x87 registers, MXCSR, the segments and the code
+mode as they were, whatever its operands. -/
 theorem step_integer (s after : State M) (insn : Insn) (size : Nat)
-    (decoded : decode s.mode (fetchable s.mem s.rip maxInsnBytes) = .ok (insn, size))
+    (decoded : decode s.mode (fetchable s.mem s.codeWindow.1 s.codeWindow.2) = .ok (insn, size))
     (integer : insn.isInteger) (completes : step s = .next after) :
-    (after.vec, after.opmask, after.x87, after.mxcsr, after.mode)
-      = (s.vec, s.opmask, s.x87, s.mxcsr, s.mode) := by
-  let p (s : State M) := (s.vec, s.opmask, s.x87, s.mxcsr, s.mode)
+    (after.vec, after.opmask, after.x87, after.mxcsr, after.segments, after.mode)
+      = (s.vec, s.opmask, s.x87, s.mxcsr, s.segments, s.mode) := by
+  let p (s : State M) := (s.vec, s.opmask, s.x87, s.mxcsr, s.segments, s.mode)
   have beside : BesideInteger p := ⟨fun _ _ _ _ _ _ => rfl⟩
   have kept := keeps_exec beside s.rip insn integer
   unfold Keeps at kept

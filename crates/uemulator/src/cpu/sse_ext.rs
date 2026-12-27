@@ -760,7 +760,8 @@ const DOT_OUTPUT_MASK: u8 = 0xf;
 fn dot_product(fp: &mut FpEnv, double: bool, dst: u128, src: u128, selector: u8) -> u128 {
     let format = if double { DOUBLE } else { SINGLE };
     let product_mask = selector >> DOT_PRODUCT_MASK_SHIFT;
-    let output_mask = selector & DOT_OUTPUT_MASK;
+    // dppd has two lanes, and ignores the other two bits.
+    let output_mask = selector & DOT_OUTPUT_MASK & ((1 << format.lanes()) - 1);
     let mut products = [format.zero(false); 4];
     for (lane, product) in products.iter_mut().enumerate().take(format.lanes()) {
         if (product_mask >> lane) & 1 != 0 {
@@ -1320,9 +1321,9 @@ impl Cpu {
     }
 
     /// The MMX-register forms of SSSE3: `mm, mm/m64` (palignr also takes an imm8). The enable
-    /// rules are MMX's (CR0.EM #UD, CR0.TS #NM, CR4.OSFXSR irrelevant), the memory operand has no
-    /// alignment rule, and the result puts the x87 unit in MMX state, as every MMX instruction
-    /// does (`Cpu::mmx`).
+    /// rules are MMX's (CR0.EM #UD, CR0.TS #NM, a pending x87 exception #MF, CR4.OSFXSR
+    /// irrelevant), the memory operand has no alignment rule, and the result puts the x87 unit in
+    /// MMX state, as every MMX instruction does (`Cpu::mmx`).
     fn ssse3_mmx(&mut self, i: &Insn, next: u64, map: u16, opcode: u8) -> ExecResult<()> {
         if self.cr0 & CR0_EM != 0 {
             return Err(Exception::invalid_opcode());

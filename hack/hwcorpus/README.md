@@ -39,6 +39,11 @@ same cases; only the expected records could differ, where the vendors do.
   (`docs/plans/52-formal-corpus.md`). `provenance.json` says which processor recorded each data file.
 - `crosshost.py`: replays the recorded cases on this host and says where it differs from the one that
   recorded them.
+- `sequences.py`: random programs of 5 to 200 instructions, for how instructions work together; its
+  parts are `sequences_generate.py` (the generator and its profiles), `sequences_forms.py` (what it
+  asks the host about each vector and x87 encoding), `sequences_program.py` (linking, and which flags
+  are undefined where) and `sequences_cases.py` (the cases hunting found). `sequences.py hunt`,
+  `minimise` and `show`: `docs/plans/52-formal-corpus.md`, "Random sequences".
 - `smc_categories.py`: self-modifying code and bytes that decode two ways (`hunt.py smc`).
 - `litmus.py`: litmus tests of the memory ordering, on several processors at once. The tests are in
   `litmus_tests.py`, the x86-TSO model that says what they allow in `litmus_tso.py`, and

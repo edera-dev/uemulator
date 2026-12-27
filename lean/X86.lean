@@ -5,6 +5,7 @@ import X86.State
 import X86.Insn
 import X86.Decode
 import X86.Operands
+import X86.Segments
 import X86.X87
 import X86.SavedState
 import X86.Step

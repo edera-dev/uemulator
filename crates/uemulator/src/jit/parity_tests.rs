@@ -106,6 +106,8 @@ census!(
     programs,
     programs32,
     segments,
+    sequences,
+    sequences_x87,
     shifts,
     smc,
     sse_fp,

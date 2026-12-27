@@ -29,6 +29,7 @@ import compiled
 import float_sequences
 import opcode_map
 import programs
+import sequences
 import segment_state
 import segments
 import smc_categories
@@ -51,6 +52,7 @@ GROUPED = {
     **categories_user.CATEGORIES,
     **compiled.CATEGORIES,
     **float_sequences.CATEGORIES,
+    **sequences.CATEGORIES,
     **smc_categories.CATEGORIES,
     **sweep.CATEGORIES,
     **trace_cases.CATEGORIES,

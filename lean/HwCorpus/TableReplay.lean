@@ -19,6 +19,7 @@ def blankState : State ProcessMemory :=
   { gpr := .replicate 16 0, vec := .replicate 32 0, rip := BitVec.ofNat 64 codeBase
     flags := { cf := none, pf := none, af := none, zf := none, sf := none, of := none, df := false }
     mxcsr := 0x1f80, opmask := .replicate 8 0, x87 := freshX87 0x37f, mode := .long64
+    segments := loadedSegments ordinaryTables (startSelectors .long64)
     mem := { scratch := .empty, code := .empty } }
 
 /-- The state every execution starts from, but for its inputs. The status flags are only known if the
@@ -33,7 +34,10 @@ def tableState (t : Table) : State ProcessMemory :=
       | .compat32 => (blankState.gpr.set 6 input).set 7 output
     -- every operand has been pushed
     x87 := blankState.x87.setTop (8 - (t.inputs.filter (·.place matches .stack _)).size)
-    mode := match t.mode with | .long64 => .long64 | .compat32 => .compat32 }
+    mode := match t.mode with | .long64 => .long64 | .compat32 => .compat32
+    segments := match t.mode with
+      | .long64 => blankState.segments
+      | .compat32 => loadedSegments ordinaryTables (startSelectors .compat32) }
 
 /-- An input's value put where it goes, or the place if the model has no such state. -/
 def placeInput (s : State ProcessMemory) (place : Place) (value : Nat) (bytes : Nat) :

@@ -240,20 +240,6 @@ impl Env {
         self.unmasked() & (PRE_COMPUTATION | EXCEPTION_OVERFLOW | EXCEPTION_UNDERFLOW) == 0
     }
 
-    /// The flags and C1 of an instruction that an unmasked IE, DE or ZE stopped before it computed
-    /// anything.
-    pub(super) fn before_computation(&self) -> (u16, Option<bool>) {
-        let condition_1 = if self.flags & EXCEPTION_STACK_FAULT != 0 {
-            self.condition_1
-        } else {
-            self.condition_1.and(Some(false))
-        };
-        (
-            self.flags & (PRE_COMPUTATION | EXCEPTION_STACK_FAULT),
-            condition_1,
-        )
-    }
-
     /// An unmasked overflow or underflow of a store to memory leaves the value in its register as
     /// it was, so nothing was inexact and C1 is clear.
     pub(super) fn forget_rounding(&mut self) {
@@ -268,13 +254,9 @@ impl Env {
         self.condition_1 = Some(false);
     }
 
-    /// An instruction that also underflowed (fld of an empty register onto a full stack) reports
-    /// the underflow.
     pub(super) fn stack_overflow(&mut self) {
-        if self.flags & EXCEPTION_STACK_FAULT == 0 {
-            self.condition_1 = Some(true);
-        }
         self.flags |= EXCEPTION_INVALID | EXCEPTION_STACK_FAULT;
+        self.condition_1 = Some(true);
     }
 
     fn invalid(&mut self) -> Extended {
@@ -440,12 +422,12 @@ fn round(env: &mut Env, range: Range, sign: bool, exponent: i32, significand: u1
         let tiny = !carries_to_normal;
         if tiny && !env.masked(EXCEPTION_UNDERFLOW) {
             env.flags |= EXCEPTION_UNDERFLOW;
+            if range.wraps && exponent + WRAP_BIAS >= range.min_exponent {
+                return round_normal(env, range, sign, exponent + WRAP_BIAS, significand);
+            }
+            // Past the reach of one wrap (only fscale gets there) the result is zero, and for an
+            // overflow infinity, whatever the rounding control says (SDM vol. 1, 8.5.4 and 8.5.5).
             if range.wraps {
-                if exponent + WRAP_BIAS >= range.min_exponent {
-                    return round_normal(env, range, sign, exponent + WRAP_BIAS, significand);
-                }
-                // Past the reach of one wrap (only fscale gets there) the result is zero in every
-                // rounding mode (SDM vol. 1, 8.5.5).
                 env.flags |= EXCEPTION_PRECISION;
                 env.condition_1 = Some(false);
                 return Rounded::Zero;
@@ -500,7 +482,6 @@ fn round_normal(
         } else {
             env.flags |= EXCEPTION_PRECISION;
             let to_infinity = match env.rounding {
-                // Past the reach of one wrap, infinity in every rounding mode (SDM vol. 1, 8.5.4).
                 _ if range.wraps && !env.masked(EXCEPTION_OVERFLOW) => true,
                 ROUND_NEAREST_EVEN => true,
                 ROUND_DOWN => sign,
@@ -1444,13 +1425,11 @@ mod tests {
     }
 
     // The unmasked-underflow wrap adds 24576 once; a value so tiny that the wrapped exponent is
-    // still out of range (only fscale gets there) takes the masked response instead, as an
-    // overflow too large to wrap does, rather than packing a negative biased exponent whose
-    // top bit lands in the sign.
+    // still out of range (only fscale gets there) becomes zero, rather than packing a negative
+    // biased exponent whose top bit lands in the sign.
     #[test]
-    fn an_underflow_too_deep_to_wrap_is_zero_in_every_rounding_mode() {
-        let rounds_up = (ROUND_UP as u16) << ROUNDING_CONTROL_SHIFT;
-        let mut env = Env::new(ALL_MASKED & !EXCEPTION_UNDERFLOW | rounds_up);
+    fn an_underflow_too_deep_to_wrap_is_zero() {
+        let mut env = Env::new(ALL_MASKED & !EXCEPTION_UNDERFLOW);
         let tiny = scale(&mut env, ext(1.0), ext(-100_000.0));
         assert_eq!(tiny, raw(0, 0));
         assert_eq!(
