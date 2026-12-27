@@ -688,10 +688,11 @@ impl Cpu {
                     self.write_address_register(GPR_RSI, source.wrapping_add(step), i);
                 }
                 0xa6 | 0xa7 => {
-                    let from = self.segment_access(source_segment, source, size, false)?;
+                    // In the order of the 64-bit `cmps`: a page fault at [rdi] comes even before the
+                    // segment limit at [rsi].
                     let to = self.segment_access(SEG_ES, destination, size, false)?;
-                    // In the order of the 64-bit `cmps`.
                     let b = self.read(to, size)?;
+                    let from = self.segment_access(source_segment, source, size, false)?;
                     let a = self.read(from, size)?;
                     self.set_lazy_flags(
                         LazyFlagsOp::Sub,

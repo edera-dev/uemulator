@@ -127,7 +127,7 @@ Both files are from one host, family 6 model 207, and which bytes are #UD is tha
 
 One difference the outcomes do not show: model 85 fetches the sixteenth byte of an instruction that is too long, so that a page fault there comes before the #GP(0), and model 207 does not. The emulator does as model 207.
 
-Two bugs are known and not fixed here, and `is_known` in `decoding.rs` excuses them: `cmps` reads [rdi] first on hardware, so that CR2 is its address when neither operand is there, and x87, vector and system stores through CS in 16- and 32-bit code do not ask whether the segment is writable. `cargo test --release -p uemulator --lib -- --ignored known_differences_are_gone` passes once both are, and then `is_known` goes.
+Two bugs it found were fixed with the footprints: `cmps` read [rsi] first, and checked its segment's limit before the page fault of [rdi]; x87, vector and system stores through CS in 16- and 32-bit code did not ask whether the segment is writable.
 
 Left out: the length of a #UD is what this CPU fetched, and no manual says when an unassigned opcode's bytes end, so a model may stop earlier. The strings run at CPL 3 with memory unmapped, so an instruction's effect is not here, only that it exists. Real mode and virtual-8086 mode cannot be entered. 16-bit code runs from an LDT segment.
 
