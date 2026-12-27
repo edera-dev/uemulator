@@ -1,6 +1,6 @@
 //! x87 instructions on whole register stacks, most with an exception unmasked: which registers and
 //! memory are written, what is pushed or popped and what is pending. `hack/hwcorpus/float_images.py`
-//! records the file and describes it; the format (HWI1) is in
+//! records the file and describes it; the format (HWX1) is in
 //! `docs/spec/hardware-corpus-format.md`.
 
 use super::hunt::FILE_VARIABLE;
@@ -128,7 +128,7 @@ fn extended(r: &mut Reader) -> Extended {
 
 fn parse(bytes: &'static [u8]) -> Vec<Group> {
     let mut r = Reader { bytes, at: 0 };
-    assert_eq!(r.take(4), b"HWI1");
+    assert_eq!(r.take(4), b"HWX1");
     let mut list = || -> Vec<Extended> { (0..r.u16()).map(|_| extended(&mut r)).collect() };
     let (values, operands) = (list(), list());
     let groups = (0..r.u16())

@@ -8,7 +8,7 @@ popped or pushed, and what is pending afterwards. Each case is an fnsave image b
 float_wrapped has the arithmetic and stores whose overflow or underflow is unmasked: the result scaled
 by 2^24576 in a register, nothing in memory.
 
-The file format (HWI1) is in docs/spec/hardware-corpus-format.md; float_images.rs replays it.
+The file format (HWX1) is in docs/spec/hardware-corpus-format.md; float_images.rs replays it.
 """
 
 import argparse
@@ -218,7 +218,7 @@ def encode(listed, values, memory, rows_for, keep):
         masks = [mask for pair in compared(name, usual) for mask in pair]
         groups += short(name) + struct.pack("<HBHBHBHH", *masks, len(case.code), len(rows)) + case.code + body
         total += len(rows)
-    out = bytearray(b"HWI1")
+    out = bytearray(b"HWX1")
     for table in (values, memory):
         out += struct.pack("<H", len(table)) + b"".join(v.to_bytes(10, "little") for v in table)
     return bytes(out + struct.pack("<H", len(listed)) + groups), total

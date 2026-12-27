@@ -450,11 +450,9 @@ A form handles `lanes` cases at a time, and the status word it leaves is the OR 
 
 An unmasked group is u16 form, u8 sink, u8 preloaded, u16 length and code (the same without the loop and the stores), u16 count, and the cases: u16 start, u16 stride, u8 mode, u8 masks, u8 status. The lanes hold the cases `start + n×stride` modulo the number of cases. `masks` replaces the six mask bits of the mode's MXCSR. `status` has the flags afterwards, and 0x40 if the instruction raised #XM. The destination is then as it was: `sink` 0 zmm0, 1 k1, 2 rax, 3 RFLAGS; before the instruction every byte of the first three is 0xa5 and RFLAGS has ZF and PF, except that zmm0 holds the operand `preloaded` (0xff none) with zeros above. Without #XM it holds the table's result.
 
-### HWI1: x87 register stacks (`float_images`, `float_wrapped`)
+### HWX1: x87 register stacks (`float_images`, `float_wrapped`)
 
-Not the format of `integer.bin`, which has the same magic: go by the name of the file.
-
-`HWI1`; a u16 count of values and the values, 10 bytes each; a u16 count of memory operands and those, 10 bytes each; a u16 count of groups. A group is a string name, what to compare, u16 code length, u16 case count, the code, and the cases. What to compare is three pairs of u16 FSW bits and u8 bits of the byte `lahf` stores: the third is for a case whose FSW afterwards has IE, DE or ZE raised and not masked, else the second for one with IE raised or a quiet NaN in ST(0), else the first. The bits left out are undefined, or the recording host does not do what the manuals say.
+`HWX1`; a u16 count of values and the values, 10 bytes each; a u16 count of memory operands and those, 10 bytes each; a u16 count of groups. A group is a string name, what to compare, u16 code length, u16 case count, the code, and the cases. What to compare is three pairs of u16 FSW bits and u8 bits of the byte `lahf` stores: the third is for a case whose FSW afterwards has IE, DE or ZE raised and not masked, else the second for one with IE raised or a quiet NaN in ST(0), else the first. The bits left out are undefined, or the recording host does not do what the manuals say.
 
 | field | type | |
 |---|---|---|
