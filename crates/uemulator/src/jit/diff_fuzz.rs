@@ -2648,9 +2648,12 @@ impl Lockstep {
     fn new(config: Config, seed: u64) -> Option<Lockstep> {
         /// Where the JIT's RAM starts in a host page. A machine's starts one (`GuestRam::zeroed`),
         /// which would hide a test of the host address where the guest's counts. The host's
-        /// atomics need 8 bytes, natively cmpxchg16b's 16.
+        /// atomics need 8 bytes, natively cmpxchg16b's 16. So do x86-64's SSE instructions, which
+        /// take an operand the guest has aligned straight from its RAM.
         const RAM_PAGE_OFFSETS: &[usize] = if cfg!(target_arch = "wasm32") {
             &[0, 8, 16, 40]
+        } else if cfg!(target_arch = "x86_64") {
+            &[0, 16, 32, 48]
         } else {
             &[0, 8, 16, 32, 40]
         };
