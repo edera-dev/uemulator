@@ -28,6 +28,7 @@ import opcode_map
 import programs
 import smc_categories
 import sweep
+import trace_cases
 
 CATEGORIES = {}
 for module in (
@@ -45,6 +46,7 @@ GROUPED = {
     **categories_user.CATEGORIES,
     **smc_categories.CATEGORIES,
     **sweep.CATEGORIES,
+    **trace_cases.CATEGORIES,
 }
 CATEGORIES.update(GROUPED)
 # Not a category: the map of which encodings exist (opcode_map.py).

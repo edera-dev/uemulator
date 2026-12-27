@@ -40,11 +40,13 @@ mod moves;
 mod muldiv;
 mod opcode_map;
 mod programs;
+mod programs32;
 mod shifts;
 mod smc;
 mod sse_fp;
 mod sse_int;
 mod state;
+mod stepping;
 mod strings;
 mod sweep32;
 mod sweep64;
@@ -54,6 +56,7 @@ mod sweep_vex;
 mod sweep_vex32;
 mod system;
 mod tables;
+mod trace;
 mod undefined;
 mod undefined_state;
 mod x87;
@@ -101,8 +104,7 @@ const STOP_FAULT: u8 = 1;
 #[cfg(feature = "jit")]
 const MAX_INSN_BYTES: usize = 15;
 
-/// Every category, for walking the whole corpus (`Corpus::take_census`).
-#[cfg(feature = "jit")]
+/// Every category, for walking the whole corpus (`Corpus::take_census`) and finding one by name.
 pub(crate) static CORPORA: &[&Corpus] = &[
     &addressing::CORPUS,
     &alu::CORPUS,
@@ -119,11 +121,13 @@ pub(crate) static CORPORA: &[&Corpus] = &[
     &moves::CORPUS,
     &muldiv::CORPUS,
     &programs::CORPUS,
+    &programs32::CORPUS,
     &shifts::CORPUS,
     &smc::CORPUS,
     &sse_fp::CORPUS,
     &sse_int::CORPUS,
     &state::CORPUS,
+    &stepping::CORPUS,
     &strings::CORPUS,
     &sweep32::CORPUS,
     &sweep64::CORPUS,
@@ -700,7 +704,6 @@ impl Corpus {
         }
     }
 
-    #[cfg(feature = "jit")]
     pub(crate) fn category(&self) -> &'static str {
         self.category
     }
