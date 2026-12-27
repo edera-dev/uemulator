@@ -57,6 +57,9 @@ same cases; only the expected records could differ, where the vendors do.
   `--counts` only counts the cases of each file). Its tables are in `docs/plans/52-formal-corpus.md`.
 - `lean.sh`: builds the Lean package in `lean/`, compares its reading of the corpus with the Python
   one and runs its model on every case. It needs a Lean toolchain (elan, `PATH` or `LEAN_HOME`).
+- `vector.py`: integer, logic, permute, mask and memory-moving vector forms in a compact format of
+  their own, recorded by `vector_runner.c`. Not part of `gen.py`:
+  `vector.py record`, `check` and `hunt`; rows that found a bug are in `vector_found.txt`.
 - `known_failures.txt`: cases that fail by design, turned into `#[ignore]` tests.
 
 Run the tests with `cargo test --release -p uemulator --lib hwcorpus` (add `-- --ignored` for

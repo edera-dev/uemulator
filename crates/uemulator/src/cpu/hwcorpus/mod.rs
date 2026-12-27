@@ -61,6 +61,7 @@ mod tables;
 mod trace;
 mod undefined;
 mod undefined_state;
+mod vector;
 mod x87;
 
 /// The bytes of scratch memory the seed fills; the rest of `SCRATCH_BYTES` starts zero.
