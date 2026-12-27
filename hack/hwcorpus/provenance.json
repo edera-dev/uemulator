@@ -374,6 +374,8 @@
   "bits.bin": "intel-6-207-2",
   "bmi.bin": "intel-6-207-2",
   "crypto.bin": "intel-6-207-2",
+  "decode_forms.bin": "intel-6-207-2",
+  "decode_random.bin": "intel-6-207-2",
   "faults.bin": "intel-6-207-2",
   "flow.bin": "intel-6-207-2",
   "lanes.bin": "intel-6-207-2",

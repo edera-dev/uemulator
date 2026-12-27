@@ -29,6 +29,8 @@ mod avx512;
 mod bits;
 mod bmi;
 mod crypto;
+mod decode_strings;
+mod decoding;
 mod environment;
 mod faults;
 mod flow;

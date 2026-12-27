@@ -26,6 +26,8 @@ same cases; only the expected records could differ, where the vendors do.
 - `opcode_space.py`: enumerates every legacy, VEX and EVEX encoding and asks the host which exist.
   `sweep.py` makes a case with random operands for each, `opcode_map.py` records which are #UD
   (`gen.py opcode_map`).
+- `decode.py`, `decode_probe.c`: how long arbitrary byte strings are as instructions, and what
+  becomes of them (`docs/plans/52-formal-corpus.md`, "Decoding"). It has its own hunting mode.
 - `hunt.py`: records and replays any number of fresh cases without keeping them:
 
       python3 hack/hwcorpus/hunt.py sweep64 --seed 7 --repeats 20
