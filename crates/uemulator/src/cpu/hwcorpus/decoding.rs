@@ -26,8 +26,6 @@ use crate::cpu::test_support::{
 };
 use crate::cpu::{SEG_CS, SEG_DEFAULT_BIG, SEG_FS, SEG_GRANULARITY, SEG_GS, SEG_SS, Seg};
 
-const PREFIX_CS: u8 = 0x2e;
-
 static RANDOM: &[u8] = include_bytes!("data/decode_random.bin");
 static FORMS: &[u8] = include_bytes!("data/decode_forms.bin");
 
@@ -457,8 +455,6 @@ impl Prober {
             && !self.strict
             && is_known(&string[..length], self.mode, expected, got)
         {
-            // What it should not have written through CS is this page.
-            self.harness.write(CODE_PHYS, &[HLT; PAGE as usize]);
             return None;
         }
         match &seen {
@@ -484,30 +480,13 @@ fn without_prefixes(string: &[u8], mode: Mode) -> &[u8] {
     &string[string.iter().take_while(prefix).count()..]
 }
 
-/// Bugs known and not fixed, told from others by what they look like. The ignored test below
-/// says when one is gone and can be deleted.
+/// A bug known and not fixed, told from others by what it looks like. The ignored test below says
+/// when it is gone and this can be deleted.
 fn is_known(string: &[u8], mode: Mode, outcome: Outcome, seen: Outcome) -> bool {
-    let code = without_prefixes(string, mode);
-    let prefixes = &string[..string.len() - code.len()];
-    match code[0] {
-        // cmps reads [rdi] first on hardware, and CR2 is its address when neither is there.
-        0xa6 | 0xa7 => {
-            outcome == Outcome::PageFault
-                && matches!(seen, Outcome::PageFault | Outcome::Protection)
-        }
-        // The x87, vector and system stores do not ask whether the segment is writable: through
-        // CS they get as far as the page.
-        0x0f | 0x62 | 0xc4 | 0xc5 | 0xd8..=0xdf => {
-            let segment = prefixes
-                .iter()
-                .rfind(|b| matches!(b, 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65));
-            mode != Mode::Bits64
-                && segment == Some(&PREFIX_CS)
-                && outcome == Outcome::Protection
-                && matches!(seen, Outcome::PageFault | Outcome::Completed)
-        }
-        _ => false,
-    }
+    // cmps reads [rdi] first on hardware, and CR2 is its address when neither is there.
+    matches!(without_prefixes(string, mode)[0], 0xa6 | 0xa7)
+        && outcome == Outcome::PageFault
+        && matches!(seen, Outcome::PageFault | Outcome::Protection)
 }
 
 /// The opcode a string comes down to, to list like failures together.
@@ -649,7 +628,7 @@ fn the_jit_agrees() {
 
 /// Fails while `is_known` still has something to excuse.
 #[test]
-#[ignore = "cmps reads its operands the other way around; x87 and vector stores through CS"]
+#[ignore = "cmps reads its operands the other way around"]
 fn known_differences_are_gone() {
     for data in [RANDOM, FORMS] {
         let (_, report) = replay(data, false, 1, true, |_| true);
