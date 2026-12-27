@@ -1381,6 +1381,9 @@ fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
                     "{name}: the stack entry has {held:x?}"
                 );
                 0..=8
+            } else if test_host_mmu_mode() == crate::HostMmuMode::On {
+                // Direct blocks do not read the TLB, so there is no slot to fight for.
+                0..=8
             } else {
                 swaps / 2..=swaps + 8
             };

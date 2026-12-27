@@ -157,7 +157,7 @@ fn a_large_leaf_brings_its_pages_and_loses_them_together() {
 #[test]
 fn whatever_flushes_the_tlb_empties_the_tables() {
     type Flush = fn(&mut Cpu);
-    let flushes: [(&str, Flush); 6] = [
+    let flushes: [(&str, Flush); 8] = [
         ("invlpg", |cpu| cpu.invlpg(VA + 1)),
         ("flush", |cpu| cpu.flush_tlb()),
         ("non-global", |cpu| cpu.flush_tlb_non_global()),
@@ -168,6 +168,11 @@ fn whatever_flushes_the_tlb_empties_the_tables() {
             cpu.set_pkru(cpu.pkru ^ 0b1100);
         }),
         ("privilege", |cpu| set_cpl(cpu, 0)),
+        ("invlpgb elsewhere", |cpu| cpu.take_shootdown_of(VA)),
+        // VMRUN and #VMEXIT.
+        ("svm", |cpu| {
+            cpu.swap_parked_tlb(&mut crate::cpu::svm::ParkedTlb::empty())
+        }),
     ];
     for (name, flush) in flushes {
         let (mut h, tables) = stored();

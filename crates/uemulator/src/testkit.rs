@@ -446,8 +446,14 @@ pub(crate) fn run_machine(
     limit: Duration,
     configure: impl FnOnce(MachineConfig) -> MachineConfig,
 ) -> MachineRun {
+    // `On` without the JIT is a line in the log, which is not what the tests of either are about.
+    let host_mmu = match jit {
+        JitMode::Off => HostMmuMode::Off,
+        _ => test_host_mmu_mode(),
+    };
     let config = configure(
         MachineConfig::new()
+            .host_mmu(host_mmu)
             // Tests are deterministic and never wait out a guest timer, and the device layout is
             // exactly what a test configures; one that wants the host clock or the entropy
             // device asks for it in `configure`.
@@ -518,6 +524,26 @@ impl SmpRun {
 /// `ExitReason::Stopped`).
 const SMP_WATCHDOG: Duration = Duration::from_secs(30);
 
+/// How many times fewer rounds the tests that repeat something thousands of times are to run:
+/// `UEMULATOR_TEST_FEWER_ROUNDS=N`, for a VM whose exits are emulated, where a round that takes
+/// one costs a thousand times what it does elsewhere.
+pub(crate) fn fewer_rounds() -> u64 {
+    std::env::var("UEMULATOR_TEST_FEWER_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1)
+}
+
+/// `SMP_WATCHDOG`, or much longer where each exit of a VM may itself be emulated
+/// (`hack/host-mmu/kvm-rig.sh`).
+fn smp_watchdog() -> Duration {
+    const NESTED_SLOWDOWN: u32 = 10;
+    match test_host_mmu_mode() {
+        HostMmuMode::On => SMP_WATCHDOG * NESTED_SLOWDOWN,
+        _ => SMP_WATCHDOG,
+    }
+}
+
 /// Runs `code` (as the bootstrap processor's 64-bit snippet, like `Harness`) on a machine with
 /// `cpus` vCPUs until it exits. `setup` may place more code and data in RAM first, typically a
 /// real-mode trampoline for the others. With `jit` the vCPUs run the host JIT where they can
@@ -543,13 +569,26 @@ pub(crate) fn give_jit(cpu: &mut Cpu) {
 }
 
 /// `UEMULATOR_TEST_HOST_MMU=on` runs what the tests run on the JIT in the VM wherever it can
-/// (`docs/plans/53-host-mmu-vm.md`), the whole differential corpus with it. Without it the tests
-/// never touch the hypervisor.
+/// (`docs/plans/53-host-mmu-vm.md`), the whole differential corpus with it; so do `refuse` and
+/// `refuse-odd` (`refuses_host_mapping`). Without it the tests never touch the hypervisor.
 pub(crate) fn test_host_mmu_mode() -> HostMmuMode {
-    if std::env::var_os("UEMULATOR_TEST_HOST_MMU").is_some_and(|value| value == "on") {
-        HostMmuMode::On
-    } else {
-        HostMmuMode::Off
+    match std::env::var("UEMULATOR_TEST_HOST_MMU").as_deref() {
+        Ok("on" | "refuse" | "refuse-odd") => HostMmuMode::On,
+        _ => HostMmuMode::Off,
+    }
+}
+
+/// Whether the VM is not to get the page of `linear`, so that every access to it that runs
+/// directly faults and takes its slow path: with `UEMULATOR_TEST_HOST_MMU=refuse` no page, with
+/// `refuse-odd` every other one, for accesses that lie in two. The results must be the same.
+#[cfg(host_mmu)]
+pub(crate) fn refuses_host_mapping(linear: u64) -> bool {
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("UEMULATOR_TEST_HOST_MMU").ok());
+    match mode.as_deref() {
+        Some("refuse") => true,
+        Some("refuse-odd") => linear >> crate::cpu::PAGE_SHIFT & 1 == 1,
+        _ => false,
     }
 }
 
@@ -596,7 +635,7 @@ pub(crate) fn run_smp_with(
     let watchdog = {
         let finished = finished.clone();
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + SMP_WATCHDOG;
+            let deadline = std::time::Instant::now() + smp_watchdog();
             while std::time::Instant::now() < deadline {
                 if finished.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
@@ -689,7 +728,7 @@ pub(crate) fn run_threads_with(
     let watchdog = {
         let finished = finished.clone();
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + SMP_WATCHDOG;
+            let deadline = std::time::Instant::now() + smp_watchdog();
             while std::time::Instant::now() < deadline {
                 if finished.load(std::sync::atomic::Ordering::Relaxed) {
                     return;

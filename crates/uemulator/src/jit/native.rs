@@ -38,7 +38,7 @@ use crate::sys::{ExecMem, WordPatches};
 /// first boot runs ~2.6M distinct blocks of ~1 KiB in five minutes, and when a full buffer
 /// threw everything away instead, three quarters of its translations were of blocks a flush had
 /// just dropped (`docs/plans/44-windows-11.md`).
-pub(crate) const SEGMENT_SIZE: usize = 96 << 20;
+const SEGMENT_SIZE: usize = 96 << 20;
 const SEGMENT_COUNT: usize = 5;
 const CODE_SIZE: usize = SEGMENT_SIZE * SEGMENT_COUNT;
 /// Free space required before translating a block; below it the whole cache is flushed. Assumed to
@@ -1896,7 +1896,8 @@ fn check_relocations(
 }
 
 /// Test builds compile every block for the direct tier too, whatever it runs on, and prove that the
-/// guest cannot get at the library's memory with it (`emit_x64::direct_check`).
+/// guest cannot get at the library's memory with it (`emit_x64::direct_check`). But for blocks with a
+/// shadow stack, whose accesses have no direct form: `Cpu::runs_direct` keeps them out of the VM.
 #[cfg(all(test, host_mmu, target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 fn check_direct(
@@ -1909,6 +1910,9 @@ fn check_direct(
     (ordered, exclusive_loops, shadow_stack, host_float): (bool, bool, bool, bool),
     resolve: ResolveTarget,
 ) {
+    if shadow_stack {
+        return;
+    }
     let addrs = &shared.direct[segment].addrs;
     let compiled = arch::compile_block(
         code_addr,
@@ -1923,6 +1927,25 @@ fn check_direct(
         resolve,
         &mut Default::default(),
     );
+    // The tests translate the same few blocks over and over.
+    static CHECKED: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut code = compiled.code.clone();
+    for reloc in &compiled.relocs {
+        code[reloc.offset as usize..][..reloc.encoding.bytes()].fill(0);
+    }
+    let digest = {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        BuildHasherDefault::<DefaultHasher>::default().hash_one(&code)
+    };
+    let checked = || {
+        CHECKED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    if checked().contains(&digest) {
+        return;
+    }
     let block = super::emit_x64::direct_check::Block {
         addr: code_addr,
         compiled: &compiled,
@@ -1930,6 +1953,7 @@ fn check_direct(
         addrs,
     };
     super::emit_x64::direct_check::check(&block);
+    checked().insert(digest);
 }
 
 impl Cpu {
@@ -3882,9 +3906,16 @@ mod tests {
         sibling.reset();
         jit.sync();
         assert_eq!(stale_returns(&jit), 0);
-        let chain_stub = jit.shared.segment_addrs[0].chain;
-        let mut entries = jit.returns.rings.iter().flatten();
-        assert!(entries.all(|entry| entry.landing == chain_stub));
+        // The direct tier's rings lead to its own stub, by the address it has in the VM.
+        let chain_stubs = jit.shared.chain_stubs();
+        for (ring, entries) in jit.returns.rings.iter().enumerate() {
+            let chain_stub = chain_stubs.for_ring(ring);
+            let mut entries = entries.iter();
+            assert!(
+                entries.all(|entry| entry.landing == chain_stub),
+                "ring {ring}"
+            );
+        }
     }
 
     /// A landing does not look at the exec TLB, so what drops translations drops the entries,
@@ -3950,16 +3981,21 @@ mod tests {
         let _guard = serialize_jit_tests();
         let mut cpu = cpu_running(&CALL_AND_RETURN);
         cpu.jit = Some(Box::new(new_jit()));
+        // For direct code `Cpu::return_ring` is the address in the VM.
+        #[cfg(host_mmu)]
+        let ring = |cpu: &Cpu| unbiased(cpu.return_ring) as *mut ReturnEntry;
+        #[cfg(not(host_mmu))]
+        let ring = |cpu: &Cpu| cpu.return_ring as *mut ReturnEntry;
         let stale_after = |cpu: &mut Cpu, change: &dyn Fn(&mut Cpu)| {
             cpu.set_code_tag(0);
-            let selected = cpu.return_ring as *mut ReturnEntry;
+            let selected = ring(cpu);
             // SAFETY: the ring belongs to `cpu.jit`, which stays.
             unsafe {
                 (*selected).landing = STALE_LANDING;
             }
             change(cpu);
             // SAFETY: as above.
-            unsafe { (*(cpu.return_ring as *const ReturnEntry)).landing == STALE_LANDING }
+            unsafe { (*ring(cpu)).landing == STALE_LANDING }
         };
         assert!(stale_after(&mut cpu, &|cpu| cpu.set_code_tag(0)));
         for bit in (0..u64::BITS).filter(|bit| CODE_TAG_MASK & 1 << bit != 0) {

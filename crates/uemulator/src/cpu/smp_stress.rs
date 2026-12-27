@@ -16,7 +16,9 @@ use super::test_support::{
     Gate, KERNEL_CS, KERNEL_DS, PTE_P, PTE_PRESENT_WRITABLE_USER, PTE_U, PageTables,
 };
 use super::*;
-use crate::testkit::{CODE_BASE, HARNESS_RAM_BYTES, RBP, RBX, RSI, ThreadRun, run_threads_with};
+use crate::testkit::{
+    CODE_BASE, HARNESS_RAM_BYTES, RBP, RBX, RSI, ThreadRun, fewer_rounds, run_threads_with,
+};
 
 const R8: usize = 8;
 const R9: usize = 9;
@@ -553,8 +555,8 @@ impl CodeCache {
     /// Fewer of them where every block is translated again and again.
     fn rounds(self, roomy: u64) -> u64 {
         match self {
-            CodeCache::Roomy => roomy,
-            CodeCache::FewBlocks | CodeCache::SmallSegments => roomy / 8,
+            CodeCache::Roomy => roomy / fewer_rounds(),
+            CodeCache::FewBlocks | CodeCache::SmallSegments => roomy / 8 / fewer_rounds(),
         }
     }
 

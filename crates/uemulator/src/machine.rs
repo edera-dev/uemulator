@@ -1922,9 +1922,11 @@ impl Vcpu {
             &self.log,
             self.debug || matches!(reason, ExitReason::TripleFault | ExitReason::Internal(_)),
         ) {
-            l(&format!("{vcpu_summary}{}", cpu.dump()));
             #[cfg(host_mmu)]
-            l(&self.host_mmu.1.report(self.host_mmu.0));
+            let host_mmu = format!("\n{}", self.host_mmu.1.report(self.host_mmu.0));
+            #[cfg(not(host_mmu))]
+            let host_mmu = "";
+            l(&format!("{vcpu_summary}{}{host_mmu}", cpu.dump()));
         }
         #[cfg(not(freestanding))]
         {

@@ -3368,7 +3368,13 @@ impl<'a> Gen<'a> {
     /// Checks `address` and remembers it for the accesses after this one.
     fn prove_address(&mut self, address: GuestAddress, slow: Label) -> LinearAddress {
         let linear = self.linear_address(address);
+        // A lowering that went to `slow` before this point (the CR0 and CR4 bits of an SSE
+        // instruction, say) comes back from there without the check.
+        let passed_by_all = !self.a.is_target(slow);
         let check = self.check_address(linear.register, linear.operand(), slow);
+        if !passed_by_all {
+            return linear;
+        }
         let slot = self
             .proofs
             .iter()
@@ -3794,6 +3800,15 @@ impl<'a> Gen<'a> {
     fn stack_run(&mut self, index: usize, run: StackRun, rips: Vec<u64>) {
         /// The register instructions of a run and `flush_flags` use every other scratch register.
         const HOST: u8 = ADDR;
+        // A direct run may begin again after some of its pops, which the record must not notice.
+        if self.addrs.direct
+            && let Some(pending) = self.pending_flags
+            && self.insns[index..index + run.instructions].iter().any(
+                |insn| matches!(stack_step(insn), Some(StackStep::Pop(to)) if pending.reads(to)),
+            )
+        {
+            self.flush_flags();
+        }
         let mut fallback = StackFallback {
             entry: self.a.label(),
             resume: self.a.label(),
@@ -4002,9 +4017,8 @@ impl<'a> Gen<'a> {
 
     /// `stack_run` in a direct block, at `address` from the register it starts from. The slots are
     /// accessed at guest rsp, which any of them may fault at, back to the start of the run
-    /// (`stack_fallback`): what was done of it by then must bear doing again. Pushes do, until a
-    /// register changes; then the run has to be in one page, so that its first store speaks for
-    /// all. A run without stores reads both ends first.
+    /// (`stack_fallback`): what was done of it by then must bear doing again
+    /// (`accepts_stack_run`).
     fn direct_stack_run(
         &mut self,
         index: usize,
@@ -4021,12 +4035,6 @@ impl<'a> Gen<'a> {
         };
         self.live = false;
         let recovery = self.guarded(low.operand(), slow);
-        if !run.stores {
-            self.a.cmp_m8_imm(recovery, 0);
-            self.a.cmp_m8_imm(recovery.plus(span as i32 - 1), 0);
-        } else if self.run_repeats_differently(index, &run) {
-            self.require_one_page(low.operand(), span, slow);
-        }
         self.a.leave_role(outer);
         let slot = |offset: i64| {
             recovery.with_address(
@@ -4114,28 +4122,23 @@ impl<'a> Gen<'a> {
         self.stack_fallbacks.push(fallback);
     }
 
-    /// Whether `run`, begun again after some of its accesses, may do something else than the first
-    /// time: a step before one of them wrote a register.
-    fn run_repeats_differently(&self, index: usize, run: &StackRun) -> bool {
-        // A run ends with an access.
-        self.insns[index..index + run.instructions]
-            .iter()
-            .any(|insn| match stack_step(insn) {
-                Some(StackStep::PushRegister(_) | StackStep::PushImmediate(_)) => false,
-                Some(StackStep::Compute(None)) => stack_run::mentions(insn, GUEST_RSP),
-                _ => true,
-            })
-    }
-
-    /// Whether `stack_run` may lower `run`, in a direct block: one that stores but begins with a
-    /// load has nothing to tell it that the stores will succeed.
+    /// Whether `stack_run` may lower `run`. In a direct block any of its accesses may fault after
+    /// the others were done, and then the run begins again: that must not do anything else than the
+    /// first time, so no step may use what an earlier one changed.
     fn accepts_stack_run(&self, index: usize, run: &StackRun) -> bool {
         !self.addrs.direct
-            || !run.stores
-            || matches!(
-                stack_step(&self.insns[index]),
-                Some(StackStep::PushRegister(_) | StackStep::PushImmediate(_))
-            )
+            || self.insns[index..index + run.instructions]
+                .iter()
+                .all(|insn| match stack_step(insn) {
+                    Some(StackStep::PushRegister(_) | StackStep::PushImmediate(_)) => true,
+                    // Loaded once more. A push of the register could come before it.
+                    Some(StackStep::Pop(_)) => !run.stores,
+                    // This would move rsp in the middle.
+                    Some(StackStep::Compute(None)) => !stack_run::mentions(insn, GUEST_RSP),
+                    Some(StackStep::Compute(Some(_)) | StackStep::Leave) | None => {
+                        run.instructions == 1
+                    }
+                })
     }
 
     fn emit_unmerged_accesses(&mut self) {

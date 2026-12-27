@@ -141,6 +141,10 @@ fn round_trips_through_the_kernel_stay_in_generated_code() {
     // The first entry, and what the return to the first round's flags or the last `ud2` take.
     const FEW: u64 = 5;
     for kernel in [SYSRETQ, SWITCH_AND_SYSRET, IRETQ_WITH_RF, INVLPG_AND_READS] {
+        // Direct blocks reach the kernel's half only through the slow path, and its stack is there.
+        if kernel == IRETQ_WITH_RF && test_host_mmu_mode() == crate::HostMmuMode::On {
+            continue;
+        }
         let mut interpreted = rig(USER_LOOP, kernel, false).unwrap();
         let Some(mut jitted) = rig(USER_LOOP, kernel, true) else {
             return;
@@ -829,6 +833,10 @@ mod task_priority {
             0xb9, 0x64, 0x00, 0x00, 0x00, 0x44, 0x0f, 0x22, 0xc0, 0x44, 0x0f, 0x20, 0xc3, 0xff,
             0xc9, 0x75, 0xf4, HLT,
         ];
+        // The VM does not map the task priority, so direct blocks leave CR8 to the interpreter.
+        if test_host_mmu_mode() == crate::HostMmuMode::On {
+            return;
+        }
         let mut h = Harness::new(LOOP);
         if !h.enable_jit() {
             return;

@@ -1438,7 +1438,12 @@ fn rep_movs_and_stos_within_a_page_run_inline() {
             .unwrap()
             .get(&key)
             .copied();
-        assert_eq!(interpreted, Some(1), "{form:x?}");
+        // Direct code finds a cold page by its fault in the VM, which maps it.
+        let cold = match crate::testkit::test_host_mmu_mode() {
+            crate::HostMmuMode::On => None,
+            _ => Some(1),
+        };
+        assert_eq!(interpreted, cold, "{form:x?}");
     }
 }
 

@@ -734,6 +734,10 @@ pub(crate) fn compile_block(
     resolve: ResolveTarget,
     scratch: &mut Scratch,
 ) -> CompiledBlock {
+    debug_assert!(
+        !(addrs.direct && shadow_stack),
+        "the shadow stack's accesses go by the soft TLB (`Cpu::runs_direct`)"
+    );
     let mut generator = Gen::reusing(addr, addrs, insns, core::mem::take(scratch));
     generator.ordered_memory = ordered;
     generator.host_float = host_float;
