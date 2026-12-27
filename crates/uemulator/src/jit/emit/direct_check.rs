@@ -13,7 +13,7 @@ use super::{
     Addrs, CALL_TARGET, CPU, CompiledBlock, FLUSH_SCRATCH as LINK, LinkEntry, PINNED_HOSTS,
     RETURN_RING_OFFSET, SP, TLB_ACTIVE_BASE_OFFSET, TLB_BASE,
 };
-use crate::cpu::Cpu;
+use crate::cpu::{Cpu, TLB_DISPLACED_OFFSET, TLB_EXEC_OFFSET};
 use crate::jit::a64::Asm;
 use crate::jit::arch::FRAME_SIZE;
 use crate::jit::host_mmu::BIAS_GUARD;
@@ -49,8 +49,9 @@ impl Thing {
         match self {
             Thing::Cpu => 0..=size_of::<Cpu>() as i64,
             Thing::Frame => 0..=FRAME_SIZE as i64,
-            // Direct blocks have no use for the TLB; only the prologue looks code up in it.
-            Thing::Tlb => 0..=0,
+            // The exec entries, where an exit to another page finds out whether its link holds.
+            // Guest accesses have no use for the data entries around them.
+            Thing::Tlb => TLB_EXEC_OFFSET as i64..=TLB_DISPLACED_OFFSET as i64,
             Thing::ReturnRing => 0..=size_of::<[ReturnEntry; RETURN_RING_ENTRIES]>() as i64,
             Thing::Code(at) => -at..=code_bytes as i64 - at,
         }
@@ -746,7 +747,7 @@ fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), Str
                         let forbidden = match thing {
                             // The pointers the code goes by, which it only loads.
                             Thing::Cpu => pointers && access.stores,
-                            Thing::Code(_) => access.stores,
+                            Thing::Tlb | Thing::Code(_) => access.stores,
                             _ => false,
                         };
                         if forbidden || !extent.contains(&first) || !extent.contains(&last) {
@@ -979,6 +980,17 @@ mod tests {
         assert!(checked(|asm| asm.ldr(0, SP, FRAME_SIZE as u32 - 8)).is_ok());
         assert!(checked(|asm| asm.ldr(0, SP, FRAME_SIZE as u32)).is_err());
         assert!(checked(|asm| asm.ldr(0, TLB_BASE, 0)).is_err());
+        let exec_entry = |stores: bool| {
+            checked(|asm| {
+                asm.add_constant(2, TLB_BASE, TLB_EXEC_OFFSET as i64, 3, true);
+                match stores {
+                    true => asm.str(9, 2, 0),
+                    false => asm.ldr(0, 2, 0),
+                }
+            })
+        };
+        assert_eq!(exec_entry(false), Ok(()));
+        assert!(exec_entry(true).is_err());
         assert!(checked(|asm| asm.str(9, CPU, RETURN_RING_OFFSET)).is_err());
         assert!(checked(|asm| asm.str(9, CPU, TLB_ACTIVE_BASE_OFFSET)).is_err());
         assert!(
