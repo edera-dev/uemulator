@@ -407,6 +407,8 @@ After a restart a third host had the same family, model, stepping and CPUID, and
 
 On the third host, over a corpus that had grown to 48,152 cases, 738 need an instruction it lacks, 47,409 gave the same record, and 5 did not: `state/xrstor_24`, `xrstor_36`, `xrstor_32_0`, `xrstor_32_32` and `xrstor_32_36`. In these `xrstor` raises #GP(0) for reserved bits in the image's MXCSR, which their `xsave` did not write. All three hosts agree on the fault, but **the third has loaded (or initialized) the x87 state by then, and the first two have not**. So the x87 state after an `xrstor` that faults on MXCSR is up to the processor, and a model has to leave it open. The five records are the first host's, and the emulator, which checks before it changes anything, agrees with them. It is the only result known to differ between the three.
 
+A fourth host calls itself family 6 model 167 (Rocket Lake) and executes FP16, BF16 and AVX-VNNI, which no Rocket Lake has. All 53,786 cases, `segments` and `code16` with them, gave the first host's record there. It may well be the same kind of processor as the first under another name, so this says that the recordings are repeatable more than that they are general.
+
 ## Not reachable
 
 The recorder is a user process, so ring 0 (paging structures, control registers, interrupt delivery, SVM and VMX) cannot be recorded here: the recording host has no KVM device, no loadable modules and no `/dev/mem`.
