@@ -2,8 +2,8 @@
 
 Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 
-- `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed; `Tables` parses the operation tables and `TableReplay` runs the model over them; `Traces` and `TraceReplay` do the same for the single-step traces, `Vectors` and `VectorReplay` for the vector forms, and `OpcodeMap` for the opcode maps.
-- `X86` is a small executable model of the general-register instructions and the vector instructions of MMX, SSE to AVX2, FMA3, F16C, AES, SHA, GFNI, pclmulqdq and AVX-512, floating point included, in 64-bit and in 32-bit user code. `Alu`, `Vector` and `Float` have the arithmetic as functions of bit vectors, `FloatVector` the elements of a floating-point instruction, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
+- `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed; `Tables` parses the operation tables and `TableReplay` runs the model over them; `Traces` and `TraceReplay` do the same for the single-step traces, `Vectors` and `VectorReplay` for the vector forms, `Approx` for the x87 transcendentals, and `OpcodeMap` for the opcode maps.
+- `X86` is a small executable model of the general-register instructions, the x87 and the vector instructions of MMX, SSE to AVX2, FMA3, F16C, AES, SHA, GFNI, pclmulqdq and AVX-512, floating point included, with the instructions that save and restore their state, in 64-bit and in 32-bit user code. `Alu`, `Vector` and `Float` have the arithmetic as functions of bit vectors, `FloatVector` the elements of a floating-point instruction, `Extended` the arithmetic of the 80-bit format, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Operands` reading and writing operands, `X87` and `SavedState` what an x87 or state-saving instruction does, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
 - `X86/Proofs` has theorems about the model, for all inputs.
 
 `hwcorpus`, the program, runs the model on every recorded case and compares everything the processor left behind.
@@ -15,6 +15,7 @@ Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
     .lake/build/bin/hwcorpus tables ../crates/uemulator/src/cpu/hwcorpus/data [--full] [--executions N] [--show N] [PREFIX...]
     .lake/build/bin/hwcorpus traces ../crates/uemulator/src/cpu/hwcorpus/data [--show N] [CATEGORY...]
     .lake/build/bin/hwcorpus vectors ../crates/uemulator/src/cpu/hwcorpus/data [--show N] [FILE...]
+    .lake/build/bin/hwcorpus transcendentals ../crates/uemulator/src/cpu/hwcorpus/data [--show N]
     .lake/build/bin/hwcorpus opcodes ../crates/uemulator/src/cpu/hwcorpus/data [--show N]
 
 `lean.sh --full` replays whole tables instead of a sample. `check` exits with 1 if a case fails or a record contradicts its seed. A case is one of:
@@ -32,6 +33,8 @@ Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 
 `vectors` runs one instruction from each starting state of the vector forms, with drawn MXCSR and x87 stacks among them, and compares the same state as `traces`.
 
+`transcendentals` runs fsin and the others on the operands of `approx.bin` and compares what the model says is certain.
+
 `opcodes` gives the decoder every encoding of the opcode maps: it must say #UD where the processor did and nowhere else.
 
 A case that starts with segments of its own (`segments`, `code16`) is read, checked against its seed and counted as not modelled.
@@ -45,6 +48,18 @@ A status flag is an `Option Bool`: `none` is a flag the manuals leave undefined,
 `Float` is IEEE 754 on bit patterns, for any exponent and fraction width, without Lean's `Float`. A finite operand becomes an integer times a power of two, the operation is exact on integers, and one function rounds: there every rounding mode, tininess (judged after rounding), FTZ and the flags of an unmasked exception are decided. What the standard leaves to the implementation is x86's: the first NaN operand comes out quieted, min and max give the second operand when the two are equal or one is a NaN, and an exception found before the operation in any element hides those found after it.
 
 rcpps, rsqrtps and the AVX-512 approximations are not there: their results are the processor's own.
+
+## x87
+
+`Extended` works on 80-bit patterns, those only the 8087 made included: unnormals, pseudo-infinities and pseudo-NaNs are invalid operands, a pseudo-denormal is a denormal one. Precision control sets the bits an arithmetic result is rounded to and not its exponent range. `X87` has the stack, the tags, the exceptions and the pending ones, which the next waiting instruction raises as #MF, and the environment and state images.
+
+What the manuals or the processor leave open is part of the state, and not a value:
+
+- `X87.openStatus` is the status bits nobody defines after the last instructions: C1 after `fcomi`, the exceptions a transcendental may or may not find, and C0, C2 and C3 where the manuals call them undefined, unless `State.processor` says that they stay as they were. An instruction that puts one where the program can see it stops the run as unspecified, and the replay compares all the others, whatever the corpus's mask says.
+- `X87.openRegisters` is the registers with the result of a transcendental, which is the processor's own. Its exceptions, the stack and C2 are certain, and so are the results the manuals give for zeros, infinities, NaNs and exact cases.
+- `X87.pointers` is the last instruction's addresses and opcode, `none` where they are not known.
+
+`State.processor` is what differs between processors and can be asked with CPUID, or was measured: whether the images have FCS and FDS, whether FDP and FOP are updated only at an unmasked exception, whether undefined condition codes stay as they were, MXCSR_MASK, XCR0. Its defaults are those of the processors that recorded the corpus, and a model of another processor sets its own.
 
 ## EVEX
 
@@ -69,4 +84,4 @@ The theorems of `Carry` (`add_is_carry_chain_*`, `carry_chain_exists`, `sub_is_a
 
 `step` is generic in its memory (`class Memory`), so a proof can use a function from addresses to bytes where the program uses the recorder's process. An instruction is a constructor in `Insn`, a line in `Decode`, a function in `Alu` or `Vector` if it computes something new, and a case in `exec`; `check` then says at once what the silicon thinks of it. The next gaps in the corpus's own terms are in the "why cases were not checked" list it prints.
 
-What it does not have: x87 arithmetic, segment state, far transfers, system instructions, I/O, alignment checks, debug traps, an FS base, more than one processor.
+What it does not have: segment state, far transfers, system instructions, I/O, alignment checks, debug traps, an FS base, more than one processor.
