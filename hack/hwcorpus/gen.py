@@ -24,6 +24,7 @@ import categories_misc
 import categories_undefined
 import categories_undefined_state
 import categories_user
+import float_sequences
 import opcode_map
 import programs
 import smc_categories
@@ -44,6 +45,7 @@ GROUPED = {
     **categories_undefined.CATEGORIES,
     **categories_undefined_state.CATEGORIES,
     **categories_user.CATEGORIES,
+    **float_sequences.CATEGORIES,
     **smc_categories.CATEGORIES,
     **sweep.CATEGORIES,
     **trace_cases.CATEGORIES,

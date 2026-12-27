@@ -94,6 +94,7 @@ census!(
     bmi,
     crypto,
     faults,
+    float_sequences,
     flow,
     lanes,
     mmx,

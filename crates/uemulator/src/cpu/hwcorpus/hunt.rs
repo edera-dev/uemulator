@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::{Corpus, parse};
 
 /// The corpus file to replay.
-const FILE_VARIABLE: &str = "UEMULATOR_HWCORPUS_HUNT";
+pub(super) const FILE_VARIABLE: &str = "UEMULATOR_HWCORPUS_HUNT";
 /// How many cases of one name to print in full.
 const SHOWN_VARIABLE: &str = "UEMULATOR_HWCORPUS_SHOWN";
 

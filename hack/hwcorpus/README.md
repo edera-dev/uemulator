@@ -42,6 +42,9 @@ same cases; only the expected records could differ, where the vendors do.
 - `litmus.py`: litmus tests of the memory ordering, on several processors at once. The tests are in
   `litmus_tests.py`, the x86-TSO model that says what they allow in `litmus_tso.py`, and
   `litmus_runner.c` with `litmus_driver.S` runs them. Not part of `gen.py`.
+- `float_tables.py`, `float_operations.py`, `float_x87.py`, `float_values.py`, `float_runner.c`: floating-point
+  operations as tables over operands and modes, `float_images.py`: x87 register stacks with exceptions
+  unmasked, `float_sequences.py`: chains with sticky flags. `float_tables.py` and `float_images.py` have a `hunt` of their own.
 - `runner.c`, `enter.S`: run a case natively and print its record. `runner --derive-hash` prints
   the hash `state_derivation_matches_the_recorder` checks, which pins the state derivation the
   Rust side duplicates.

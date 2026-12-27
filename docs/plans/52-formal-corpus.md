@@ -194,6 +194,47 @@ A transaction may abort for no reason of the program's, so those cases retry unt
 
 **Not recorded.** `rdtsc`, `rdrand`, `rdpid` and the like, which are not functions of the case; `sgdt`, `sidt` and `smsw`, which Linux emulates under UMIP; `enqcmd` and `pconfig`, which need a device or ring 0; aborts of transactions by conflict or capacity; and the FP16 estimates (`vrcpph`, `vrsqrtph`) as anything but this host's answers.
 
+### Floating point
+
+Recorded on the second host (`intel-6-85-7` in `provenance.json`).
+
+**Tables** (`float_tables.py`, `float_operations.py`, `float_x87.py`; format HWF1). A table is one operation: a set of operands, the result and the flags for each in every mode, and the instruction forms that all computed exactly that on the processor. So a form is not trusted to be another encoding of the same function; the recorder runs each over the whole table and stops if one differs. That the 132, 213 and 231 forms of a fused operation are one function of a, b and c, NaN choice included, is such a measurement.
+
+| file | tables | forms | operand tuples × modes | with exceptions unmasked | bytes |
+|---|---|---|---|---|---|
+| `float_arithmetic` | 44 | 559 | 832,176 | 10,740 | 1,329,032 |
+| `float_conversions` | 124 | 1,012 | 451,490 | 24,880 | 508,364 |
+| `float_functions` | 158 | 1,040 | 256,218 | 21,720 | 504,993 |
+| `float_x87` | 74 | 100 | 224,066 | | 743,438 |
+
+- *Operations.* Add, sub, mul, div, min, max, sqrt, the four fused ones and the two alternating ones; `addsub`, `hadd`, `hsub`, `dpps` and `dppd`; every packed and scalar conversion between singles, doubles, halves and signed and unsigned integers of 32 and 64 bits; all 32 compare predicates, `comis` and `ucomis`; `round`, `rndscale`, `reduce`, `getexp`, `getmant` and `range` (all 16 immediates), `scalef`, `fpclass`, `fixupimm`. For the x87: arithmetic in every operand order and with memory operands, compares, `fprem`, `fprem1`, `fscale`, `fsqrt`, `frndint`, `fxtract`, `fxam`, `ftst`, every load and store, `fbld`, `fbstp` and the constants.
+- *Forms.* Legacy, VEX and EVEX, scalar and each width, register and memory, the four embedded roundings and `{sae}`.
+- *Operands.* The product of a list of points with itself (zeros, denormals, both ends of the normals, one and its neighbours, halves, infinities, NaNs told apart by sign and payload), then tuples made for where their result lands: at the overflow and underflow limits, on a tie, after a cancellation, in the sticky bits only. The x87 lists have pseudo-denormals, unnormals, pseudo-infinities and pseudo-NaNs.
+- *Modes.* The four roundings with DAZ and FTZ each off and on, or for the x87 the four roundings in three precisions. An operation that does not round has fewer.
+- *Unmasked.* Vectors whose lanes are cases of the table, with some of the exceptions unmasked: whether it faulted, and which flags are set. The recorder checked that the destination is untouched after every fault and holds the table's results otherwise.
+
+**Register stacks** (`float_images.py`, format HWI1, 15,480 cases, 401,706 bytes). 129 x87 instructions on random stacks with random masks: an `fnsave` image before and after, and the memory operand. This has the unmasked responses (what is written, popped and pending), stack overflow and underflow, the tag word, and the transcendental instructions on an empty ST(0), whose answer is exact.
+
+**Sequences** (`float_sequences.py`, HWC1, 620 cases). Chains of up to 15 SSE, AVX and AVX-512 or 23 x87 instructions, whose flags pile up and are stored on the way, and eight ways to leave an unmasked x87 exception pending, each followed by 41 instructions that wait for it or do not.
+
+The tests replay all of it on the interpreter and the JIT. The first two forms of a table run in every mode and the rest in a quarter of them, in turn; a hunt runs all.
+
+    python3 hack/hwcorpus/float_tables.py check        # record again and compare
+    python3 hack/hwcorpus/float_images.py check
+    python3 hack/hwcorpus/float_tables.py hunt --seed 7 --scale 4 [--only 'fmadd|div'] [--file float_x87]
+    python3 hack/hwcorpus/float_images.py hunt --seed 7 --count 20000
+    python3 hack/hwcorpus/hunt.py float_sequences --seed 7 --repeats 5
+
+`hunt` with seeds 2 to 5 (scale 1; 5,000 cases an instruction for the register stacks; 1,000 each of the chains, times two) replayed 1,353,232,490 table results and 5,160,000 stacks, both engines counted, and 16,000 sequences on each, with no difference left. Seed 1 found the `fscale` by zero.
+
+**Not compared.** The recorded words have all of these; the files say which bits to compare.
+
+- C0, C2 and C3 after x87 instructions that leave them undefined, and after `fprem` and `fprem1` of a NaN or an invalid operand.
+- What a comparison leaves in C0, C2, C3 or EFLAGS after an unmasked invalid or denormal exception. The SDM has them unset; this processor sets them to unordered, or after a denormal to the answer.
+- C1 after `fcomi` and its relatives, which the SDM clears and this processor leaves alone, and after `ffree`, where it is undefined.
+
+**Not recorded.** BF16 and FP16, which this host lacks. The transcendentals and reciprocal estimates, which `approx.bin` has. `fbld` of digits above nine, which the manuals leave undefined. Masked and broadcast forms, which the sweeps have. #XM in 32-bit code.
+
 ### Format, export and the Lean reader
 
 **The format** is [spec/hardware-corpus-format.md](../spec/hardware-corpus-format.md): HWC1 and the opcode maps, the starting state from the seed draw by draw, and the environment a case ran in. The other parts' formats have a section each there.
@@ -321,6 +362,12 @@ The recorder is a user process, so ring 0 (paging structures, control registers,
 - The x87 transcendental instructions were computed in the host's double precision: up to 11 bits short, no flags, no C2 for operands of 2^63 and more, wrong results for some infinities, zeros and denormals, and a result that depended on the host's libm. They are now in software (`cpu/x87_float/transcendental.rs`), within the documented bounds in every rounding mode.
 - `fnstenv`, `fnsave`, `fxsave` and the xsave family did not hold the last x87 instruction's pointers and opcode, and gdb showed zeros. The emulator now keeps them the way AMD's processors do.
 - `vrcp14` and `vrsqrt14` took denormal operands for zeros and flushed denormal results whatever MXCSR said; only DAZ and FTZ make them do that.
+- MMX instructions, `emms` among them, ran with an unmasked x87 exception pending, in the interpreter and all three JITs; they are #MF. `cvtpi2ps` and `cvtpi2pd` from memory are the two that are not (the pending exceptions).
+- After an unmasked denormal operand the x87 also raised what its computation would have: precision, overflow, underflow, C1. After an unmasked overflow or underflow in `fst` and `fstp` to memory it raised precision and set C1, though nothing was rounded (the register stacks).
+- `fprem` and `fprem1` never raised an unmasked underflow, and gave back a pseudo-denormal dividend instead of the normal number it is. `fscale` that overflows or underflows by more than the wrapped exponent can hold followed the rounding mode instead of giving infinity or zero, and by a zero raised an unmasked underflow for a denormal.
+- `fld`, `fxtract`, `fsincos` and `fptan` with ST(0) empty and the stack full set C1 for the overflow; the underflow wins.
+- `dpps` and `dppd` ran the additions after an unmasked exception in the multiplications and reported their flags too. The three steps are separate, across both halves of a 256-bit register (the tables with exceptions unmasked).
+- `vreduceps` and `vreducepd` with FTZ and underflow unmasked did not flush a denormal result; they cannot raise underflow, so they flush (the tables).
 - `emms` left TOP where it was; it clears it, like the other MMX instructions.
 - A load of a denormal single or double with the denormal exception unmasked did not push the value. The recording host pushes it and then has the exception pending.
 - An aligned 16-byte EVEX store (`vmovdqa64 [m], xmm`) was made an element at a time in the interpreter, which the JIT falls back to for forms it does not compile, so another vCPU could see half of it; both manuals promise one access (SDM vol. 3, 9.1.1; APM vol. 2, 7.3.2) and the host never tore it. A long litmus run found it (3 times in 60000), `smp_litmus.rs` shows it every time. `Cpu::store_vector` now writes a whole lane at once.

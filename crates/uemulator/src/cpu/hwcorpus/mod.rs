@@ -33,6 +33,9 @@ mod decode_strings;
 mod decoding;
 mod environment;
 mod faults;
+mod float_images;
+mod float_sequences;
+mod float_tables;
 mod flow;
 mod hunt;
 mod lanes;
@@ -117,6 +120,7 @@ pub(crate) static CORPORA: &[&Corpus] = &[
     &bmi::CORPUS,
     &crypto::CORPUS,
     &faults::CORPUS,
+    &float_sequences::CORPUS,
     &flow::CORPUS,
     &lanes::CORPUS,
     &mmx::CORPUS,
