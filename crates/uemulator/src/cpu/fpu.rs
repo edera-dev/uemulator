@@ -1038,7 +1038,10 @@ impl Cpu {
         Ok(raw)
     }
 
+    /// The segment's limit covers the whole operand: past it nothing is written, unlike a page fault
+    /// of the second access.
     fn write_extended(&mut self, address: u64, raw: [u8; 10]) -> ExecResult<()> {
+        self.check_within_segment(address, raw.len() as u64, true)?;
         self.check_alignment(address, EXTENDED_CHECKED_ALIGNMENT)?;
         let (significand, sign_exponent) = raw.split_at(8);
         self.write(

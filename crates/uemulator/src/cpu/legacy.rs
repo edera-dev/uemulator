@@ -43,6 +43,8 @@ const BCD_ADJUST_HIGH: u64 = 0x60;
 const BCD_NIBBLE_LIMIT: u64 = 9;
 const BCD_BYTE_LIMIT: u64 = 0x99;
 const SELECTOR_RPL_MASK: u16 = 3;
+/// Of the selector of a far pointer in memory, after the offset.
+pub(super) const SELECTOR_BYTES: u8 = 2;
 
 /// A selector with no table index, which is "null" for every purpose here.
 pub(crate) fn selector_is_null(selector: u16) -> bool {
@@ -167,6 +169,7 @@ impl Cpu {
             return Err(Exception::invalid_opcode());
         };
         let size = i.opsize.min(4);
+        self.check_operand_extent(size + SELECTOR_BYTES, false)?;
         let offset = self.read(address, size)?;
         let selector = self.read(address.wrapping_add(size as u64), 2)? as u16;
         self.load_segment_register(index, selector)?;
@@ -366,16 +369,18 @@ impl Cpu {
                     return Err(Exception::invalid_opcode());
                 };
                 let width = osz as u64;
-                let lower = self.read(address, osz)?;
-                let index = self.read_gpr(i.reg, osz, true);
                 let signed = |value: u64| match osz {
                     2 => value as u16 as i16 as i64,
                     _ => value as u32 as i32 as i64,
                 };
-                // The upper bound is not read for an index below the lower one.
-                if signed(index) < signed(lower)
-                    || signed(index) > signed(self.read(address.wrapping_add(width), osz)?)
-                {
+                let index = signed(self.read_gpr(i.reg, osz, true));
+                self.check_operand_extent(osz, false)?;
+                // Below the lower bound is #BR even if the upper one cannot be read.
+                if index < signed(self.read(address, osz)?) {
+                    return Err(Exception::fault(VECTOR_BOUND_RANGE, None));
+                }
+                self.check_operand_extent(2 * osz, false)?;
+                if index > signed(self.read(address.wrapping_add(width), osz)?) {
                     return Err(Exception::fault(VECTOR_BOUND_RANGE, None));
                 }
             }
@@ -450,6 +455,7 @@ impl Cpu {
             // loopne, loope, loop, jcxz / jecxz
             0xe0..=0xe3 => {
                 let amask = address_mask(i);
+                let old_count = self.gpr[GPR_RCX];
                 let take = if op == 0xe3 {
                     self.gpr[GPR_RCX] & amask == 0
                 } else {
@@ -464,9 +470,12 @@ impl Cpu {
                         }
                 };
                 if take {
-                    return self
-                        .branch_near(i, next.wrapping_add(i.imm as u64))
-                        .map(|()| true);
+                    let branch = self.branch_near(i, next.wrapping_add(i.imm as u64));
+                    if branch.is_err() {
+                        // A target past the CS limit: the handler starts the instruction again.
+                        self.gpr[GPR_RCX] = old_count;
+                    }
+                    return branch.map(|()| true);
                 }
             }
             0x70..=0x7f | 0x180..=0x18f => {
@@ -544,7 +553,9 @@ impl Cpu {
         let mut sp = self.stack_pointer().wrapping_sub(width) & stack_mask;
         let linear = self.stack_linear(sp, size, true)?;
         self.write_stack(linear, size, frame_base)?;
-        let frame_pointer = sp;
+        // By the operand size and not the stack's: a 32-bit enter on a 16-bit stack puts all of ESP
+        // into EBP, although only SP moved.
+        let frame_pointer = (self.gpr[GPR_RSP] & !stack_mask | sp) & mask(size);
         if level > 0 {
             let mut outer = self.gpr[GPR_RBP] & stack_mask;
             for _ in 1..level {
