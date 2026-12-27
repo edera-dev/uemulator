@@ -104,4 +104,4 @@ The theorems of `Carry` (`add_is_carry_chain_*`, `carry_chain_exists`, `sub_is_a
 
 `step` is generic in its memory (`class Memory`), so a proof can use a function from addresses to bytes where the program uses the recorder's process. An instruction is a constructor in `Insn`, a line in `Decode`, a function in `Alu` or `Vector` if it computes something new, and a case in `exec`; `check` then says at once what the silicon thinks of it. The next gaps in the corpus's own terms are in the "why cases were not checked" list it prints.
 
-What it does not have: gates and other rings, system instructions, I/O, alignment checks with CR0.AM clear, debug traps and setting TF with `popf`, BF16 and FP16, AVX-VNNI, the reciprocal approximations, more than one processor.
+What it does not have: gates and other rings, system instructions, I/O, alignment checks with CR0.AM clear, debug traps and setting TF with `popf`, BF16 and FP16, AVX-VNNI, AMX, the reciprocal approximations, more than one processor. Plan 52 (`docs/plans/52-formal-corpus.md`) has the whole list, with the counts for each file.
