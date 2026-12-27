@@ -15,6 +15,9 @@ def stackWindow : Nat := 0x10000
 /-- The arithmetic flags, CF PF AF ZF SF OF: all of RFLAGS that a seed or an override sets. -/
 def arithmeticFlags : UInt64 := 0x8d5
 def zmmCount : Nat := 32
+/-- The first of the overrides that give a case segments of its own, and how many there are. -/
+def segmentsRegister : UInt8 := 20
+def segmentsCount : UInt8 := 10
 def rspIndex : Nat := 4
 
 inductive Mode where
@@ -50,6 +53,9 @@ structure Initial where
   processorRegisters : UInt64 := 0
   /-- Where the code is mapped a second time. -/
   codeAlias : Option UInt64 := none
+  /-- The segments of a case that has its own, or empty: selectors of cs, ss, ds and es, those of fs
+  and gs, then the descriptors of the LDT. -/
+  segments : Array UInt64 := #[]
 
 @[inline] def pushU64 (bytes : ByteArray) (v : UInt64) : ByteArray :=
   bytes.push v.toUInt8 |>.push (v >>> 8).toUInt8 |>.push (v >>> 16).toUInt8
@@ -90,6 +96,9 @@ def Initial.derive (seed : UInt64) (overrides : Array Override := #[]) : Except 
   for { register, value } in overrides do
     if register < 16 then
       result := { result with gpr := result.gpr.set! register.toNat value }
+    else if register ≥ segmentsRegister && register < segmentsRegister + segmentsCount then
+      let all := if result.segments.isEmpty then .replicate segmentsCount.toNat 0 else result.segments
+      result := { result with segments := all.set! (register - segmentsRegister).toNat value }
     else match register with
       | 16 => result := { result with rflags := value &&& arithmeticFlags }
       | 17 => result := { result with mxcsr := value.toUInt32 }

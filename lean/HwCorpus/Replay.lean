@@ -236,6 +236,7 @@ def compare (case : Case) (initial : Initial) (e : Exception) (s : State Process
   return (found, disputed, extra)
 
 def Case.check (case : Case) (initial : Initial) (blob : ByteArray) (fuel : Nat) : Outcome :=
+  if !initial.segments.isEmpty then { verdict := .notModelled "segments of its own", steps := 0 } else
   match run fuel (initialState initial blob case.entry) with
   | .stopped verdict steps => { verdict, steps }
   | .exception e s steps =>
