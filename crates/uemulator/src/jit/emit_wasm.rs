@@ -78,8 +78,9 @@ use crate::cpu::flags::{
 };
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{
-    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, EFLAGS_ALWAYS_LOADABLE, SEG_GS, SEG_PRESENT, Seg,
-    TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
+    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, EFLAGS_ALWAYS_LOADABLE, FSW_ERROR_SUMMARY,
+    SEG_GS, SEG_PRESENT, Seg, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK,
+    TlbEntry,
 };
 
 mod flags;
@@ -1625,16 +1626,24 @@ impl<'a> Gen<'a> {
     /// checked it already.
     fn vector_gate(&mut self, gate: Option<VectorGate>) -> bool {
         if gate == Some(VectorGate::Mmx) {
-            if self.mmx_gated {
-                return false;
-            }
-            self.mmx_gated = true;
+            // A pending x87 exception is #MF. Not once a block: x87 instructions of the same block
+            // can leave one.
             self.c
                 .local_get(CPU)
-                .mem(op::I64_LOAD, CR0)
-                .i64_const((CR0_EM | CR0_TS) as i64)
+                .mem(op::I64_LOAD16_U, FSW)
+                .i64_const(FSW_ERROR_SUMMARY as i64)
                 .op(op::I64_AND)
                 .op(op::I64_EQZ);
+            if !self.mmx_gated {
+                self.mmx_gated = true;
+                self.c
+                    .local_get(CPU)
+                    .mem(op::I64_LOAD, CR0)
+                    .i64_const((CR0_EM | CR0_TS) as i64)
+                    .op(op::I64_AND)
+                    .op(op::I64_EQZ)
+                    .op(op::I32_AND);
+            }
             return true;
         }
         if let Some(gate) = gate.filter(|&gate| gate != VectorGate::Sse) {

@@ -543,6 +543,7 @@ impl Cpu {
     fn locked_load(&mut self, linear: u64, size: u8) -> ExecResult<u64> {
         self.check_operand_extent(size, true)?;
         if self.debug.watch_accesses {
+            self.check_alignment(linear, size as u64)?;
             self.watch_access(linear, size as u64, true);
         }
         if (linear & PAGE_OFFSET_MASK) + size as u64 > PAGE_SIZE {

@@ -144,7 +144,7 @@ Both files are from one host, family 6 model 207, and which bytes are #UD is tha
 
 One difference the outcomes do not show: model 85 fetches the sixteenth byte of an instruction that is too long, so that a page fault there comes before the #GP(0), and model 207 does not. The emulator does as model 207.
 
-One bug is known and not fixed here, and `is_known` in `decoding.rs` excuses it: `cmps` reads [rdi] first on hardware, so that CR2 is its address when neither operand is there. `cargo test --release -p uemulator --lib -- --ignored known_differences_are_gone` passes once it is, and then `is_known` goes.
+It also found the order of `cmps` (below, with the footprints): the page fault of [rdi] comes before even the segment limit of [rsi].
 
 Left out: the length of a #UD is what this CPU fetched, and no manual says when an unassigned opcode's bytes end, so a model may stop earlier. The strings run at CPL 3 with memory unmapped, so an instruction's effect is not here, only that it exists. Real mode and virtual-8086 mode cannot be entered. 16-bit code runs from an LDT segment.
 
@@ -179,6 +179,38 @@ Left out: the length of a #UD is what this CPU fetched, and no manual says when 
 - In `code16`, `bswap` without 66: its result is undefined with a 16-bit operand. AVX512-FP16, which the emulated processor does not have.
 
 ### Footprints, alignment checks and fault priority
+
+`hack/hwcorpus/footprint.py` finds what each instruction form touches, and `priority.py` which of several faults it reports. Both run one instruction at a time through `footprint.c`, a ring-3 recorder whose window of eight pages can each be made absent, read-only or read-write with `mprotect`, and write the format documented at `write_file` in `footprint_host.py`: a **form** (code bytes and starting state) has results, each a **sweep** (page layout, state, the positions tried) and the outcomes at its positions, run-length encoded. An outcome is the vector, error code, where RIP and CR2 point, and everything that had changed when the fault was taken; identical sweeps, outcomes and whole profiles are stored once. `read_file` reads it back, and
+
+```
+python3 hack/hwcorpus/footprint.py                      # records data/footprint.bin
+python3 hack/hwcorpus/priority.py                       # records data/priority.bin
+python3 hack/hwcorpus/footprint.py --only REGEX --print --out F
+python3 hack/hwcorpus/footprint.py --table crates/uemulator/src/cpu/hwcorpus/data/footprint.bin
+```
+
+The last prints the table a model wants, one line per form: bytes accessed, bytes written (both relative to the operand's address), the alignment it needs with RFLAGS.AC clear and set, how many mask bits select an element, and whether it faults with none selected.
+
+**Footprints** (`footprint.bin`, 15,567 forms): every legacy, VEX and EVEX form with a memory operand from the surveyed opcode space, in 64-bit code and a 32-bit subset, plus what addresses memory implicitly: pushes, pops, near and far calls and returns, `enter`, string instructions with and without `rep`, forwards and backwards, with a zero count, bit strings, shifts by zero, failing `cmpxchg`, `cmov` with a false condition, `xsave` images. The operand slides across a page boundary with the page above or below absent, then read-only, so the first and last byte read and written show as the positions that fault; it slides through 64 misalignments with AC clear and set; and a masked form runs with every single mask bit and with none.
+
+What a model should know that the operand size does not say:
+
+- A read-modify-write form needs write permission even when it changes nothing: a failing `cmpxchg`, `bts` of a set bit, a shift or rotate by 0. `cmov` reads its operand whatever the condition. `rep` with a zero count and an EVEX or `vmaskmov` form with no element selected touch nothing.
+- Fault suppression is per element for EVEX forms whose element *k* feeds result element *k*, scalars and broadcasts included. Permutes, shuffles, packs, `vpmaddwd`, `vpmaddubsw`, `vmovddup` and the `vextract*` stores access the whole operand whatever the mask.
+- `enter` probes the new top of the stack for writing although it stores nothing there. `movsxd r16, m` reads two bytes. `vmovddup ymm` reads all 32.
+- `cmps` with both operands absent reports the one at `rdi`.
+
+**Alignment checks**: Linux sets CR0.AM, so ring 3 gets #AC by setting RFLAGS.AC. Measured on this processor: a general-purpose, x87 or scalar operand is checked at its size; a ten-byte real or BCD at 8; `fnstenv`, `fldenv`, `fnsave` and `frstor` at 4 (2 with a 66 prefix); `maskmovq` and `maskmovdqu` at 8; packed operands of 16 bytes and more, masked EVEX scalars, `vmaskmov`, compress, expand, gathers, scatters and the 8-byte forms of `vcvtph2ps` and `vcvtps2ph` never. Operands that must be aligned raise #GP, not #AC. A non-canonical address comes before #AC, and #AC before a page fault. The emulator implements this in the interpreter alone: with AC set, at CPL 3 and with CR0.AM, every instruction goes through `step_debug`, as under a debugger, so generated code tests nothing it did not test before.
+
+**Fault priority** (`priority.bin`, 655 forms): each instruction with its operand at 19 addresses (writable, read-only, absent, straddling either way, non-canonical, at the end of the lower half, each aligned and not), under every combination of AC and TF, in groups: `accesses` (loads, stores, read-modify-writes, locked, aligned vectors, divides by zero, images with reserved bits, through DS and SS), `undefined` (#UD forms at bad addresses), `pairs` (both operands of `movs`, `cmps`, `push m`, `pop m`, `call m` at every pair of addresses), `floating_point` (an unmasked SIMD exception against a faulting operand, and exceptions of several elements under all 64 sets of masks) and `x87_pending` (a pending #MF against #UD, #PF, #GP, #AC).
+
+**Hosts**: both files were recorded on intel-6-207-2 (`provenance.json`), and no emulator change rests on anything else. A second recording on intel-6-85-7, compared outcome by outcome and not kept, gave the same answer at every position of every form that processor has: all of `priority.bin` but the two `movdir64b` forms, and all of `footprint.bin` but the 60 forms of BF16, AVX-VNNI, `movdiri` and `movdir64b` it lacks. So what is measured here and not in a manual (the order of `cmps`, the alignment exemptions, CR2 of a masked store) is common to two Intel generations; AMD has not been asked.
+
+**Replay**: `cpu/hwcorpus/footprint.rs` and `priority.rs` run every form on the interpreter and the JIT in ring 3 with the same page protections and compare vector, error code, RIP, CR2 and all state. The footprint tests take the first and last position of every run, plus the powers of two with AC set; the ignored test `hwcorpus::footprint::every_position` takes all of them, or those of `UEMULATOR_FOOTPRINT_FILE`.
+
+**Recorded but not compared**, each with its reason in the file: CR2 within the long x87, `fxsave` and `xsave` images; misaligned `fxsave` and `xsave` images with AC set (#AC or #GP is up to the processor); which init-state components `xrstor` reads; FOP, FIP and FDP in images (AMD stores them only with a pending exception); #AC exemption of packed operands (AMD's manual lists #AC for them; not measured on AMD); CR2 of a masked store with an element across the boundary (Intel reports the last byte of the operand); faults and order of `maskmovq` and `maskmovdqu`; the read order of `iret` and `retf` frames; registers `popa` had loaded; condition codes after an unmasked #IA from `fcom`; #SS against #GP when an address is non-canonical through SS and misaligned besides.
+
+**Left out**: privileged instructions and #AC outside ring 3; 16-bit code; segment-limit faults (the segmentation part has those); alignment checks of masked narrowing stores with no element selected; and the half-precision and Intel-only forms the emulated processor does not have.
 
 ### Memory ordering and self-modifying code
 
@@ -480,4 +512,14 @@ From the integer forms (`hwcorpus/integer.rs`):
 
 - A 66-prefixed `enter` in 64-bit code wrote all of rbp; like `leave`, it writes bp.
 - An operand that begins in the last page of the lower half and ends past it raised the page fault of its first byte. Leaving the canonical range comes first: #GP(0), or #SS(0) through the stack.
-- `enter` did not check that the new top of the stack is writable, and `cmps` read rsi's operand before rdi's, which shows in CR2 when both fault. `movsxd` to a 16-bit register read four bytes for two, and `bound` its upper limit for an index already below the lower one. (Found by the footprints part too.)
+
+From the footprints, alignment checks and fault priority:
+
+- #AC did not exist.
+- A masked EVEX scalar or broadcast faulted on an element its mask had switched off; mask bits past the vector length counted as selecting a broadcast.
+- `vpermilps`/`vpermilpd` with a variable control, `vpmaddwd` and `vpmaddubsw` skipped masked elements of their memory operand, and `vextract*` those of its destination: none suppresses faults. `vmovddup ymm` did not read the upper half of its lanes.
+- `vmaskmov` stores wrote the elements before the one that faulted.
+- CR2 of an EVEX store or of `cmps` was not the hardware's.
+- `enter` did not check that the new top of the stack is writable; `movsxd r16, m16` read four bytes; `bound` read the upper bound of an index already below the lower one; `movdir64b` checked the destination before reading the source; `xsave` probed the whole image rather than the requested components; `fxrstor` could commit part of one.
+- `fld`/`fstp` of an 80-bit real and `fbld`/`fbstp` had the wrong partial store and CR2 across a page boundary.
+- A pending x87 exception was not raised by MMX instructions, on either engine, and won over #UD for undefined x87 encodings.

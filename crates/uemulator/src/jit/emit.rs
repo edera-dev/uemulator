@@ -93,7 +93,7 @@ use crate::cpu::flags::{
 };
 use crate::cpu::sys::{CR8_MASK, CR8_TPR_SHIFT};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
-use crate::cpu::{CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE};
+use crate::cpu::{CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, FSW_ERROR_SUMMARY};
 use crate::cpu::{
     Cpu, EFLAGS_ALWAYS_LOADABLE, SEG_GS, SEG_PRESENT, Seg, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET,
     TLB_TAG_READ_ONLY, TLB_TAG_SHADOW_STACK, TlbEntry,
@@ -12222,6 +12222,11 @@ impl<'a> Gen<'a> {
                 self.and_constant(SCRATCH_A, SCRATCH_A, CR0_EM | CR0_TS);
                 self.asm.cbnz(SCRATCH_A, entry, true);
             }
+            // A pending x87 exception is #MF. Not once a block: x87 instructions of the same block
+            // can leave one.
+            self.load_cpu_field(SCRATCH_A, FSW_OFFSET, 2);
+            self.and_constant(SCRATCH_A, SCRATCH_A, FSW_ERROR_SUMMARY as u64);
+            self.asm.cbnz(SCRATCH_A, entry, true);
             return (entry, resume);
         }
         let (gated, state) = match gate {
