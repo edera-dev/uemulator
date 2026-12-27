@@ -30,33 +30,7 @@ What a formal model needs that a regression corpus does not:
 
 `data/tables.txt` and `data/tables.bin` (in `crates/uemulator/src/cpu/hwcorpus/`) hold one instruction each over many inputs: all of them where the space is small, a cross product of chosen values where it is not. 903 tables: 53 with 2^32 inputs each and 850 with 98,940,888 together. Every input's result went into a hash; 717 tables also keep every result, so most of them can be used without an x86 host.
 
-`tables.txt` is text, for a reader in any language. First `host`, the processor that recorded the file as `provenance.json` names it, and the named lists of values, one per line: `set NAME V V V ...`, the values in hexadecimal. Then a paragraph per table, separated by blank lines, of `key value` lines:
-
-| line | meaning |
-|---|---|
-| `table fp/addss` | the name: a group and a table |
-| `asm`, `code` | the instruction and its bytes. The location counter does not matter to any of them |
-| `mode` | 64 or 32: the code segment |
-| `lanes L` | how many inputs one execution takes, side by side in a vector register |
-| `note` | why something is not compared, if anything is not |
-| `in PLACE WIDTH each\|once AXIS ...` | an input: where it lives, its bytes, and the values it takes |
-| `out PLACE WIDTH each\|once MASK` | an output, and the bits of it both vendors define (hexadecimal) |
-| `inputs N`, `block B` | the number of inputs (the product of the axes' counts), and how many go into one hash |
-| `hashes AT` | where in `tables.bin` the N/B hashes are, 4 bytes each |
-| `results AT LENGTH` | where the packed outputs are, if they were kept |
-| `loop HEX OP RESUME` | the recorder's loop. Not part of the semantics |
-
-A place is a register, `rflags` (its low 16 bits), `mxcsr`, `fcw`, `fsw`, `st0`, `st1`, `[r14+N]` or `[r15+N]` for a memory operand (`[esi+N]`, `[edi+N]` in 32-bit code), or `fault`: 0 if the instruction completed, 80h plus the vector if it faulted, in which case the other outputs are the state at the fault. Anything the instruction reads is an input, except the parts of registers around a narrow one (the elements above a scalar's are zero, as is every element of a source register that no input names).
-
-**Inputs.** An axis is `START:STEP:COUNT` (hexadecimal, hexadecimal, decimal: the values START + k * STEP) or `@NAME`, a list. Input number n is written in mixed radix: going through the operands and through each one's axes in the order of the file, the axis takes its value number n mod COUNT, and n becomes n div COUNT. An operand is the OR of its axes' values, cut to its width.
-
-**Lanes.** Execution number g takes inputs g * L to g * L + L - 1, input g * L + e in element e of each `each` operand. An operand marked `once` has one value for the whole execution, that of input g * L; for an output that is one value for all L inputs (a mask register, or the MXCSR flags of all elements together).
-
-**Outputs.** The record of an execution is its outputs in order, each `each` output as L elements, little-endian and without padding. MXCSR's sticky flags and FSW are cleared before every execution (`mxcsr` is an input; `fninit` precedes the x87's), so the flags are those of this input alone.
-
-**Hashes.** AND every output with its mask, concatenate the records of a block's B/L executions, pad with zeros to a multiple of 8 bytes and read little-endian 64-bit words w. From h = CBF29CE484222325h, for each w: h = (h XOR w) * 9E3779B97F4A7C15h mod 2^64, then h = h XOR (h >> 32). The hash is the low 32 bits of h.
-
-**Results.** The outputs before masking, so with what the host left in undefined bits: for each output in order, for each byte of its width from the lowest, that byte for every input (or every execution if `once`). They are packed as: a count of literal bytes, those bytes, a match length and, unless that is 0, which ends the data, a distance; a match repeats bytes from that far back in the output and may overlap itself. The numbers are LEB128.
+The format is in `docs/spec/hardware-corpus-format.md`, "Tables"; `tables.rs` and `lean/HwCorpus/Tables.lean` are two readers of it.
 
 **What is covered.** Integers: every pair of 8-bit operands for the two-operand ALU operations, with the carry and the other flags set and clear; `cmpxchg`, `mul`, `imul` over the same; `div` and `idiv` over all 2^24 inputs, #DE among them; every 16-bit pair for `add`, `adc`, `sub`, `sbb`, `mul` and `imul`; shifts and rotates by every count of every 8-bit and 16-bit value; every 16-bit value for the one-operand and bit-scan instructions; `setcc` and `cmovcc` over all 64 flag patterns; the decimal adjustments in 32-bit code; and grids of boundary values, runs of ones and masks at 16, 32 and 64 bits for the rest, BMI, ADX and `crc32` included. Vector integers: every pair of bytes, every pair of words for multiplies and saturating arithmetic, and grids for wider elements, dot products and variable shifts; `pclmulqdq` over a grid, and the AES instructions over all values of two bytes that meet in MixColumns. Floating point, in single and double precision: 62 operands squared (zeros, denormals, halfway cases, NaNs whose payloads tell them apart) for the arithmetic, all 32 compare predicates, `vrange` and `vscalef`; triples for every FMA form; several hundred values for square roots, roundings and conversions; under every rounding mode with and without FTZ and DAZ, and with exceptions unmasked. All 2^32 single-precision operands for the packed square root, conversions, `vgetexp`, `vgetmant`, `vrndscale` and `vreduce`, and all 2^32 integers for the conversions from them. All 65,536 halves. The x87 over 80-bit operands with the encodings only the 8087 produced, under every precision and rounding control.
 
@@ -160,6 +134,8 @@ The model covers the general-register instructions in 64-bit and 32-bit user cod
 | all | 47812 | 27768 | 0 | 33 | 19521 | 490 |
 
 With `--fuel 300000`, 942 of the compiled programs run to their end and match, 379 reach an instruction the model does not have (mostly floating point and EVEX), and 74 are longer still.
+
+**The tables** are the stronger evidence for each operation. The model reproduces all 324 integer tables (`int/`, `int32/`) that are not of 2^32 inputs, over every one of their inputs: 87.6 million executions with no difference but for 168 the model leaves open, scans of zero, in about nine minutes (`lean.sh --full`). The other six integer tables were replayed on one block of 2^20 inputs each. The vector, floating-point and x87 tables wait for those instructions. In the default mode `lean.sh` takes a sample of each table.
 
 A flag the manuals leave undefined is `none` in the model, not a value. Of the 33 unspecified cases 23 are scans of zero, whose destination the SDM long left undefined, 8 double shifts past the width and one a `bswap` of 16 bits; the last is a call to a non-canonical address. Corrupting one byte of a record (a register, RFLAGS, MXCSR, rip, a memory run, a hash, the seed) made exactly that case fail or contradict its seed, each time.
 

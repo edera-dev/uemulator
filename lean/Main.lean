@@ -5,12 +5,17 @@ import X86
 `hwcorpus counts DIR`: what each file of the corpus holds.
 `hwcorpus check DIR [--fuel N] [--show N] [CATEGORY...]`: every record against its seed, and the
 model on every case.
+`hwcorpus tables DIR [--full] [--executions N] [--show N] [PREFIX...]`: the model on the operation
+tables, about N executions of each, or all of those with fewer than 2^32 inputs. A table whose
+results were not kept takes a whole block at least, and one whose blocks are too large for a quick
+look runs only with `--full`.
 -/
 
 open HwCorpus
 
 def usage : String :=
-  "usage: hwcorpus counts DIR | hwcorpus check DIR [--fuel N] [--show N] [CATEGORY...]"
+  "usage: hwcorpus counts DIR | hwcorpus check DIR [--fuel N] [--show N] [CATEGORY...]
+       hwcorpus tables DIR [--full] [--executions N] [--show N] [PREFIX...]"
 
 def corpusFiles (dir : System.FilePath) : IO (Array (String × ByteArray)) := do
   let entries := (← dir.readDir).filter (·.path.extension == some "bin")
@@ -134,11 +139,18 @@ structure Options where
   fuel : Nat := 10000
   show' : Nat := 20
   categories : List String := []
+  /-- How much of an operation table to replay. -/
+  executions : Nat := 2048
+  full : Bool := false
 
 def parseOptions : List String → Options → Except String Options
   | [], o => .ok o
   | "--fuel" :: n :: rest, o => match n.toNat? with
     | some n => parseOptions rest { o with fuel := n }
+    | none => .error usage
+  | "--full" :: rest, o => parseOptions rest { o with full := true }
+  | "--executions" :: n :: rest, o => match n.toNat? with
+    | some n => parseOptions rest { o with executions := n }
     | none => .error usage
   | "--show" :: n :: rest, o => match n.toNat? with
     | some n => parseOptions rest { o with show' := n }
@@ -181,9 +193,90 @@ def check (dir : System.FilePath) (o : Options) : IO UInt32 := do
     for message in all.messages.toList.take o.show' do IO.println message
   return if all.failed = 0 ∧ all.inconsistent = 0 then 0 else 1
 
+/-- `count` numbers below `total`, spread over it with the first and the last among them. Steps of a
+size with no small factor do not always meet the same digits of the inputs. -/
+def spread (total count : Nat) : Array Nat :=
+  if total ≤ count then Array.range total
+  else if count ≤ 1 then #[total / 2]
+  else (Array.range count).map fun i => if i + 1 = count then total - 1 else i * total / count
+
+def leftForFull : String := "left for --full"
+
+/-- Executions in one block that a quick run still takes. -/
+def quickBlock : Nat := 0x20000
+
+/-- The model on one table: tasks of a part of it each. -/
+def replayTable (t : Table) (data : ByteArray) (o : Options) : Task (Table × TableOutcome) :=
+  let nothing (what : String) := Task.pure (t, { notModelled := some what })
+  let executions := if o.full ∧ t.total < 2 ^ 32 then t.executions else o.executions
+  let mode : X86.CodeMode := match t.mode with | .long64 => .long64 | .compat32 => .compat32
+  match X86.decode mode t.code with
+  | .error (.notModelled what) => nothing what
+  | .error _ => nothing "bytes that do not decode"
+  | .ok (insn, size) =>
+    match t.results with
+    | some (start, length) =>
+      (Task.spawn fun () => unpackResults data start (start + length) t.resultBytes).bind fun
+        | .error message => Task.pure (t, { failures := 1, messages := #[message] })
+        | .ok planes =>
+          let rows := spread t.executions executions
+          join <| (Task.spawn fun () =>
+              let blocks := t.inconsistentBlocks data planes
+              if blocks.isEmpty then {}
+              else { failures := blocks.length
+                     messages := #[s!"blocks {blocks}: the results have another hash"] })
+            :: (List.range ((rows.size + 4095) / 4096)).map fun i => Task.spawn fun () =>
+              t.compareRows insn size planes (rows.extract (4096 * i) (4096 * (i + 1)))
+    | none =>
+      if !o.full ∧ t.blockExecutions > quickBlock then nothing leftForFull
+      else join <| (spread t.blocks (max 1 (executions / t.blockExecutions))).toList.map fun block =>
+        Task.spawn fun () => t.compareBlock insn size data block
+where
+  join (parts : List (Task TableOutcome)) : Task (Table × TableOutcome) :=
+    (parts.foldl (fun all part => all.bind fun a => part.map a.add) (Task.pure {})).map (t, ·)
+
+def tables (dir : System.FilePath) (o : Options) : IO UInt32 := do
+  let data ← IO.FS.readBinFile (dir / "tables.bin")
+  match parseTables (← IO.FS.readFile (dir / "tables.txt")) data with
+  | .error message => IO.eprintln message; return 1
+  | .ok all =>
+    let chosen := all.filter fun t => o.categories.isEmpty || o.categories.any (t.name.startsWith ·)
+    if chosen.isEmpty then IO.eprintln "no tables"; return 1
+    let mut groups : Std.TreeMap String (Array Nat) compare := {}
+    let mut reasons : Tally := {}
+    let mut messages := #[]
+    let mut disputed := #[]
+    for task in chosen.map (replayTable · data o) do
+      let (t, r) := task.get
+      let full := r.executions + r.unspecified ≥ t.executions
+      let row := match r.notModelled with
+        | some _ => #[1, 0, 0, 0, 1, 0, 0]
+        | none => #[1, if r.failures = 0 then 1 else 0, if r.failures = 0 then 0 else 1,
+            if full then 1 else 0, 0, r.executions, r.unspecified]
+      for key in [(t.name.splitOn "/").head!, "total"] do
+        groups := groups.insert key (Array.zipWith (· + ·) (groups.getD key (Array.replicate 7 0)) row)
+      if let some what := r.notModelled then reasons := reasons.count what
+      if r.failures ≠ 0 then
+        messages := messages.push s!"{t.name} ({t.source}): {r.failures}\n    {"\n    ".intercalate r.messages.toList}"
+      if r.disputed ≠ 0 then disputed := disputed.push s!"{t.name} {hex r.disputed}"
+    IO.println (row "tables" ["", "passed", "failed", "in full", "not run", "executions", "unspecified"])
+    for (key, counts) in groups do IO.println (row key (counts.toList.map toString))
+    unless reasons.isEmpty do
+      IO.println "\nwhy tables were not run"
+      for (key, n) in largest reasons o.show' do IO.println s!"{padLeft 7 (toString n)}  {key}"
+    unless disputed.isEmpty do
+      IO.println s!"\nbits compared by a table that the model leaves undefined\n    {"\n    ".intercalate disputed.toList}"
+    unless messages.isEmpty do
+      IO.println s!"\n{messages.size} failures"
+      for message in messages.toList.take o.show' do IO.println message
+    return if messages.isEmpty then 0 else 1
+
 def main : List String → IO UInt32
   | ["counts", dir] => counts dir
   | "check" :: dir :: options => match parseOptions options {} with
     | .ok o => check dir o
+    | .error message => do IO.eprintln message; return 2
+  | "tables" :: dir :: options => match parseOptions options {} with
+    | .ok o => tables dir o
     | .error message => do IO.eprintln message; return 2
   | _ => do IO.eprintln usage; return 2

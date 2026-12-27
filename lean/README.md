@@ -2,7 +2,7 @@
 
 Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 
-- `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed.
+- `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed; `Tables` parses the operation tables and `TableReplay` runs the model over them.
 - `X86` is a small executable model of the general-register instructions and the vector integer, logic and shuffle instructions of SSE2 to AVX2, in 64-bit and in 32-bit user code. `Alu` and `Vector` have the arithmetic as functions of bit vectors, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
 - `X86/Proofs` has theorems about the model, for all inputs.
 
@@ -12,8 +12,9 @@ Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
     lake build                                  # here: the libraries, with their proofs, and the program
     .lake/build/bin/hwcorpus counts ../crates/uemulator/src/cpu/hwcorpus/data
     .lake/build/bin/hwcorpus check ../crates/uemulator/src/cpu/hwcorpus/data [--fuel N] [--show N] [CATEGORY...]
+    .lake/build/bin/hwcorpus tables ../crates/uemulator/src/cpu/hwcorpus/data [--full] [--executions N] [--show N] [PREFIX...]
 
-`check` exits with 1 if a case fails or a record contradicts its seed. A case is one of:
+`lean.sh --full` replays whole tables instead of a sample. `check` exits with 1 if a case fails or a record contradicts its seed. A case is one of:
 
 - **passed**: the same end (exception, error code, CR2, rip), general and vector registers, flags and memory, and no change to state the model does not have.
 - **failed**: some difference, listed.
@@ -21,6 +22,8 @@ Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 - **not modelled**: an instruction outside the subset. The run stops there and nothing is compared.
 - **too long**: more than `--fuel` instructions (10000 unless given), which only the compiled programs need.
 - **inconsistent** counts records whose memory hash does not follow from the seed and the recorded changes, whatever the model says of the case.
+
+`tables` decodes each table's instruction once and executes it for each set of inputs. Where the results were kept it compares every output, at 2048 executions spread over the table, and checks that the results have the recorded hashes; where they were not, a whole block has to have the recorded hash. `--full` runs every input of the tables that have fewer than 2^32, and blocks of the others.
 
 ## Undefined flags
 

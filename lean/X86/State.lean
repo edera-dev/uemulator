@@ -72,6 +72,7 @@ structure State (M : Type) where
   /-- During an instruction, the address of the next one. -/
   rip : Address
   flags : Flags
+  mxcsr : BitVec 32
   mode : CodeMode
   mem : M
   /-- Between the iterations of a repeated cmps or scas, the flags from before it: a fault gives
