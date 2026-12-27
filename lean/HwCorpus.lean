@@ -12,4 +12,6 @@ import HwCorpus.Vectors
 import HwCorpus.VectorReplay
 import HwCorpus.Integers
 import HwCorpus.IntegerReplay
+import HwCorpus.Footprints
+import HwCorpus.FootprintReplay
 import HwCorpus.Approx

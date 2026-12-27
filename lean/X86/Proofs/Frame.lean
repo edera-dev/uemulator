@@ -147,8 +147,13 @@ theorem keeps_checkPages (access : Access) (a : Address) (size : Nat) :
     Keeps p (checkPages access a size : Exec M Unit) := by unfold checkPages; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_checkPages ..)
 
-theorem keeps_checkAccess (segment : Segment) (access : Access) (a : Address) (size : Nat) :
-    Keeps p (checkAccess segment access a size : Exec M Address) := by unfold checkAccess; keeps
+theorem keeps_checkAlignment (a : Address) (alignment : Nat) :
+    Keeps p (checkAlignment a alignment : Exec M Unit) := by unfold checkAlignment; keeps
+macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_checkAlignment ..)
+
+theorem keeps_checkAccess (segment : Segment) (access : Access) (a : Address) (size : Nat)
+    (alignment : Nat := size) :
+    Keeps p (checkAccess segment access a size alignment : Exec M Address) := by unfold checkAccess; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_checkAccess ..)
 
 theorem keeps_getReg (w : Width) (r : Reg) :
@@ -237,10 +242,15 @@ theorem keeps_popValue (h : BesideInteger p) (w : Width) :
     Keeps p (popValue w : Exec M _) := by unfold popValue; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_popValue ‹_› ..)
 
-theorem keeps_vectorAddress (m : MemOperand) (access : Access) (count : Nat) (aligned : Bool) :
-    Keeps p (vectorAddress m access count aligned : Exec M Address) := by
+theorem keeps_vectorAddress (m : MemOperand) (access : Access) (count : Nat) (aligned : Bool)
+    (alignment : Nat) :
+    Keeps p (vectorAddress m access count aligned alignment : Exec M Address) := by
   unfold vectorAddress; keeps
 macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_vectorAddress ..)
+
+theorem keeps_checkOperand (m : MemOperand) (access : Access) (size : Nat) :
+    Keeps p (checkOperand m access size : Exec M Unit) := by unfold checkOperand; keeps
+macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_checkOperand ..)
 
 theorem keeps_branchTarget (w : Width) (target : BitVec 64) :
     Keeps p (branchTarget w target : Exec M Address) := by unfold branchTarget; keeps

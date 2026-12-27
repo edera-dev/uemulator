@@ -190,7 +190,15 @@ def readTen (m : MemOperand) : Exec M (BitVec 80 × Option Address) := do
   return ((readVector (← get).mem a 10).setWidth 80, some (← offsetOf m))
 
 def writeX87 (m : MemOperand) {w : Nat} (value : BitVec w) : Exec M Unit := do
-  let a ← vectorAddress m .write (w / 8) false
+  let a ← if w = 80 then do
+      -- a store of the significand and one of the rest, the first of which stays if the other faults
+      let (segment, offset) ← addressOf m
+      let a ← linearAddress segment .write offset 10
+      checkAlignment a 8
+      checkPages .write a 8
+      afterEffect "a store of 80 bits that faults in the second part" <| checkPages .write (a + 8) 2
+      pure a
+    else vectorAddress m .write (w / 8) false
   modify fun s => { s with mem := writeVector s.mem a (value.setWidth 512) (w / 8) }
 
 /-! ### Instructions -/
@@ -226,7 +234,10 @@ def storeTop {w : Nat} (m : MemOperand) (pop : Bool) (missing : BitVec w)
     writeX87 m value
     if pop then modifyX87 X87.pop
   forgetCodes
-  return r
+  -- nothing was rounded into memory, and only what kept it out is reported
+  return if r.stores c then r
+    else { r with exceptions := r.exceptions &&& ~~~Fp.inexact
+                  c1 := r.c1.map (· && r.stackFault) }
 
 /-- The order as C3, C2 and C0, which are where sahf has ZF, PF and CF. -/
 def orderCodes : Fp.Order → BitVec 16
@@ -520,7 +531,7 @@ def environmentImage (w : Width) : Exec M Nat := do
 
 /-- An image of `count` bytes in memory, with its address. -/
 def imageAddress (m : MemOperand) (access : Access) (count : Nat) : Exec M Address :=
-  vectorAddress m access count false
+  vectorAddress m access count false (alignment := if count % 4 = 0 then 4 else 2)
 
 def loadEnvironmentImage (w : Width) (image : Nat) : Exec M Unit := do
   if !(← get).processor.noPointerSelectors then notModelled "x87 pointer selectors"

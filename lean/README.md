@@ -2,7 +2,7 @@
 
 Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 
-- `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed; `Tables` parses the operation tables and `TableReplay` runs the model over them; `Traces` and `TraceReplay` do the same for the single-step traces, `Vectors` and `VectorReplay` for the vector forms, `Integers` and `IntegerReplay` for the integer forms, `Approx` for the x87 transcendentals, and `OpcodeMap` for the opcode maps.
+- `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed; `Tables` parses the operation tables and `TableReplay` runs the model over them; `Traces` and `TraceReplay` do the same for the single-step traces, `Vectors` and `VectorReplay` for the vector forms, `Integers` and `IntegerReplay` for the integer forms, `Footprints` and `FootprintReplay` for the footprints and fault priorities, `Approx` for the x87 transcendentals, and `OpcodeMap` for the opcode maps.
 - `X86` is a small executable model of the general-register instructions, the x87 and the vector instructions of MMX, SSE to AVX2, FMA3, F16C, AES, SHA, GFNI, pclmulqdq and AVX-512, floating point included, with the instructions that save and restore their state, with segments and far transfers, in 64-bit, 32-bit and 16-bit user code. `Alu`, `Vector` and `Float` have the arithmetic as functions of bit vectors, `FloatVector` the elements of a floating-point instruction, `Extended` the arithmetic of the 80-bit format, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Operands` reading and writing operands, `Segments` descriptors, selectors and far transfers, `X87` and `SavedState` what an x87 or state-saving instruction does, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
 - `X86/Proofs` has theorems about the model, for all inputs.
 
@@ -16,6 +16,7 @@ Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
     .lake/build/bin/hwcorpus traces ../crates/uemulator/src/cpu/hwcorpus/data [--show N] [CATEGORY...]
     .lake/build/bin/hwcorpus vectors ../crates/uemulator/src/cpu/hwcorpus/data [--show N] [FILE...]
     .lake/build/bin/hwcorpus integers ../crates/uemulator/src/cpu/hwcorpus/data [--show N] [GROUP...]
+    .lake/build/bin/hwcorpus footprints ../crates/uemulator/src/cpu/hwcorpus/data/footprint.bin [--full] [--show N] [GROUP...]
     .lake/build/bin/hwcorpus transcendentals ../crates/uemulator/src/cpu/hwcorpus/data [--show N]
     .lake/build/bin/hwcorpus opcodes ../crates/uemulator/src/cpu/hwcorpus/data [--show N]
 
@@ -35,6 +36,8 @@ Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 `vectors` runs one instruction from each starting state of the vector forms, with drawn MXCSR and x87 stacks among them, and compares the same state as `traces`.
 
 `integers` runs one instruction of each row of the integer forms to the `hlt` behind it or to its exception, and compares the registers, the flags and all of memory.
+
+`footprints` runs an instruction with its operand at the addresses of `footprint.bin` or `priority.bin`, among pages that are absent or read-only, and compares the fault and what had changed by then.
 
 `transcendentals` runs fsin and the others on the operands of `approx.bin` and compares what the model says is certain.
 

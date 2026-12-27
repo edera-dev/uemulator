@@ -126,7 +126,7 @@ def stateAddress (m : MemOperand) (access : Access) (alignment count : Nat) :
 /-- The address of a component further on. -/
 def componentAddress (m : MemOperand) (access : Access) (offset count : Nat) : Exec M Address := do
   let (segment, start) ← addressOf m
-  checkAccess segment access (start + BitVec.ofNat 64 offset) count
+  checkAccess segment access (start + BitVec.ofNat 64 offset) count (alignment := 1)
 
 def readAt (a : Address) (offset count : Nat) : Exec M Nat :=
   return readNat (← get).mem (a + BitVec.ofNat 64 offset) count

@@ -244,7 +244,7 @@ def setMaskFrom (form : VecForm) (dst : MaskReg) (count : Nat) (bit : Nat → Bo
 
 def elementAddress (m : MemOperand) (access : Access) (n i : Nat) : Exec M Address :=
   vectorAddress { m with displacement := m.displacement + BitVec.ofNat 64 (n / 8 * i) } access
-    (n / 8) false
+    (n / 8) false (alignment := 1)
 
 def readVec (src : VecOperand) (count : Nat) (aligned : Bool) : Exec M (BitVec 512) := do
   match src with
@@ -282,6 +282,7 @@ def readElements (form : VecForm) (src : VecOperand) (n count : Nat) (aligned : 
   | .reg _ => readVec src (n * count / 8) aligned
   | .broadcast .. => if selected.isEmpty then return 0 else readVec src (n * count / 8) false
   | .mem m =>
+    checkMaskedAlignment m .read n count
     if aligned ∧ !selected.isEmpty then
       -- whichever elements they are, all of the operand has to be aligned
       alignedOperand m .read (n * count / 8)
@@ -295,6 +296,7 @@ def writeElements (form : VecForm) (m : MemOperand) (n count : Nat) (aligned : B
   let s ← get
   let selected := (List.range count).filter (form.selects s)
   if !form.suppress then discard <| vectorAddress m .write (n * count / 8) false
+  checkMaskedAlignment m .write n count
   if aligned ∧ !selected.isEmpty then
     alignedOperand m .write (n * count / 8)
   let addresses ← selected.mapM fun i => return (i, ← elementAddress m .write n i)
@@ -395,7 +397,9 @@ def execVector (form : VecForm) (insn : VecInsn) : Exec M Unit := do
         let parts := n / form.element
         let s ← get
         if form.mask = 0 || !form.suppress then readVec src (n / 8) false
-        else readSelected m form.element <| (List.range parts).filter fun part =>
+        else
+          if n < 128 then checkOperand m .read (n / 8)
+          readSelected m form.element <| (List.range parts).filter fun part =>
           (List.range (bits / form.element)).any fun i => i % parts = part && form.selects s i
       | _ => readVec src (n / 8) false
     let e := Vec.element n source 0
@@ -426,6 +430,8 @@ def execVector (form : VecForm) (insn : VecInsn) : Exec M Unit := do
     let mask ← getVec mask
     let value ← getVec src
     let selected := (List.range (bits / n)).filter fun i => (Vec.element n mask i).msb
+    -- maskmovdqu, unlike vmaskmov, is checked as two numbers
+    if n = 8 then checkOperand dst .write 8
     -- every element is checked before any is written
     let addresses ← selected.mapM fun i => return (i, ← elementAddress dst .write n i)
     for (i, a) in addresses do
@@ -494,15 +500,19 @@ def execVector (form : VecForm) (insn : VecInsn) : Exec M Unit := do
     let c := withRounding (← floatControl form) rounding
     let count := bits / max source.bits target.bits
     let bytes := count * source.bits / 8
-    let x ← readElements form src source.bits count (!form.vex && bytes = 16)
+    -- vcvtph2ps and vcvtps2ph are exempt also with 8 bytes
+    let half := source = .float Fp.half || target = .float Fp.half
+    let exempt {α} (accesses : Exec M α) := if half then exemptFromAlignment accesses else accesses
+    let x ← exempt <| readElements form src source.bits count (!form.vex && bytes = 16)
     let store ← match dst with
       | .reg r =>
         -- a narrower result is masked by its own elements and clears what is above them
         pure (setVec { form with bytes := if form.vex then count * target.bits / 8 else form.bytes } r)
       | .mem m =>
         -- a page that cannot be written comes before a floating-point exception
-        if form.mask = 0 then discard <| vectorAddress m .write (count * target.bits / 8) false
-        pure (writeElements form m target.bits count false)
+        if form.mask = 0 then
+          discard <| exempt <| vectorAddress m .write (count * target.bits / 8) false
+        pure (exempt <| writeElements form m target.bits count false ·)
       | .broadcast .. => raise .invalidOpcode
     let s ← get
     let value ← finishFloat form <| ((List.range count).filter (form.selects s)).map fun i =>
@@ -573,12 +583,14 @@ def execVector (form : VecForm) (insn : VecInsn) : Exec M Unit := do
       let old := s.vec[r]
       setVec { form with mask := 0 } r <| Vec.build 512 n (bits / n) fun i =>
         if i < chosen.length || form.zeroing then Vec.element n value i else Vec.element n old i
-    | .mem m => if chosen.length ≠ 0 then writeVecMemory m (n / 8 * chosen.length) false value
+    | .mem m => if chosen.length ≠ 0 then
+        exemptFromAlignment <| writeVecMemory m (n / 8 * chosen.length) false value
     | .broadcast .. => raise .invalidOpcode
   | .expand n dst src =>
     let s ← get
     let positions := (List.range (bits / n)).filter (form.selects s)
-    let x ← if positions.isEmpty then pure 0 else readVec src (n / 8 * positions.length) false
+    let x ← if positions.isEmpty then pure 0
+      else exemptFromAlignment <| readVec src (n / 8 * positions.length) false
     put dst <| (List.range positions.length).foldl (init := 0#512) fun r i =>
       r ||| (Vec.element n x i).setWidth 512 <<< (n * (positions[i]?.getD 0))
   | .blendByMask n dst a b =>
@@ -746,6 +758,7 @@ def execMmx (insn : MmxInsn) : Exec M Unit := do
     let value := (← getMm src).setWidth 512
     let mask ← getMm mask
     let selected := (List.range 8).filter fun i => (Vec.element 8 mask i).msb
+    checkOperand address .write 8
     let addresses ← selected.mapM fun i => return (i, ← elementAddress address .write 8 i)
     for (i, a) in addresses do
       modify fun s => { s with mem := writeVector s.mem a (value >>> (8 * i)) 1 }
@@ -900,7 +913,7 @@ def exec (start : Address) : Insn → Exec M Unit
   | .pushf w => do
     let f ← getFlags
     let value := (← lowFlags f) ||| bitAt f.df 10 ||| bitAt (← known f.of "OF") 11 ||| fixedFlags
-      ||| bitAt f.nt 14 ||| bitAt f.id 21
+      ||| bitAt f.nt 14 ||| bitAt f.id 21 ||| bitAt f.ac 18
     pushValue w (value.setWidth _)
   | .popf w => do
     loadFlags w ((← popValue w).setWidth 64)
@@ -1042,6 +1055,7 @@ def indexedAddress (m : MemOperand) (access : Access) (n indexBits i : Nat)
     (indices : BitVec 512) : Exec M Address :=
   let index := (Vec.element indexBits indices i).signExtend 64
   vectorAddress { m with displacement := m.displacement + index <<< m.scale } access (n / 8) false
+    (alignment := 1)
 
 /-- Element `i` of `old` replaced. -/
 def replaceElement (n i : Nat) (old value : BitVec 512) : BitVec 512 :=
@@ -1057,6 +1071,9 @@ def execGather (form : VecForm) (n indexBits : Nat) (opmask : Bool) (dst mask : 
     if opmask then form.selects s i else (Vec.element n s.vec[mask] i).msb
   -- the mask register as the SDM has it: a sign for each element, and nothing above them
   let signs := Vec.build 512 n count fun i => if selects i then -1 else 0
+  -- a fault leaves what the vector has above them, of which only all ones were measured
+  let signs := signs |||
+    (lowBits (8 * form.bytes) s.vec[mask] &&& ~~~lowBits (count * n) (BitVec.allOnes 512))
   let start := if opmask then s else { s with vec := s.vec.set mask signs }
   let (after, done, stop) := perElement (fun i => do
     let a ← indexedAddress src .read n indexBits i s.vec[index]
@@ -1068,11 +1085,13 @@ def execGather (form : VecForm) (n indexBits : Nat) (opmask : Bool) (dst mask : 
                    (s.opmask[form.mask] &&& ~~~BitVec.twoPow 64 i) }
       else { s with vec := (s.vec.set dst value).set mask (replaceElement n i s.vec[mask] 0) })
     ((List.range count).filter selects) start
-  -- the register above the result is cleared, by a fault only once there is one
-  let cleared := after.vec.set dst (lowBits (count * n) after.vec[dst])
+  let clearedFrom (bits : Nat) := after.vec.set dst (lowBits bits after.vec[dst])
   match stop with
-  | some _ => (if done = 0 then after else { after with vec := cleared }, stop)
+  -- once an element is done a fault has cleared the register above the vector, which can be longer
+  -- than the result
+  | some _ => (if done = 0 then after else { after with vec := clearedFrom (8 * form.bytes) }, stop)
   | none =>
+    let cleared := clearedFrom (count * n)
     if opmask then ({ after with vec := cleared, opmask := after.opmask.set form.mask 0 }, none)
     else ({ after with vec := cleared.set mask 0 }, none)
 
@@ -1095,6 +1114,14 @@ def perform (start : Address) (insn : Insn) (s : State M) : State M × Option St
   | .vector form (.gather n indexBits opmask dst mask src index) =>
     execGather form n indexBits opmask dst mask src index s
   | .vector form (.scatter n indexBits dst index src) => execScatter form n indexBits dst index src s
+  | .vector form (.convert source target rounding (.mem _) src) =>
+    match (exec start insn).run s with
+    | .ok ((), after) => (after, none)
+    | .error stop =>
+      -- the conversion has reported its exceptions when its store faults
+      match (exec start (.vector form (.convert source target rounding (.reg 0) src))).run s, stop with
+      | .ok ((), after), .exception _ => ({ s with mxcsr := after.mxcsr }, some stop)
+      | _, _ => (s, some stop)
   | _ => match (exec start insn).run s with
     | .ok ((), after) => (after, none)
     | .error stop => (s, some stop)

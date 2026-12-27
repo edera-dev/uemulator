@@ -87,7 +87,7 @@ def Hardware.state (h : Hardware) {M : Type} (mem : M) : State M :=
     vec := Vector.ofFn fun i => h.zmm[i.toNat]!
     rip := h.rip.toBitVec
     flags := { cf := some (bit 0), pf := some (bit 2), af := some (bit 4), zf := some (bit 6)
-               sf := some (bit 7), of := some (bit 11), df := bit directionBit, nt := bit nestedTaskBit, id := bit identificationBit }
+               sf := some (bit 7), of := some (bit 11), df := bit directionBit, nt := bit nestedTaskBit, id := bit identificationBit, ac := bit alignmentCheckBit }
     mxcsr := h.mxcsr.toBitVec
     opmask := Vector.ofFn fun i => (h.opmask[i.toNat]!).toBitVec
     x87 := h.x87, mode := h.mode, mem, tables := ordinaryTables
@@ -144,6 +144,7 @@ def compareStep (before after : Hardware) (r : Record) (e : Option Exception)
     found := found.push "a flag the model does not have changed"
   if s.flags.nt ≠ after.rflags.toNat.testBit nestedTaskBit then found := found.push "NT"
   if s.flags.id ≠ after.rflags.toNat.testBit identificationBit then found := found.push "ID"
+  if s.flags.ac ≠ after.rflags.toNat.testBit alignmentCheckBit then found := found.push "AC"
   for i in [0:6] do
     let (want, have') := (after.selectors[i]!.toBitVec, (s.segments[Fin.ofNat 6 i]).selector)
     -- the return from the trap may take the last bits of a null selector
