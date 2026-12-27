@@ -293,7 +293,6 @@ impl Prober {
             code_page,
             fetch_error: PF_USER_FETCH | if no_execute { PF_PRESENT } else { 0 },
             jit,
-            mode,
         }
     }
 
