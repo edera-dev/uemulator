@@ -237,7 +237,9 @@ Left out: code whose result rests on an undefined flag (one patch of `hidden_pat
 | `lock`, `lock_refused`, `traps`, `no_operation` | LOCK on what takes it and on what does not; the instructions whose result is an exception, privileged ones included |
 | `control_flow` | near jumps, calls and returns of every form, loops and jcxz with a 67 prefix, targets that cannot be executed |
 
-`python3 hack/hwcorpus/integer.py record` makes the file, `check` records it again and compares the bytes, `compare` runs the committed forms on another host, `hunt --seed N --scale N --test BINARY` records fresh inputs and replays them, `show` counts. The second host in `provenance.json` recorded it.
+`python3 hack/hwcorpus/integer.py record` makes the file, `check` records it again and compares the bytes, `compare` runs the committed forms on another host, `hunt --seed N --scale N --test BINARY` records fresh inputs and replays them, `show` counts. The second host in `provenance.json` recorded it; the other three gave the same 285,529 rows, undefined flags and results included.
+
+Hunted with it: 40 seeds at twice the size, 23.7 million rows, each on the interpreter and the x86-64 JIT. A first round of them found `movsxd` and `bound` (below), which random operands reached and the committed seed did not; instructions with a ModRM memory operand, but for the divisions and bit scans, now have a row where it ends with the last mapped byte. Not caught here, but by `jit/diff_fuzz.rs`: the order of the inline `cmps`, because the two operands of the 64-bit rows that fault are at the same address.
 
 Recorded, but not compared, because the manuals leave it open or the vendors differ (the mask in each row says so):
 
@@ -250,7 +252,7 @@ Left out:
 - near jumps, calls and returns to non-canonical addresses: this processor faults at the instruction, AMD's and the emulator at the target;
 - near branches with a 66 prefix in 64-bit code, which the vendors decode differently;
 - 32-bit stack accesses across the end of 4 GiB, where a fault is the processor's choice (SDM vol. 3 6.3);
-- movdiri: the generator has it, this host does not. Recorded on one that does, it needs a file of its own;
+- movdiri: the generator has it, the recording host does not (the hunt had it, on the first). Recorded on one that does, it needs a file of its own;
 - far transfers and segment loads, which are another part's.
 
 ### Undefined, vendor-specific and host-only behaviour
