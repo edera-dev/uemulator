@@ -1,6 +1,6 @@
 # The JIT in a VM, with guest addresses translated by the host's MMU
 
-**Status:** in progress. This is workstream E of `49-jit-one-to-one.md` built for real: a prototype on an M5 Max (never merged) ran gzip-compress 1.32 to 1.37x and mem-read 1.47x faster, and shell-text and fork+exec no faster. It takes the place of phase 2 of `47-host-mmu.md` (signals and an `mmap` arena).
+**Status:** built for all six platforms, tried only on KVM nested in an emulator (see "What has not been checked"). This is workstream E of `49-jit-one-to-one.md` built for real: a prototype on an M5 Max (never merged) ran gzip-compress 1.32 to 1.37x and mem-read 1.47x faster, and shell-text and fork+exec no faster. It takes the place of phase 2 of `47-host-mmu.md` (signals and an `mmap` arena).
 
 A guest load or store in generated code is one host load or store at the guest's own linear address. The translation is a real page table that this library fills. A user process cannot own page tables, so the generated code runs inside a small VM (KVM, Hypervisor.framework or Windows Hypervisor Platform) at its kernel privilege level. **The VM runs only generated code.** It has no devices, no interrupts and no guest operating system of its own; everything else (helpers, the interpreter, devices, the kernel's code) stays where it was, in the host process.
 
@@ -105,3 +105,13 @@ A thread can have one vCPU, so with `--smp timeshare` only the first emulated vC
 - `UEMULATOR_TEST_HOST_MMU=on` runs the library's JIT tests in the VM wherever they can (`testkit::test_host_mmu_mode`). The tests of the VM itself (filter `host_mmu`) always try to make one.
 - Without a hypervisor they are skipped with a line that says why; `UEMULATOR_TEST_REQUIRE_HOST_MMU=1` makes that a failure, for CI.
 - `hack/host-mmu/kvm-rig.sh x86_64|aarch64 PROGRAM ARGS...` runs a static test binary under nested KVM in an emulated guest, on Linux hosts without `/dev/kvm`: for example `RIG_ENV="UEMULATOR_TEST_REQUIRE_HOST_MMU=1" hack/host-mmu/kvm-rig.sh x86_64 TEST_BINARY --test-threads=2 host_mmu`. It says whether the code is right, never how fast it is.
+
+## What has not been checked
+
+- **Real hardware.** Results so far come from `hack/host-mmu/kvm-rig.sh`, KVM inside QEMU's emulation. It does not show a missing TLB flush on arm64, a missing instruction cache flush or a wrong memory type.
+- **macOS and Windows.** Both backends compile and their platform-independent parts are tested, but neither has created a VM. On a Mac run `cargo test --release -p uemulator --lib host_mmu::hvf::memory` first: it checks what would be mapped without making a VM.
+- **Speed.** The thresholds of `policy.rs` and the exits of a run are estimates. The figures at the top are the prototype's.
+- **A real kernel, AVX-512 and hosts with 16 KiB pages** in the VM, and on arm64 much of the flags and arithmetic corpus, which takes too long in the rig.
+- **Speculation.** The check of bit 63 is a branch, and the library's memory is mapped behind it. A guest that mistrains the branch may load from there speculatively (Spectre variant 1). Nothing masks the address, and nobody has tried it.
+
+The isolation has failed once. On x86-64 the second copy of a vector loop kept what the first round had proven of an address, so user code of the guest could read a host pointer and write to `Cpu`. `jit/isolation.rs` and `cpu/host_mmu_tests.rs` have the programs, and the checkers of direct blocks (`direct_check.rs`) now follow a loop's links. Whoever keeps a proof across a new kind of edge has to teach the checker that edge first.

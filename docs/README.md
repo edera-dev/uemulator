@@ -82,7 +82,7 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 - [49-jit-one-to-one.md](plans/49-jit-one-to-one.md): toward one host instruction per guest instruction: how expansion is measured, how parallel measurements share the machine, the baseline, the results, what was dropped and what is left.
 - [50-jit-three-backends.md](plans/50-jit-three-backends.md): the same goal on aarch64, x86-64 and WebAssembly together: the rules parallel work follows, the workstreams, the baseline and the results.
 - [51-jit-x86-host.md](plans/51-jit-x86-host.md): the x86-64 JIT measured on a real x86-64 host for the first time: what became the host's own instruction, the counts and what is left.
-- [53-host-mmu-vm.md](plans/53-host-mmu-vm.md): the JIT's code in a small VM on the host's hypervisor, so that the host's MMU translates guest addresses instead of the soft-TLB probe: the two tiers, how code leaves the VM, faults, isolation and `--host-mmu` (in progress).
+- [53-host-mmu-vm.md](plans/53-host-mmu-vm.md): the JIT's code in a small VM on the host's hypervisor, so that the host's MMU translates guest addresses instead of the soft-TLB probe: the two tiers, how code leaves the VM, faults, isolation and `--host-mmu` (built, not yet run on real hardware).
 - [30-gdb-stub.md](plans/30-gdb-stub.md): the GDB remote stub, a sans-I/O protocol engine in the library that gdb and lldb attach to.
 - [`CLAUDE.md`](../CLAUDE.md): the project's test rules and the real-guest checks to run after touching particular subsystems.
 
