@@ -3800,6 +3800,15 @@ impl<'a> Gen<'a> {
     fn stack_run(&mut self, index: usize, run: StackRun, rips: Vec<u64>) {
         /// The register instructions of a run and `flush_flags` use every other scratch register.
         const HOST: u8 = ADDR;
+        // A direct run may begin again after some of its pops, which the record must not notice.
+        if self.addrs.direct
+            && let Some(pending) = self.pending_flags
+            && self.insns[index..index + run.instructions].iter().any(
+                |insn| matches!(stack_step(insn), Some(StackStep::Pop(to)) if pending.reads(to)),
+            )
+        {
+            self.flush_flags();
+        }
         let mut fallback = StackFallback {
             entry: self.a.label(),
             resume: self.a.label(),
