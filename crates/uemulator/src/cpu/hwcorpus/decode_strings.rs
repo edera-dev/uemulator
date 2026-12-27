@@ -326,7 +326,7 @@ const EVEX_FORMS: [&[u8]; 16] = [
 /// A normal EVEX instruction with one of its three payload bytes replaced by each value.
 fn evex_bits_string(w: &mut Writer, index: usize) {
     let byte = (index >> 8) % 3;
-    w.put(EVEX_FORMS[(index >> 8) / 3 & 15]);
+    w.put(EVEX_FORMS[((index >> 8) / 3) & 15]);
     w.bytes[1 + byte] = index as u8;
 }
 
@@ -334,7 +334,7 @@ fn evex_bits_string(w: &mut Writer, index: usize) {
 fn vex_forms_string(w: &mut Writer, mode: Mode, index: usize) {
     const VVVV: [u8; 4] = [0x00, 0x38, 0x40, 0x78];
     let long = mode == Mode::Bits64;
-    let payload = VVVV[index >> 1 & 3] | (index >> 3 & 1) as u8 * 0x04 | (index >> 5 & 3) as u8;
+    let payload = VVVV[index >> 1 & 3] | ((index >> 3 & 1) as u8 * 0x04) | (index >> 5 & 3) as u8;
     let r = if index & 1 != 0 && long { 0 } else { 0x80 };
     if index >> 7 & 1 != 0 {
         w.put(&[0xc4, r | 0x61, payload]);

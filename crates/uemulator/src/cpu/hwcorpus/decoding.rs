@@ -118,7 +118,7 @@ const PF_USER_FETCH: u32 = 0x14;
 
 /// `decode_probe.c`: unmapped with any index, scale and displacement, different in every width.
 fn register_value(index: u64) -> u64 {
-    (0x100 + 0x10 * index) << 32 | (0x10 + index) << 24 | 0x340 * (index + 1)
+    (0x100 + 0x10 * index) << 32 | (0x10 + index) << 24 | (0x340 * (index + 1))
 }
 
 fn fold(detail: u64) -> u8 {

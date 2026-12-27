@@ -19,6 +19,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 from hwcorpus import BUILD, HERE, MODE_COMPAT32, MODE_USER64, OUT, REPO
 from opcode_map import HINTS, ONLY_ON_AMD, run_lengths
+from provenance import claim
 from opcode_space import MAP_0F3A, Disassembler
 from sweep import NOT_ON_AMD, mnemonic_of
 
@@ -166,6 +167,8 @@ def mark_of(string, mode, outcome, disassemble):
         return HOST_ONLY  # enqcmd, enqcmds
     if NOT_ON_AMD.fullmatch(name):
         return HOST_ONLY
+    if op[:2] == b"\x0f\x01" and op[2] in (0xC8, 0xC9):
+        return LENGTH_ONLY  # monitor, mwait: an MSR can let ring 3 run them (it did on model 85)
     if p.repeat and op[0] in STRING_OPCODES and outcome in (COMPLETED, BRANCHED):
         return LENGTH_ONLY  # the recorder traps after the first of its iterations
     if op[0] == 0xC4 and op[1] & 0x1F == 2 and op[3] in MASKED_MOVES:
@@ -401,6 +404,8 @@ def main():
                                      f"{provenance()}: delete it first to replace it")
                 compare_hosts(name, sections)
                 continue
+            if not options.check:
+                claim([f"{name}.bin"])
             data = corpus(sections)
             if options.check:
                 with open(data_path(name), "rb") as f:
