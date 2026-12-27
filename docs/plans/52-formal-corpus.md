@@ -1,6 +1,6 @@
 # The hardware corpus as an oracle for a formal model
 
-**Status:** in progress.
+**Status:** implemented for user mode, and what the Lean model does not have yet is listed under "Format, export and the Lean reader". Nothing was measured on an AMD processor.
 
 Plan 37's corpus was built to find emulator bugs. This plan makes it exact and broad enough that a formal model of x86-64 in Lean can be checked against it: for every step a program can take in user mode, what the silicon did, with nothing left to the reader of the Rust code.
 
@@ -503,34 +503,33 @@ Still so:
 
 The recorder relied on a C compiler's order of evaluation for two of its draws; it no longer does, and the pinned hash and the re-recorded `alu` and `crypto` are the same.
 
-**Coverage.** `hack/hwcorpus/coverage.py` asks this host for every encoding `opcode_space.py` enumerates and looks for each in the code the cases reach. A form is an opcode with its mandatory prefix, W, length, broadcast, register or memory operand and, in a group, ModRM.reg. The tables were made on the first processor, before the `undefined`, `undefined_state`, `approx_forms` and `smc` categories came in, and do not count those.
+**Coverage.** `hack/hwcorpus/coverage.py` asks this host for every encoding `opcode_space.py` enumerates and looks for each in the code the cases reach. A form is an opcode with its mandatory prefix, W, length, broadcast, register or memory operand and, in a group, ModRM.reg. The tables were made on the first processor from the finished corpus. The vector forms count with all their cases. The integer forms, tables, footprints and floating-point operations, which are not cases, are not in them, and neither are `segments` and `code16`, whose 16-bit code the survey has no space for.
 
 | space | mode | forms | covered | none | 1 case | 2-9 | 10 or more |
 |---|---|---|---|---|---|---|---|
-| legacy | 64-bit | 11292 | 10420 | 872 | 7088 | 3009 | 323 |
-| legacy | 32-bit | 5945 | 5448 | 497 | 4235 | 1148 | 65 |
-| VEX | 64-bit | 2405 | 2371 | 34 | 1460 | 848 | 63 |
-| VEX | 32-bit | 2403 | 738 | 1665 | 720 | 8 | 10 |
-| EVEX | 64-bit | 6241 | 4905 | 1336 | 3913 | 977 | 15 |
-| EVEX | 32-bit | 6241 | 670 | 5571 | 648 | 12 | 10 |
+| legacy | 64-bit | 11292 | 10441 | 851 | 5554 | 2674 | 2213 |
+| legacy | 32-bit | 5945 | 5452 | 493 | 2514 | 1778 | 1160 |
+| VEX | 64-bit | 2405 | 2383 | 22 | 295 | 470 | 1618 |
+| VEX | 32-bit | 2403 | 2106 | 297 | 279 | 1719 | 108 |
+| EVEX | 64-bit | 6241 | 4949 | 1292 | 953 | 1191 | 2805 |
+| EVEX | 32-bit | 6241 | 3919 | 2322 | 731 | 3123 | 65 |
 
-A case is one input. More than half of the covered forms have one, and that is the honest size of the evidence for them: enough to say that the decoder and the operation are the right ones, not that every flag or corner is. The tables and traces of the other parts are where the depth is.
+A case is one input. In 64-bit legacy code about half of the covered forms have one: enough to say that the decoder and the operation are the right ones, not that every flag or corner is. The integer forms, tables and traces are where the depth is.
 
 Why the rest have none:
 
 | reason | legacy 64-bit | legacy 32-bit | VEX 64-bit | VEX 32-bit | EVEX 64-bit | EVEX 32-bit |
 |---|---|---|---|---|---|---|
 | Intel only | 80 | 87 | 2 | 0 | 1276 | 1276 |
-| another length or operand has a case | 0 | 0 | 0 | 1633 | 0 | 4235 |
-| approximation | 24 | 12 | 32 | 32 | 60 | 60 |
-| control flow | 164 | 89 | 0 | 0 | 0 | 0 |
-| no reason: a gap | 1 | 0 | 0 | 0 | 0 | 0 |
-| not a function of the state | 275 | 140 | 0 | 0 | 0 | 0 |
-| only in programs | 1 | 0 | 0 | 0 | 0 | 0 |
-| state image | 51 | 19 | 0 | 0 | 0 | 0 |
-| vendors differ | 276 | 150 | 0 | 0 | 0 | 0 |
+| another length or operand has a case | 0 | 0 | 0 | 213 | 0 | 935 |
+| approximation | 16 | 12 | 20 | 32 | 16 | 60 |
+| control flow | 163 | 86 | 0 | 0 | 0 | 0 |
+| not a function of the state | 267 | 139 | 0 | 0 | 0 | 0 |
+| only in programs | 1 | 0 | 0 | 52 | 0 | 51 |
+| state image | 49 | 19 | 0 | 0 | 0 | 0 |
+| vendors differ | 275 | 150 | 0 | 0 | 0 | 0 |
 
-"Intel only" is AVX512-FP16, AMX and the rest of what a Zen 5 has not. "Not a function of the state" is `rdtsc` and `cpuid`, but also what depends on the recorder's kernel. "Control flow" is counted by its prefixes: the plain jumps, calls and returns are in `flow` and `system`. The gap is `cvttps2pi` from memory: it is dropped when it faults, because Intel's processors enter MMX state before the #XM.
+"Intel only" is AVX512-FP16, AMX and the rest of what a Zen 5 has not. "Not a function of the state" is `rdtsc` and `cpuid`, but also what depends on the recorder's kernel. "Control flow" is counted by its prefixes: the plain jumps, calls and returns are in `flow` and `system`.
 
 The survey itself leaves out `syscall`, `sysenter`, the hypercalls, the 67 and segment prefixes, repeated or misordered prefixes, REX beside VEX, C5 in place of C4, and AMD's own instructions, which this host lacks (SSE4a, `clzero`, `monitorx`, `rdpru`).
 

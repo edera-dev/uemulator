@@ -27,6 +27,9 @@ import sweep
 import vector
 
 PROGRAMS = ("programs", "compiled64", "compiled32")
+# Their code starts in a segment of the case's own, much of it 16-bit, which the survey has no
+# space for and the case's mode does not say.
+OWN_SEGMENTS = ("code16", "segments")
 FLAG_NAMES = [("CF", CF), ("PF", PF), ("AF", AF), ("ZF", ZF), ("SF", SF), ("OF", OF)]
 MODE_NAMES = {MODE_USER64: "64-bit", MODE_COMPAT32: "32-bit"}
 MAX_INSN_BYTES = 15
@@ -281,7 +284,7 @@ def corpus_forms():
                 covered = forms[mode][form_of(code, mode)]
                 covered.categories[category] += cases
                 covered.compared |= sum(flag for _flag_name, flag in FLAG_NAMES)
-        if not is_corpus(data):
+        if not is_corpus(data) or category in OWN_SEGMENTS:
             continue
         seen_programs = set()
         for r in read_corpus(data)[1]:
