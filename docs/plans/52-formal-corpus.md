@@ -191,6 +191,33 @@ The file lists 654 outcomes beyond sequential consistency with whole accesses (4
 
 Left out: code whose result rests on an undefined flag (one patch of `hidden_patched` made a `rol` by 20, whose OF is undefined, and got another byte); a string instruction that overwrites itself while it runs, whose outcome depends on when the processor fetches it again; stores through an alias without a serializing instruction, for the same reason; cross-modifying code, whose protocol `smp_tests.rs` checks on the emulator; persistence (what clwb and sfence are for), which no program can observe; memory types other than write-back.
 
+### Random sequences
+
+`cpu/hwcorpus/sequences.rs`, category `sequences`: 2,636 cases, 1.94 MB, about 13 s of CPU on both engines; and `sequences_x87`, 35 cases more. 1,500 are random programs of up to 396 instructions (100 on average; 5 to 200 before the calls and loops around them), 1,114 mnemonics among them. The rest are short cases for what hunting with such programs found. A case of one instruction says nothing about how instructions work together: flags kept for later or dropped as dead, the JIT's register and vector register caches, merges into part of a register, constant folding, linked blocks, and the state at a fault in the middle of a block. `jit/diff_fuzz.rs` compares the JIT with the interpreter; here the hardware is the oracle for both, so a mistake the two share shows too.
+
+A program mixes integer, SSE, AVX, AVX-512, mask, MMX, x87, BMI and string instructions with loads and stores of all sizes inside a small window, branches in both directions (backward ones are counted), calls and returns, jump tables, `ldmxcsr`, `fldcw`, `cld`, `std`, `vzeroupper`, and faults on purpose: unmapped and page-crossing accesses, non-canonical addresses, `ud2`, #DE, unmasked #XM and #MF. It runs in 64-bit code at CPL 3 (and, in the emulator, CPL 0) or in 32-bit code. Ten profiles weigh this differently: `mixed`, `flags`, `aliasing`, `vectors`, `compiled` (what compilers emit and the JIT lowers itself), `widths`, `x87`, `hot` (loops that run often enough for linked blocks and regions), `calls`, `constants`.
+
+The instructions are not a list: `sequences_forms.py` asks the host about every encoding of `opcode_space.py` (which registers a field takes, how much memory it uses, which flags it changes), 10,137 forms in 64-bit code and 8,653 in 32-bit code.
+
+    python3 hack/hwcorpus/gen.py sequences                                   the committed file again
+    python3 hack/hwcorpus/sequences.py hunt --count 100000 --seed 7 [--profile x87] [--mode 32]
+    python3 hack/hwcorpus/sequences.py minimise x87:64:5913176099be8166      the shortest that still differs
+    python3 hack/hwcorpus/sequences.py show x87:64:5913176099be8166          its instructions
+
+A program is its name, `PROFILE:MODE:SEED`, which stays the same program only until the generator changes. `gen.py` makes 30,000 programs (`POOL`) and keeps the 1,500 (`SELECTED`) that add most instructions, operand shapes and pairs of neighbours for their bytes; both numbers can be raised. The format is HWC1. `minimise` takes out instructions and shortens what is left, records each attempt on the host, and keeps it while the emulator still differs in the same way.
+
+**What is not compared.** `sequences_program.py` follows the undefined flags and x87 condition codes along every path of a program. An instruction that would read one is not generated, and those undefined where the program stopped are left out of the comparison. The x87 transcendental and the approximation instructions are not in the pool, because their last bits are the processor's. Programs that end in one of these are dropped, with the reason counted:
+
+- a page fault under an EVEX or `vmaskmov` mask: CR2 may be the last byte of an access that crosses pages, not the first that is missing;
+- a page fault in an MMX store and #XM in an MMX conversion: the recording host has already put the x87 unit in MMX state;
+- a page fault in an x87 store: of the 10 bytes of `fbstp` across a page's end it has written some;
+- `fcomi` and its kind with an unmasked exception, which set EFLAGS on this processor; the manuals describe only the masked case;
+- #UD the generator did not put there, page faults above 4 GiB, accesses around the end of a 4 GiB segment, and in ring 0 page faults where the emulator's test machine has memory.
+
+1,584,551 sequences were replayed on both engines while this was written, most of them to find the bugs below, on emulators that had only some fixed. With everything fixed, 109,225 fresh ones gave no difference.
+
+Two processors recorded ("Which processor" below). `sequences.bin` is from `intel-6-85-7`, which runs SHA, GFNI, VAES, VPCLMULQDQ, VBMI, VBMI2, IFMA, BITALG and VPOPCNTDQ. `sequences_x87.bin` is from `intel-6-85-7-number2`, which does not. Of the sequences replayed 191,608 ran on the second of these and the last 129,058, without a difference, on `intel-6-167-1`; the rest on the first. The pool is what a host can run, so `gen.py sequences` makes another file on another processor, and `write_corpus` refuses to put it in place of this one. On the first processor it wrote the same bytes each time. Neither has AVX-VNNI, BF16, `movdiri`, `movdir64b`, `serialize` or FP16, which no program here uses. Also left out: system instructions, segment registers, self-modifying code, atomicity, and time.
+
 ### Undefined, vendor-specific and host-only behaviour
 
 All of this part comes from one Intel processor, family 6 model 207 ("Which processor" below). Nothing here was measured on an AMD processor. What the manuals say is written down from memory, in `undefined_table.py`, which marks the rows it is not sure of.
@@ -404,3 +431,17 @@ From the decoding part (`cpu/hwcorpus/decoding.rs`):
 - In 64-bit code an ES, CS, SS or DS prefix after an FS or GS one cancelled it. The four are ignored there.
 - An opmask register above k7 in ModRM.reg (VEX.R, EVEX.R and R') or in vvvv ran as another register, and so did EVEX.R' with a general register. All are #UD.
 - `blsr`'s group with an undefined digit, groups 4, 5, 6 and 7, `rstorssp`, `clrssbsy`, `wrss` and the undefined x87 memory forms looked at the operand's segment or memory before the #UD.
+
+From the random sequences (`cpu/hwcorpus/sequences.rs`), in the interpreter and the JIT alike:
+
+- `enter` did not check that a push at the new stack pointer would work. It page-faults there, and has changed no register.
+- `enter` with a 66 prefix in 64-bit code replaced all of RBP. It writes BP only.
+- MMX instructions, `emms` included, ran with an unmasked x87 exception pending. They raise #MF; `cvtpi2ps` and `cvtpi2pd` from memory do not.
+- Fault suppression under an EVEX mask: a memory element beyond the vector's length kept a broadcast's fault alive, scalar operations with mask bit 0 clear read memory, and `vpmaddwd`, `vpmaddubsw`, `vpermilps` and `vpermilpd` with a variable control, and the block broadcasts suppressed the wrong elements.
+- `vmaskmovps`, `vmaskmovpd` and `vpmaskmov` stores that fault had stored the elements before the fault.
+- `vextract*`, `vpmov*` and byte- and word-element stores across a missing page reported the wrong CR2.
+- A 256-bit load was two of 16 bytes: an unmasked exception in the lower half came before a page fault in the upper, and `vmovddup` did not read the quadword it drops.
+- `dppd` whose immediate selects only the lanes it does not have raised no exceptions from its sum.
+- An x87 instruction stopped by an unmasked #IA, #D or #Z reported the rounding (PE, UE, OE, C1) of the result it did not compute.
+- `fscale` with an unmasked overflow or underflow too large to bring back into range by moving the exponent followed the rounding mode. It gives infinity or zero in every one.
+- `fld st(i)`, `fxtract`, `fptan` and `fsincos` of an empty register with a full stack said overflow (C1 set) where hardware says underflow.
