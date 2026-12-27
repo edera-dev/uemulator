@@ -1,6 +1,6 @@
 # The JIT in a VM, with guest addresses translated by the host's MMU
 
-**Status:** built for all six platforms, tried only on KVM nested in an emulator (see "What has not been checked"). This is workstream E of `49-jit-one-to-one.md` built for real: a prototype on an M5 Max (never merged) ran gzip-compress 1.32 to 1.37x and mem-read 1.47x faster, and shell-text and fork+exec no faster. It takes the place of phase 2 of `47-host-mmu.md` (signals and an `mmap` arena).
+**Status:** built for all six platforms, run only on KVM: on x86_64 in CI, on arm64 nested in an emulator (see "What has not been checked"). This is workstream E of `49-jit-one-to-one.md` built for real: a prototype on an M5 Max (never merged) ran gzip-compress 1.32 to 1.37x and mem-read 1.47x faster, and shell-text and fork+exec no faster. It takes the place of phase 2 of `47-host-mmu.md` (signals and an `mmap` arena).
 
 A guest load or store in generated code is one host load or store at the guest's own linear address. The translation is a real page table that this library fills. A user process cannot own page tables, so the generated code runs inside a small VM (KVM, Hypervisor.framework or Windows Hypervisor Platform) at its kernel privilege level. **The VM runs only generated code.** It has no devices, no interrupts and no guest operating system of its own; everything else (helpers, the interpreter, devices, the kernel's code) stays where it was, in the host process.
 
@@ -108,7 +108,7 @@ A thread can have one vCPU, so with `--smp timeshare` only the first emulated vC
 
 ## What has not been checked
 
-- **Real hardware.** Results so far come from `hack/host-mmu/kvm-rig.sh`, KVM inside QEMU's emulation. It does not show a missing TLB flush on arm64, a missing instruction cache flush or a wrong memory type.
+- **arm64 hardware.** GitHub's arm64 runners have no KVM, so results come from `hack/host-mmu/kvm-rig.sh`, KVM inside QEMU's emulation. It does not show a missing TLB flush, a missing instruction cache flush or a wrong memory type.
 - **macOS and Windows.** Both backends compile and their platform-independent parts are tested, but neither has created a VM. On a Mac run `cargo test --release -p uemulator --lib host_mmu::hvf::memory` first: it checks what would be mapped without making a VM.
 - **Speed.** The thresholds of `policy.rs` and the exits of a run are estimates. The figures at the top are the prototype's.
 - **A real kernel, AVX-512 and hosts with 16 KiB pages** in the VM, and on arm64 much of the flags and arithmetic corpus, which takes too long in the rig.

@@ -185,7 +185,8 @@ jobs:
         # the soft TLB again.
         UEMULATOR_TEST_HOST_MMU: "on"
         UEMULATOR_TEST_REQUIRE_HOST_MMU: "1"
-      run: cargo nextest run --release -p uemulator --lib -E '${{ matrix.filter }}'
+      # Few places run these, so one failure should not keep the others from being seen.
+      run: cargo nextest run --no-fail-fast --release -p uemulator --lib -E '${{ matrix.filter }}'
 
   check-hosts:
     # Nothing else here compiles the backends of the other platforms. Type checks only: they need

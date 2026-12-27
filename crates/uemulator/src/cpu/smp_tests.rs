@@ -2124,6 +2124,14 @@ fn threaded_vcpus_record_and_reuse_a_persistent_cache_while_code_is_rewritten() 
             1 + STALE_WORKERS,
             true,
             move |cpu| {
+                // Blocks of the direct tier are not kept, whatever the other tests run on.
+                #[cfg(host_mmu)]
+                {
+                    cpu.host_mmu_policy = crate::jit::host_mmu::Policy::new(
+                        crate::HostMmuMode::Off,
+                        Default::default(),
+                    );
+                }
                 place(cpu, STALE_SITE + 3, &STALE_SITE_CODE);
                 place(cpu, STALE_WORKER_CODE, &STALE_WORKER);
                 if let Some(jit) = &cpu.jit {
