@@ -570,8 +570,12 @@ impl Cpu {
             let linear = self.stack_linear(sp, size, true)?;
             self.write_stack(linear, size, frame_pointer)?;
         }
+        // As in 64-bit mode: a fault if a push at the new stack pointer would.
+        let top = sp.wrapping_sub(i.imm as u64 & WORD_MASK) & stack_mask;
+        let linear = self.stack_linear(top, size, true)?;
+        self.check_stack_store(linear, size)?;
         self.write_gpr(GPR_RBP as u8, size, true, frame_pointer);
-        self.set_stack_pointer(sp.wrapping_sub(i.imm as u64 & WORD_MASK) & stack_mask);
+        self.set_stack_pointer(top);
         Ok(())
     }
 

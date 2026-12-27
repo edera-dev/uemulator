@@ -2008,7 +2008,8 @@ impl Cpu {
             }
             // enter: the nesting level is taken modulo 32. Registers are committed only after the
             // last push, so a fault leaves RSP and RBP as they were (the pushes already made
-            // stay in memory, as on hardware).
+            // stay in memory, as on hardware). It faults too if a push at the new RSP would (SDM
+            // vol. 2, ENTER), though it writes nothing there.
             0xc8 => {
                 let size = stack_operand_size(i);
                 let width = size as u64;
@@ -2028,8 +2029,10 @@ impl Cpu {
                     sp = sp.wrapping_sub(width);
                     self.write_stack(sp, size, frame_pointer)?;
                 }
-                self.gpr[GPR_RBP] = frame_pointer;
-                self.gpr[GPR_RSP] = sp.wrapping_sub(i.imm as u64);
+                let top = sp.wrapping_sub(i.imm as u64);
+                self.check_stack_store(top, size)?;
+                self.write_gpr(GPR_RBP as u8, size, true, frame_pointer);
+                self.gpr[GPR_RSP] = top;
             }
             // leave: GPR_RSP is only committed after the load of GPR_RBP succeeded. With a 66
             // prefix it pops a word into BP and leaves the rest of RBP alone.
