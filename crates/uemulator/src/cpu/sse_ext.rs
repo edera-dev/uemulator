@@ -915,6 +915,9 @@ impl Cpu {
             return Err(Exception::general_protection(0));
         }
         let destination = self.segment_access(SEG_ES, offset, BYTES as u8, true)?;
+        // ES is checked; the stores below are not part of the source operand, whose segment
+        // `pending_operand` still names.
+        self.pending_operand.set(None);
         // The SDM makes the 64-byte store a single write, and no host has a 64-byte atomic
         // store for ordinary memory (aarch64's ST64B is for device memory and optional, wasm32
         // stops at 8 bytes). With the other vCPUs stopped, they see none of it or all of it.

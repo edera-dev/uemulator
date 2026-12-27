@@ -1915,14 +1915,15 @@ impl Cpu {
     /// the page the tag covers: the tag only describes one page, and the next page may map
     /// anywhere, so a straddling access translates and reads each page separately.
     fn mem_read(&mut self, linear: u64, size: u8, supervisor: bool) -> ExecResult<u64> {
+        // The CPU's own accesses (descriptor tables) are not part of the instruction's operand.
+        if self.checks_segment && !supervisor {
+            self.check_within_segment(linear, size as u64, false)?;
+        }
         if self.debug.watch_accesses {
             if !supervisor {
                 self.check_alignment(linear, size as u64)?;
             }
             self.watch_access(linear, size as u64, false);
-        }
-        if self.checks_segment {
-            self.check_within_segment(linear, size as u64, false)?;
         }
         let user = self.cpl == USER_CPL && !supervisor;
         let entry = &self.tlb[tlb_data_index(tlb_slot(linear, user))];
@@ -1965,14 +1966,14 @@ impl Cpu {
     /// Store counterpart of `mem_read`. A straddling store translates both pages before
     /// writing either, so a fault on the second page leaves memory untouched.
     fn mem_write(&mut self, linear: u64, size: u8, val: u64, supervisor: bool) -> ExecResult<()> {
+        if self.checks_segment && !supervisor {
+            self.check_within_segment(linear, size as u64, true)?;
+        }
         if self.debug.watch_accesses {
             if !supervisor {
                 self.check_alignment(linear, size as u64)?;
             }
             self.watch_access(linear, size as u64, true);
-        }
-        if self.checks_segment {
-            self.check_within_segment(linear, size as u64, true)?;
         }
         let user = self.cpl == USER_CPL && !supervisor;
         let entry = &self.tlb[tlb_data_index(tlb_slot(linear, user))];
