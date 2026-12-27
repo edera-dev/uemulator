@@ -25,6 +25,7 @@ import categories_undefined
 import categories_undefined_state
 import categories_user
 import code16
+import compiled
 import opcode_map
 import programs
 import segment_state
@@ -47,6 +48,7 @@ GROUPED = {
     **categories_undefined.CATEGORIES,
     **categories_undefined_state.CATEGORIES,
     **categories_user.CATEGORIES,
+    **compiled.CATEGORIES,
     **smc_categories.CATEGORIES,
     **sweep.CATEGORIES,
     **trace_cases.CATEGORIES,

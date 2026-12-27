@@ -569,6 +569,8 @@
   "bits.bin": "intel-6-207-2",
   "bmi.bin": "intel-6-207-2",
   "code16.bin": "intel-6-207-2",
+  "compiled32.bin": "intel-6-85-7",
+  "compiled64.bin": "intel-6-85-7",
   "crypto.bin": "intel-6-207-2",
   "decode_forms.bin": "intel-6-207-2",
   "decode_random.bin": "intel-6-207-2",
