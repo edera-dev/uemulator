@@ -333,8 +333,21 @@ impl Cpu {
     /// Merges what one instruction raised into FSW: the exception flags and SF (sticky), C1, and
     /// ES and B when any of them is unmasked.
     fn x87_finish(&mut self, env: &Env) {
-        self.fsw |= env.flags;
-        if let Some(condition_1) = env.condition_1 {
+        const POST_COMPUTATION: u16 =
+            soft::EXCEPTION_OVERFLOW | soft::EXCEPTION_UNDERFLOW | soft::EXCEPTION_PRECISION;
+        // An unmasked IE, DE or ZE comes before the computation (SDM vol. 1, 8.7): there is no
+        // rounding to report, only a stack fault's direction.
+        let (flags, condition_1) = if env.proceeds() {
+            (env.flags, env.condition_1)
+        } else {
+            let stack_fault = env.flags & soft::EXCEPTION_STACK_FAULT != 0;
+            (
+                env.flags & !POST_COMPUTATION,
+                env.condition_1.map(|set| set && stack_fault),
+            )
+        };
+        self.fsw |= flags;
+        if let Some(condition_1) = condition_1 {
             self.fsw = (self.fsw & !FSW_C1) | (condition_1 as u16 * FSW_C1);
         }
         if env.unmasked() != 0 {
@@ -503,6 +516,10 @@ impl Cpu {
             Some(value) if !overflows => operation(env, value),
             _ => Some((Extended::INDEFINITE, Extended::INDEFINITE)),
         };
+        if operand.is_none() {
+            // As for fld st(i): the underflow is what is reported.
+            env.condition_1 = Some(false);
+        }
         if let Some((replacement, pushed)) = results
             && env.proceeds()
         {
@@ -755,10 +772,14 @@ impl Cpu {
                 }
             }
             0xd9 => match i.modrm {
-                // fld st(i): the source is read before the push moves TOP
+                // fld st(i): the source is read before the push moves TOP. When it is empty and the
+                // push overflows too, hardware reports the underflow (C1 clear).
                 0xc0..=0xc7 => {
                     let source = self.st_operand(env, sti);
                     self.x87_load(env, |_| source.unwrap_or(Extended::INDEFINITE));
+                    if source.is_none() {
+                        env.condition_1 = Some(false);
+                    }
                 }
                 // fxch (by group: its aliases have another ModRM): an empty side is read as the
                 // indefinite (the masked response)

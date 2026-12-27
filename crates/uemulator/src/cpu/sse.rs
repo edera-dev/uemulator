@@ -1173,7 +1173,8 @@ impl Cpu {
     }
 
     /// The MMX instructions (see `mmx_form`). Gating: CR0.EM is #UD and CR0.TS is #NM; CR4.OSFXSR
-    /// only matters for the forms that also touch an xmm register. Any of them except emms puts
+    /// only matters for the forms that also touch an xmm register. An unmasked x87 exception that
+    /// is pending is #MF, as for a waiting x87 instruction. Any of them except emms puts
     /// the x87 stack in MMX state (TOP = 0, every tag valid; emms clears TOP too, but tags all
     /// empty) and a write to mmN also fills the register's sign/exponent field with ones. Memory
     /// operands are read before any state changes, so a fault leaves the machine as it was.

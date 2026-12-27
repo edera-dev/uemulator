@@ -55,6 +55,9 @@ mod programs;
 mod programs32;
 mod segment_state;
 mod segments;
+mod sequences;
+mod sequences_hunt;
+mod sequences_x87;
 mod shifts;
 mod smc;
 mod sse_fp;
@@ -141,6 +144,8 @@ pub(crate) static CORPORA: &[&Corpus] = &[
     &programs::CORPUS,
     &programs32::CORPUS,
     &segments::CORPUS,
+    &sequences::CORPUS,
+    &sequences_x87::CORPUS,
     &shifts::CORPUS,
     &smc::CORPUS,
     &sse_fp::CORPUS,
@@ -249,6 +254,33 @@ struct Region {
     /// The bytes that differ from the initial contents, as (offset, bytes); `None` when the
     /// recorder found too many to keep.
     runs: Option<Vec<(usize, &'static [u8])>>,
+}
+
+impl Region {
+    /// Whether memory is as recorded, without copying it. Says no when there are no runs.
+    fn matches(&self, h: &Harness, state: &State, blob: &[u8]) -> bool {
+        static ZEROS: [u8; (STACK_MAP_END - STACK_MAP) as usize] =
+            [0; (STACK_MAP_END - STACK_MAP) as usize];
+        let Some(runs) = &self.runs else {
+            return false;
+        };
+        let start = self.base as usize;
+        let actual = &h.cpu.ram[start..start + self.len];
+        let initial = match self.base {
+            SCRATCH => &state.scratch[..],
+            CODE_BASE => blob,
+            _ => &ZEROS[..self.len],
+        };
+        let mut at = 0;
+        for &(offset, bytes) in runs {
+            let end = offset + bytes.len();
+            if actual[at..offset] != initial[at..offset] || &actual[offset..end] != bytes {
+                return false;
+            }
+            at = end;
+        }
+        actual[at..] == initial[at..self.len]
+    }
 }
 
 struct Reader {
@@ -883,11 +915,22 @@ impl Corpus {
     /// is not available on this host.
     fn replay(parsed: &Parsed, case: &Case, state: &State, engine: Engine) -> Option<Vec<String>> {
         let mut h = Self::harness(parsed, case, state, engine)?;
+        Some(Self::run_and_compare(parsed, case, state, &mut h))
+    }
+
+    /// Runs `h`, which is in `case`'s initial state, and describes how it differs from the hardware
+    /// at the end.
+    fn run_and_compare(
+        parsed: &Parsed,
+        case: &Case,
+        state: &State,
+        h: &mut Harness,
+    ) -> Vec<String> {
         let mut stop = h.run(INSTRUCTION_LIMIT);
         // In ring 3 the hlt that ends a case is a #GP; the recorder reports it as the end too.
         if state.mode.is_some()
             && matches!(stop, Stop::Fault { vector, .. } if vector == VECTOR_GENERAL_PROTECTION)
-            && h.cpu.ram.get(linear_rip(&h)..linear_rip(&h) + 1) == Some(&[HLT])
+            && h.cpu.ram.get(linear_rip(h)..linear_rip(h) + 1) == Some(&[HLT])
         {
             h.cpu.rip += 1;
             stop = Stop::Halted;
@@ -932,7 +975,7 @@ impl Corpus {
             differences.push(format!("cr2: hardware {cr2:#x}, emulator {:#x}", h.cpu.cr2));
         }
         if let Some(segments) = &expected.segments {
-            segments.compare(&h, &mut differences);
+            segments.compare(h, &mut differences);
         }
         for (i, name) in GPR_NAMES.iter().enumerate() {
             let want = expected.gpr[i].unwrap_or(state.gpr[i]);
@@ -963,7 +1006,7 @@ impl Corpus {
             ftw: 0,
             st: [[0; 10]; X87_REGISTERS],
         });
-        let mut x87 = x87_of(&h);
+        let mut x87 = x87_of(h);
         // C0-C3 the generator says are undefined after the last x87 instruction.
         let fsw_ignored = (case.flags_mask >> FSW_IGNORE_SHIFT) as u16;
         if (x87.fsw ^ want_x87.fsw) & !fsw_ignored == 0 {
@@ -1000,7 +1043,7 @@ impl Corpus {
         }
         for register in 0..32 {
             let want = expected.zmm[register].unwrap_or(state.zmm[register]);
-            let have = zmm_of(&h, register);
+            let have = zmm_of(h, register);
             if have != want {
                 differences.push(format!(
                     "zmm{register} (bytes little-endian): hardware {}, emulator {}",
@@ -1016,6 +1059,9 @@ impl Corpus {
             }
         }
         for region in &expected.regions {
+            if region.matches(h, state, parsed.blobs[case.blob]) {
+                continue;
+            }
             let actual = h.read(region.base, region.len);
             // The hash is only for what has no runs: it takes much longer than the comparison.
             if region.runs.is_none() && fnv(&actual) == region.hash {
@@ -1064,7 +1110,7 @@ impl Corpus {
                 )),
             }
         }
-        Some(differences)
+        differences
     }
 }
 
