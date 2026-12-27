@@ -431,8 +431,11 @@ fn writes(insn: &Insn) -> Option<u16> {
         0x17e if insn.rep != REPE => Some(rm),
         0x314..=0x317 => Some(rm),
         0x110..=0x117 | 0x128..=0x12b | 0x12e | 0x12f | 0x16e => Some(0),
-        // ldmxcsr, stmxcsr and the fences
+        // rdfsbase and rdgsbase. Else ldmxcsr, stmxcsr, the fences and the like
+        0x1ae if insn.rep == REPE && insn.reg & 7 < 2 => Some(rm),
         0x1ae => Some(0),
+        // swapgs exchanges two bases, the others write RFLAGS.AC
+        0x101 if matches!(insn.modrm, MODRM_SWAPGS | MODRM_CLAC | MODRM_STAC) => Some(0),
         // pushfq, popfq, clc, stc, cmc
         0x9c | 0x9d => Some(1 << RSP),
         0xf5 | 0xf8 | 0xf9 => Some(0),
@@ -445,8 +448,12 @@ fn writes(insn: &Insn) -> Option<u16> {
         } else {
             reg
         }),
-        // pinsrb, insertps and pinsrd, vinserti128, pclmulqdq, sha1rnds4, aeskeygenassist, kmov to a mask
-        0x320 | 0x321 | 0x322 | 0x338 | 0x318 | 0x344 | 0x3cc | 0x3df | 0x192 => Some(0),
+        // pinsrb, insertps and pinsrd, vinserti128, vextractf128 and vextracti128, vcvtps2ph,
+        // pclmulqdq, sha1rnds4, aeskeygenassist: to a vector register or memory
+        0x320 | 0x321 | 0x322 | 0x338 | 0x318 | 0x319 | 0x339 | 0x31d => Some(0),
+        0x344 | 0x3cc | 0x3df => Some(0),
+        // kmov to a mask. Without the prefix it is setb.
+        0x192 if insn.vex => Some(0),
         // The string instructions
         0xa4..=0xaf => Some(1 << RAX | 1 << RCX | 1 << RSI | 1 << RDI),
         0x152 | 0x153 => Some(0),
@@ -1119,4 +1126,108 @@ fn ends_flow(insn: &Insn) -> bool {
     matches!(insn.op, 0xe9 | 0xeb | 0xc3 | 0xcc)
         || insn.op == 0x10b
         || insn.op == 0xff && matches!(insn.reg & 7, 4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jit::arch;
+
+    const PROLOGUE: u64 = 0x7000_0000_0000;
+    const RIP: u64 = 0x40_0000;
+    /// mov rax, [rdi]; mov rcx, [rdi+8]; hlt
+    const TWO_LOADS: &[u8] = &[0x48, 0x8b, 0x07, 0x48, 0x8b, 0x4f, 0x08, 0xf4];
+
+    /// Checks `code`'s direct block after `damage` changed it.
+    fn check_damaged(code: &[u8], damage: impl FnOnce(&mut CompiledBlock)) -> usize {
+        let prologue = arch::direct_prologue(PROLOGUE);
+        let addrs = arch::direct_addrs(&prologue, true);
+        let addr = PROLOGUE + prologue.code.len().next_multiple_of(16) as u64;
+        let (mut insns, mut rips, mut at) = (Vec::new(), Vec::new(), 0);
+        while at < code.len() {
+            let insn = decode(&code[at..]).unwrap();
+            rips.push(RIP + at as u64);
+            at += insn.len as usize;
+            insns.push(insn);
+        }
+        let mut compiled = arch::compile_block(
+            addr,
+            &addrs,
+            &insns,
+            &rips,
+            RIP + at as u64,
+            false,
+            false,
+            false,
+            false,
+            &|_| None,
+            &mut Default::default(),
+        );
+        damage(&mut compiled);
+        check(&Block {
+            addr,
+            compiled: &compiled,
+            insns: &insns,
+            addrs: &addrs,
+        })
+    }
+
+    fn replace_first(compiled: &mut CompiledBlock, old: &[u8], new: &[u8]) {
+        assert_eq!(old.len(), new.len());
+        let mut windows = compiled.code.windows(old.len());
+        let at = windows.position(|window| window == old).unwrap();
+        compiled.code[at..][..new.len()].copy_from_slice(new);
+    }
+
+    const JS: &[u8] = &[0x0f, 0x88];
+    const JNS: &[u8] = &[0x0f, 0x89];
+
+    #[test]
+    fn one_check_covers_both_loads_through_a_register() {
+        let accesses = check_damaged(TWO_LOADS, |compiled| {
+            let checks = compiled.code.windows(2).filter(|window| *window == JS);
+            assert_eq!(checks.count(), 1);
+            assert_eq!(compiled.fault_sites.len(), 2);
+        });
+        assert_eq!(accesses, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "an unproven access")]
+    fn an_address_with_bit_63_set_is_refused() {
+        check_damaged(TWO_LOADS, |compiled| replace_first(compiled, JS, JNS));
+    }
+
+    #[test]
+    #[should_panic(expected = "direct block")]
+    fn an_access_without_a_fault_site_is_refused() {
+        check_damaged(TWO_LOADS, |compiled| {
+            compiled.fault_sites.pop();
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "direct block")]
+    fn a_fault_site_that_misses_its_first_byte_is_refused() {
+        check_damaged(TWO_LOADS, |compiled| compiled.fault_sites[0].start += 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "direct block")]
+    fn a_pointer_of_the_vm_in_a_second_argument_is_refused() {
+        // mov rsi, rdx; mov rsi, rbx: the slow path's address, and `Cpu` in its place.
+        let (address, cpu) = (&[0x48, 0x89, 0xd6], &[0x48, 0x89, 0xde]);
+        check_damaged(TWO_LOADS, |compiled| replace_first(compiled, address, cpu));
+    }
+
+    #[test]
+    #[should_panic(expected = "an unproven access")]
+    fn a_check_of_another_register_is_refused() {
+        // mov rax, [rdi]; mov rcx, [rsi]; hlt
+        let code = &[0x48, 0x8b, 0x07, 0x48, 0x8b, 0x0e, 0xf4];
+        check_damaged(code, |compiled| {
+            let second = compiled.code.windows(2).rposition(|window| window == JS);
+            compiled.code[second.unwrap() + 1] = JNS[1];
+        });
+    }
 }
