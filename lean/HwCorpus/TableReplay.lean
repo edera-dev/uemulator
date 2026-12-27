@@ -27,6 +27,8 @@ def tableState (t : Table) : State ProcessMemory :=
     rip := BitVec.ofNat 64 codeBase
     flags := { cf := none, pf := none, af := none, zf := none, sf := none, of := none, df := false }
     mxcsr := 0x1f80
+    opmask := Vector.replicate 8 0
+    x87 := freshX87 0x37f
     mode := match t.mode with | .long64 => .long64 | .compat32 => .compat32
     mem := { scratch := .empty, code := .empty } }
 
@@ -45,7 +47,7 @@ def placeInput (s : State ProcessMemory) (place : Place) (value : Nat) (bytes : 
   | .memory output offset =>
     let a := BitVec.ofNat 64 ((if output then outputBuffer else inputBuffer) + offset)
     return { s with mem := writeVector s.mem a (BitVec.ofNat 512 value) bytes }
-  | .mask _ => throw "opmasks"
+  | .mask n => return { s with opmask := s.opmask.set! n (BitVec.ofNat 64 value) }
   | .stack _ | .fcw | .fsw => throw "x87"
   | .fault => throw "an input that is a fault"
 
@@ -72,7 +74,7 @@ def readOutput (s : State ProcessMemory) (fault : Nat) (place : Place) (bytes : 
     let a := BitVec.ofNat 64 ((if output then outputBuffer else inputBuffer) + offset)
     return ((readVector s.mem a bytes).toNat, 0)
   | .fault => return (fault, 0)
-  | .mask _ => throw "opmasks"
+  | .mask n => return ((s.opmask[n]!).toNat, 0)
   | .stack _ | .fcw | .fsw => throw "x87"
 
 /-- What came of a run of executions. -/

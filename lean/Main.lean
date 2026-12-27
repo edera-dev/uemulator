@@ -203,7 +203,7 @@ def spread (total count : Nat) : Array Nat :=
 def leftForFull : String := "left for --full"
 
 /-- Executions in one block that a quick run still takes. -/
-def quickBlock : Nat := 0x20000
+def quickBlock : Nat := 0x5000
 
 /-- The model on one table: tasks of a part of it each. -/
 def replayTable (t : Table) (data : ByteArray) (o : Options) : Task (Table × TableOutcome) :=

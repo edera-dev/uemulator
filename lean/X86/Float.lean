@@ -394,6 +394,150 @@ def roundToPlaces (c : Control) (mode : Rounding) (quietly : Bool) (places : Nat
       { value, exceptions := flagIf (lost && !quietly) inexact }
     | _ => { value := a }
 
+/-- vreduceps: what `roundToPlaces` takes away. -/
+def reduce (c : Control) (mode : Rounding) (quietly : Bool) (places : Nat) (a : BitVec f.width) :
+    Outcome f.width :=
+  let a := operand f c a
+  match propagate f [a] with
+  | some r => r
+  | none =>
+    match valueOf f a with
+    | .finite negative m e =>
+      let (n, _) := roundToInteger mode negative m (-places - e)
+      let (rest, exponent) := exactSum negative m e (!negative) n (-places)
+      let r := roundInt f { c with rounding := mode } (mode = .down) rest exponent
+      -- the difference is seldom inexact, and nothing else is reported of it
+      { r with exceptions := if quietly then 0 else r.exceptions &&& inexact }
+    | _ => { value := zero f false }
+
+/-- vgetexpps: the exponent as a number of the format. -/
+def exponentOf (c : Control) (a : BitVec f.width) : Outcome f.width :=
+  let a := operand f c a
+  match propagate f [a] with
+  | some r => r
+  | none =>
+    match valueOf f a with
+    | .finite _ m e =>
+      if m = 0 then { value := infinite f true }
+      else withDenormals f [a] (roundInt f c false (e + m.log2) 0)
+    | _ => { value := infinite f false }
+
+/-- vgetmantps: the significand, scaled into the interval of bits 1:0, with the sign of bits 3:2. -/
+def significandOf (c : Control) (imm : Nat) (a : BitVec f.width) : Outcome f.width :=
+  let a := operand f c a
+  match propagate f [a] with
+  | some r => r
+  | none =>
+    let negative := isNegative f a && !imm.testBit 2
+    -- a zero is taken before the invalid sign, an infinity after it
+    let refused := isNegative f a && imm.testBit 3
+    match valueOf f a with
+    | .finite _ m e =>
+      if m = 0 then { value := (round f c negative 1 0).value }
+      else if refused then invalidResult f
+      else
+        let top := m.log2
+        let halved := match imm % 4 with
+          | 0 => false
+          | 1 => (e + top) % 2 = 1
+          | 2 => true
+          | _ => 2 * m ≥ 3 * 2 ^ top
+        withDenormals f [a] (round f c negative m (-top - if halved then 1 else 0))
+    | _ => if refused then invalidResult f else { value := (round f c negative 1 0).value }
+
+/-- vscalefps: `a * 2^floor(b)`. -/
+def scale (c : Control) (a b : BitVec f.width) : Outcome f.width :=
+  let a := operand f c a
+  let b := operand f c b
+  let signalling := flagIf (isSignalling f a || isSignalling f b) invalid
+  match valueOf f a, valueOf f b with
+  | .nan true, .infinite negative => { value := if negative then zero f false else infinite f false }
+  | .infinite _, .infinite true => invalidResult f
+  | .finite n m _, .infinite negative =>
+    if m = 0 ∧ !negative then invalidResult f
+    else withDenormals f [a] { value := if negative then zero f n else infinite f n }
+  | _, .nan _ | .nan _, _ =>
+    { value := quieted f (if isNaN f a then a else b), exceptions := signalling }
+  | .infinite _, _ => { value := a }
+  | .finite n m e, .finite n' m' e' =>
+    if m = 0 then { value := a }
+    else
+      let by' := signedInt n' (roundToInteger .down n' m' (-e')).1
+      -- far enough out of range either way
+      let limit : Int := 2 ^ (f.exponentBits + 2)
+      withDenormals f [a] (round f c n m (e + max (-limit) (min limit by')))
+
+/-- vrangeps: the smaller or larger operand, by value or by magnitude, and a choice of signs. -/
+def range (c : Control) (imm : Nat) (a b : BitVec f.width) : Outcome f.width :=
+  let a := operand f c a
+  let b := operand f c b
+  let withSign (r : BitVec f.width) : BitVec f.width :=
+    let negative := match imm >>> 2 &&& 3 with
+      | 0 => isNegative f a | 1 => isNegative f r | 2 => false | _ => true
+    signed f negative (magnitude f r)
+  if isSignalling f a then { value := quieted f a, exceptions := invalid }
+  else if isSignalling f b then { value := quieted f b, exceptions := invalid }
+  else if isNaN f a then { value := withSign (if isNaN f b then a else b) }
+  else if isNaN f b then { value := withSign a }
+  else
+    let key (x : BitVec f.width) :=
+      if imm.testBit 1 then (magnitude f x : Int) else signedInt (isNegative f x) (magnitude f x)
+    let largest := imm.testBit 0
+    let (x, y) := (key a, key b)
+    -- of two that are equal, the negative one is the smaller
+    let firstIsSmaller := x < y || (x = y && isNegative f a)
+    withDenormals f [a, b] { value := withSign (if firstIsSmaller != largest then a else b) }
+
+/-- The classes of vfpclassps, a bit each. -/
+def classOf (c : Control) (a : BitVec f.width) : Nat :=
+  let a := operand f c a
+  match valueOf f a with
+  | .nan quiet => if quiet then 0x01 else 0x80
+  | .infinite negative => if negative then 0x10 else 0x08
+  | .finite negative m _ =>
+    if m = 0 then (if negative then 0x04 else 0x02)
+    else (if isDenormal f a then 0x20 else 0) ||| (if negative then 0x40 else 0)
+
+/-- vfixupimmps: the class of `a` picks one of eight responses in `table`. -/
+def fixUp (c : Control) (imm : Nat) (d a : BitVec f.width) (table : Nat) : Outcome f.width :=
+  let a := operand f c a
+  let one := f.bias.toNat <<< f.fractionBits
+  let token := match valueOf f a with
+    | .nan true => 0
+    | .nan false => 1
+    | .infinite negative => if negative then 4 else 5
+    | .finite negative m _ =>
+      if m = 0 then 2 else if a.toNat = one then 3 else if negative then 6 else 7
+  let exceptions := match token with
+    | 1 => flagIf (imm.testBit 4) invalid
+    | 2 => flagIf (imm.testBit 0) divideByZero ||| flagIf (imm.testBit 1) invalid
+    | 3 => flagIf (imm.testBit 2) divideByZero ||| flagIf (imm.testBit 3) invalid
+    | 4 => flagIf (imm.testBit 5) invalid
+    | 5 => flagIf (imm.testBit 7) invalid
+    | 6 => flagIf (imm.testBit 6) invalid
+    | _ => 0
+  let nearest := { c with rounding := .nearest }
+  let value := match table >>> (4 * token) % 16 with
+    | 0x0 => d
+    | 0x1 => a
+    -- the quiet NaN of a number is what setting its bits makes of it
+    | 0x2 => a ||| signed f false (f.infinity + f.quietBit)
+    | 0x3 => defaultNaN f
+    | 0x4 => infinite f true
+    | 0x5 => infinite f false
+    | 0x6 => infinite f (isNegative f a)
+    | 0x7 => zero f true
+    | 0x8 => zero f false
+    | 0x9 => signed f true one
+    | 0xa => signed f false one
+    | 0xb => (round f nearest false 1 (-1)).value
+    | 0xc => (round f nearest false 90 0).value
+    -- pi / 2 with more bits than a double has
+    | 0xd => (round f nearest false 0x3243f6a8885a308d313198a2e037073 (-121)).value
+    | 0xe => signed f false (f.infinity - 1)
+    | _ => signed f true (f.infinity - 1)
+  { value, exceptions }
+
 /-- To an integer of `n` bits. One that does not fit is 80..00h, or all ones if unsigned. -/
 def toInteger (c : Control) (mode : Rounding) (isSigned : Bool) (n : Nat) (a : BitVec f.width) :
     Outcome n :=
