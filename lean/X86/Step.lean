@@ -794,10 +794,10 @@ where
     | a :: b :: rest => Fp.add f c a.value b.value :: pairSums f c rest
     | rest => rest
 
-/-- An MMX instruction sees and leaves the x87 stack with its top at register 0 and no register
-empty (SDM vol. 1, 9.5). -/
-def enterMmx : Exec M Unit :=
-  modify fun s => { s with x87 := { s.x87 with status := s.x87.status &&& ~~~0x3800, valid := -1 } }
+/-- An MMX instruction leaves the x87 stack with its top at register 0 and no register empty, or
+with `emms` all of them (SDM vol. 1, 9.5). -/
+def enterMmx (valid : BitVec 8 := -1) : Exec M Unit :=
+  modify fun s => { s with x87 := { s.x87 with status := s.x87.status &&& ~~~0x3800, valid } }
 
 def getMm (r : MmReg) : Exec M (BitVec 64) := return (← get).x87.registers[r].setWidth 64
 
@@ -859,7 +859,7 @@ def execMmx (insn : MmxInsn) : Exec M Unit := do
       modify fun s => { s with mem := writeVector s.mem a (value >>> (8 * i)) 1 }
   | .empty => pure ()
   match insn with
-  | .empty => modify fun s => { s with x87 := { s.x87 with valid := 0 } }
+  | .empty => enterMmx 0
   -- there is no MMX register to enter the state for
   | .convertFrom _ _ (.mem _) => pure ()
   | _ => enterMmx

@@ -782,6 +782,7 @@ parts!(immediates, "vector_immediates", 3: part_0 = 0, part_1 = 1, part_2 = 2);
 
 parts!(found, "vector_found", 1: all = 0);
 parts!(hidden, "vector_hidden", 2: part_0 = 0, part_1 = 1);
+parts!(added, "vector_added", 1: all = 0);
 
 /// The same constant as `vector_runner --derive-hash` prints: the recorder and the replay start
 /// from the same states.
