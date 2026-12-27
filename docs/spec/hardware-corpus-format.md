@@ -263,7 +263,7 @@ One instruction with several starting states, in a few dozen bytes a case. `vect
 | field | type | |
 |---|---|---|
 | magic | 4 bytes | `HWV1` |
-| processor | 3 × u8 | family, model, stepping of the processor that recorded the file |
+| processor | 3 × u8 | family, model, stepping the recording processor reports. Two processors can report the same ones; `hack/hwcorpus/provenance.json` says which one it was |
 | section count | u16 | |
 | sections | | each: u8 length and the name, a mnemonic; u32 row count; u32 bytes; the rows |
 

@@ -125,8 +125,14 @@ def cpuinfo():
     return fields
 
 
+def processor():
+    """Its name in provenance.json. The numbers are not enough: two processors that report the same
+    ones have turned out to execute different instructions."""
+    return provenance.host_name(provenance.describe())
+
+
 def host():
-    """(family, model, stepping)."""
+    """(family, model, stepping), which a file starts with."""
     fields = cpuinfo()
     return tuple(int(fields[name]) for name in ("cpu family", "model", "stepping"))
 
@@ -551,31 +557,28 @@ def committed_files(hidden):
 
 
 def record(check, hidden):
-    before = host()
-    print("on a processor of family {}, model {}, stepping {}".format(*before))
+    before = processor()
+    print(f"on {before}")
     data, files = committed_files(hidden)
-    if host() != before:
+    if processor() != before:
         sys.exit("the processor changed during the recording")
+    if not check:
+        provenance.claim([f"{name}.bin" for name in data])
+    recorded_on = provenance.load()["files"]
     different = []
     for name, contents in data.items():
         path = os.path.join(OUT, "data", f"{name}.bin")
         rows = files[name]
         print(f"{name}: {len(rows)} rows, {sum(row.states for row in rows)} cases, "
               f"{len({row.name for row in rows})} mnemonics, {len(contents)} bytes")
-        committed = None
-        if os.path.exists(path):
+        if check:
             with open(path, "rb") as f:
                 committed = f.read()
-        if check:
-            if committed is None or committed[HOST_END:] != contents[HOST_END:]:
+            if committed[HOST_END:] != contents[HOST_END:]:
                 different.append(name)
-            elif committed != contents:
-                recorded_on = tuple(committed[len(MAGIC):HOST_END])
-                print(f"  the same as on family, model, stepping {recorded_on}")
+            if recorded_on[f"{name}.bin"] != before:
+                print(f"  recorded on {recorded_on[f'{name}.bin']}, which is another processor")
             continue
-        if committed and committed[:HOST_END] != contents[:HOST_END]:
-            sys.exit(f"{path} is another processor's: delete it to record it here")
-        provenance.claim([f"{name}.bin"])
         with open(path, "wb") as f:
             f.write(contents)
     if different:
@@ -588,6 +591,7 @@ def hunt(options):
     spaces = {name: [form for form in forms_of(name, options.hidden) if only.match(form.name)]
               for name in options.space or SPACES}
     os.makedirs(HUNT, exist_ok=True)
+    print(f"on {processor()}")
     cases = failed = 0
     for seed in range(int(first), int(last or first) + 1):
         for number, (name, forms) in enumerate(spaces.items()):

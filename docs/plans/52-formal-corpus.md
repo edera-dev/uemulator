@@ -323,13 +323,13 @@ A case is one instruction and one starting state. The files are in a format of t
 - *Gathers and scatters* have signed indices, a quarter of them repeated, so elements overlap and scatters write the same bytes twice; in 32-bit code quadword indices also have random upper halves.
 - *MXCSR* is random in half of the cases, since none of these instructions may look at it.
 
-All of it was recorded on `intel-6-85-7`. That processor's CPUID does not report SHA, GFNI, VAES, VPCLMULQDQ, VBMI, VBMI2, IFMA, BITALG or VPOPCNTDQ, but it executes them; their forms are chosen by running them, like all others, and are apart in `vector_hidden.bin`.
+All of it was recorded on `intel-6-85-7`. That processor's CPUID does not report SHA, GFNI, VAES, VPCLMULQDQ, VBMI, VBMI2, IFMA, BITALG or VPOPCNTDQ, but it executes them; their forms are chosen by running them, like all others, and are apart in `vector_hidden.bin`. A later host with the same model number (`intel-6-85-7-number2`) raises #UD for them, so that file cannot be made again there.
 
     python3 hack/hwcorpus/vector.py record [--hidden]
     python3 hack/hwcorpus/vector.py check [--hidden]    # record again and compare
     python3 hack/hwcorpus/vector.py hunt --seeds 1-20 [--rows N] [--states N] [--immediates] [--hidden] [--only REGEX]
 
-Besides the committed cases, 11.4 million fresh ones (all six spaces, all 256 immediates of every form, and the hidden features) were recorded and replayed on the interpreter and the x86-64 JIT. They found one bug, the W bit of `vpcmpestri` and `vpcmpestrm` below. Recording the files again gave the same bytes, and 200 changed bytes in the expectations of `vector_evex.bin` gave 200 failed cases. The aarch64 and WebAssembly JITs were not run on this host.
+Besides the committed cases, 11.4 million fresh ones (all six spaces, all 256 immediates of every form, and the hidden features) were recorded and replayed on the interpreter and the x86-64 JIT. They found one bug, the W bit of `vpcmpestri` and `vpcmpestrm` below. Recording the files again gave the same bytes, on `intel-6-85-7-number2` too for all but the hidden one, and 200 changed bytes in the expectations of `vector_evex.bin` gave 200 failed cases. The aarch64 and WebAssembly JITs were not run on this host.
 
 By `coverage.py`, 2,774 of the 4,938 EVEX forms in 64-bit code now have 10 cases or more, and in 32-bit code 2,754 have 2 to 9; most of the rest is floating-point arithmetic. The tables under "Coverage" are from before.
 
