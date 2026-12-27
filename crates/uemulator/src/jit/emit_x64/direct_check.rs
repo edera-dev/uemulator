@@ -72,6 +72,10 @@ struct Form {
 }
 
 impl Form {
+    fn order(&self) -> ([(Atom, i64); TERMS], i64) {
+        (self.terms, self.constant)
+    }
+
     fn constant(constant: i64) -> Form {
         Form {
             terms: [(TOP, 0); TERMS],
@@ -232,17 +236,20 @@ impl State {
         let is_held = |atom: Atom| values.iter().any(|value| value.mentions(atom));
         self.proofs
             .retain(|proof| proof.terms().iter().all(|term| is_held(term.0)));
-        self.proofs
-            .sort_by_key(|proof| (proof.terms, proof.constant));
+        self.proofs.sort_by_key(Form::order);
         self.proofs.dedup();
     }
 
+    /// Whether `form` is known to have bit 63 clear, in a state from `forget_unused_proofs`: the
+    /// proofs are sorted.
     fn proves(&self, form: &Form) -> bool {
-        match form.as_constant() {
-            // Seen with bit 63 clear, a constant that has it set says that nothing gets here.
-            Some(constant) => constant >= 0 || self.proofs.contains(form),
-            None => self.proofs.contains(form),
-        }
+        // Seen with bit 63 clear, a constant that has it set says that nothing gets here.
+        form.as_constant().is_some_and(|constant| constant >= 0) || self.has_proof(form)
+    }
+
+    fn has_proof(&self, form: &Form) -> bool {
+        let found = self.proofs.binary_search_by_key(&form.order(), Form::order);
+        found.is_ok()
     }
 
     /// Whether `bytes` at `form` are the guest's, or nobody's.
@@ -295,6 +302,11 @@ impl Join {
 
     /// Makes `state` from `ways`, at `pc`. Whether it changed.
     fn update(&mut self, pc: usize) -> bool {
+        /// A proof can be said with any of the names whose values share its atom, so their number
+        /// may double with every name. To leave some out is safe: it allows less.
+        const MOST_CANDIDATES: usize = 512;
+        /// By then every name is given, and what the names are proven of only gets less.
+        const SETTLED: usize = 2 * PLACES;
         let name = |place: Place| atom(Origin::Merge, pc, place);
         let first = self.ways.values().next().expect("a join has a way there");
         let mut values = first.values;
@@ -312,6 +324,9 @@ impl Join {
                 // What was proven of the value, said of its name.
                 let mine = way.values[place];
                 for at in 0..candidates.len() {
+                    if candidates.len() >= MOST_CANDIDATES.max(2 * way.proofs.len()) {
+                        break;
+                    }
                     let proof = candidates[at];
                     // Adding `times * (name - mine)`, which is 0.
                     let times = mine.terms().iter().find_map(|&(atom, coefficient)| {
@@ -330,6 +345,11 @@ impl Join {
                 }
             }
             proofs.extend(candidates);
+        }
+        proofs.sort_by_key(Form::order);
+        proofs.dedup();
+        if self.changes > SETTLED {
+            proofs.retain(|proof| self.state.has_proof(proof));
         }
         // However they were found, only what every way proves with its own values for the names is
         // true here. All names at once: in a loop those values can have the name's last ones in
@@ -353,8 +373,6 @@ impl Join {
                     !there.is_unknown() && way.proves(&there)
                 })
         });
-        proofs.sort_by_key(|proof| (proof.terms, proof.constant));
-        proofs.dedup();
         let state = State {
             values,
             proofs,
