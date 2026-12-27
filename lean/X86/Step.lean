@@ -267,6 +267,11 @@ def alignedOperand (m : MemOperand) (access : Access) (size : Nat) : Exec M Unit
   let (segment, offset) ← addressOf m
   if (← linearAddress segment access offset 1).toNat % size ≠ 0 then raise (.protection 0)
 
+def readSelected (m : MemOperand) (n : Nat) (selected : List Nat) : Exec M (BitVec 512) :=
+  selected.foldlM (init := 0#512) fun r i => do
+    let a ← elementAddress m .read n i
+    return r ||| readVector (← get).mem a (n / 8) <<< (n * i)
+
 /-- `count` elements of `n` bits, of which a form that suppresses faults reads the selected ones. -/
 def readElements (form : VecForm) (src : VecOperand) (n count : Nat) (aligned : Bool) :
     Exec M (BitVec 512) := do
@@ -280,16 +285,16 @@ def readElements (form : VecForm) (src : VecOperand) (n count : Nat) (aligned : 
     if aligned ∧ !selected.isEmpty then
       -- whichever elements they are, all of the operand has to be aligned
       alignedOperand m .read (n * count / 8)
-    selected.foldlM (init := 0#512) fun r i => do
-      let a ← elementAddress m .read n i
-      return r ||| readVector (← get).mem a (n / 8) <<< (n * i)
+    readSelected m n selected
 
-/-- Writes the selected ones of `count` elements, none of them if one cannot be. -/
+/-- Writes the selected ones of `count` elements, none of them if one cannot be. A form that does not
+suppress faults has them for the elements it leaves out too. -/
 def writeElements (form : VecForm) (m : MemOperand) (n count : Nat) (aligned : Bool)
     (value : BitVec 512) : Exec M Unit := do
   if form.mask = 0 then return ← writeVecMemory m (n * count / 8) aligned value
   let s ← get
   let selected := (List.range count).filter (form.selects s)
+  if !form.suppress then discard <| vectorAddress m .write (n * count / 8) false
   if aligned ∧ !selected.isEmpty then
     alignedOperand m .write (n * count / 8)
   let addresses ← selected.mapM fun i => return (i, ← elementAddress m .write n i)
@@ -384,7 +389,16 @@ def execVector (form : VecForm) (insn : VecInsn) : Exec M Unit := do
   | .blendBySign n dst a b mask =>
     put dst (Vec.blendBySign n (← getVec a) (← full b) (← getVec mask))
   | .broadcast n dst src =>
-    let e := Vec.element n (← readVec src (n / 8) false) 0
+    let source ← match src with
+      | .mem m =>
+        -- a part of the operand is read if any element it goes to is selected
+        let parts := n / form.element
+        let s ← get
+        if form.mask = 0 || !form.suppress then readVec src (n / 8) false
+        else readSelected m form.element <| (List.range parts).filter fun part =>
+          (List.range (bits / form.element)).any fun i => i % parts = part && form.selects s i
+      | _ => readVec src (n / 8) false
+    let e := Vec.element n source 0
     -- an element narrower than the lane, as in vbroadcasti32x2, is masked by its parts
     put dst (Vec.build 512 n (bits / n) fun _ => e)
   | .permuteQwords imm dst src =>
@@ -688,7 +702,8 @@ def readMm (src : MmOperand) (count : Nat) : Exec M (BitVec 64) := do
   | .mem m => return (readVector (← get).mem (← vectorAddress m .read count false) count).setWidth 64
 
 def execMmx (insn : MmxInsn) : Exec M Unit := do
-  checkPending
+  -- a conversion from memory uses no MMX register, and so nothing of the x87
+  unless insn matches .convertFrom _ _ (.mem _) do checkPending
   let form : VecForm := { vex := false, bytes := 16 }
   match insn with
   | .op op count dst src =>
