@@ -89,6 +89,34 @@ The format is in `docs/spec/hardware-corpus-format.md`, "Tables"; `tables.rs` an
 
 **Commands.** `tables.py` records everything (the 2^32 tables take about half an hour, and are cached under `target/`); `--check` records again without the cache and compares with the committed files, table by table, skipping the instructions this host does not have; `--print TABLE --at N --count K` prints rows from the host, which is how to chase a hash mismatch from another model; `--diff TABLE --block B` prints the rows where the emulator differs; `--hunt SEED --scale K` adds random values to every list and replays the result. `tables_spec.py` says what is recorded. The tests in `hwcorpus/tables.rs` replay all of a table up to 2^18 inputs and a sample of the blocks of a larger one, on both engines; `UEMULATOR_TABLES_INPUTS=N` replays up to N per table instead.
 
+### Compiled programs
+
+`compiled64` (618 cases) and `compiled32` (382) are programs as compilers make them, in ring 3: the 64-bit ones include x32 code, the 32-bit ones code for processors from the i386 to AVX-512. They are HWC1 files like every other category, recorded on the second host (intel-6-85-7).
+
+- *The kernels* are in `hack/hwcorpus/programs/compiled/`, 187 in C and 9 in Rust, all written for this: integer and 128-bit arithmetic, big numbers, hashes, ciphers, compression, parsing and formatting, strings, sorting and searching, state machines, calls of every shape, atomics, floating point with the x87 and SSE, half precision, loops over every element type for the vectorizers, and intrinsics up to AVX-512. `runtime.c` is the library part the compilers call.
+- *The random programs* come from `compiled_random.py`, in the manner of Csmith: typed expressions over scalars, arrays, structures, bit-fields and vectors, with loops, switches and calls, and without undefined behaviour. A seed is a program.
+- *The builds* are the 102 and 64 lines of `compiled_builds.py`: gcc 13, clang 18 and rustc, -O0 to -O3, -Os and -Oz, processors, vector widths, features on and off, code models, string and thunk strategies, sanitizers that trap, `-ftrapv`, register clearing, calling conventions.
+
+A program returns a hash and leaves results in memory that may not depend on the build, so all builds of one must agree on the hardware. That is the check that the programs are defined: `compiled.py agree` compares all builds of every kernel (55,466 runs) and finds none that differs. Floating point is held to it only where the build computes in the precision of the type; an x87 build is not. What did differ was a compiler's: clang 18 vectorizes `k_aes_soft` wrongly under `-fsanitize=undefined`, and `-mspeculative-load-hardening` breaks a kernel that switches stacks (both listed in `compiled.py`), and gcc 13 `-O3` changes a random program (seed 5000136) that is clean under its own sanitizers.
+
+`compiled.py select` chooses what is committed. It builds everything, runs every candidate with a breakpoint on each block (`compiled_trace.c`) to see which code executes, and takes the cases with the most that is new per byte: instruction forms first, then ways to address memory, pairs of consecutive instructions, kernels by compiler and builds. `programs/compiled/selection.txt` has the choice, and `gen.py compiled64 compiled32` records it, the same bytes each time given the same compilers. The code of another compiler version is other code.
+
+| | candidates | chosen | forms | consecutive pairs |
+|---|---|---|---|---|
+| 64-bit | 42,884 in 219 images | 618, 2.5 MB | 3066 of 3127 | 25,800 of 57,040 |
+| 32-bit | 31,640 in 181 images | 382, 1.6 MB | 2510 of 2616 | 21,313 of 58,679 |
+
+Two later hosts, one with fewer features and one with more, were used for hunting, and the last (intel-6-167-1) gave all 1000 committed records again to the bit.
+
+A build that needs what the processor lacks is left out after trying one of its instructions, not by CPUID. That is AVX-VNNI, BF16 and FP16 here; the kernels for them are ready.
+
+    python3 hack/hwcorpus/compiled.py hunt --seed N --programs 40 --batches 10 --test BINARY
+    python3 hack/hwcorpus/compiled.py hunt --kernels --seed N --batches 10 --test BINARY
+
+make and check fresh ones. So far 246,491 such cases, 110,863 of them runs of random programs, went through the interpreter and the x86-64 JIT without a difference but C1, below. One disagreement between builds was undefined behaviour in the generator, since fixed; the others all had one or a few unusual builds against the rest (a scheduler, unrolling or hardening option), which points at the compiler, and the emulator did what the processor did with each.
+
+**Left out.** Results that approximate (`rcpps`, `rsqrtps`, x87 transcendentals), so no `-mrecip`. C1 of the x87 status word is not compared in these two categories: the manuals say `fcomi`, `fcomip`, `fucomi` and `fucomip` clear it, and this processor leaves it as it was, which the emulator does not follow. System calls, threads and self-modifying code, which other parts have.
+
 ### Decoding
 
 2,582,944 byte strings, each with how long an instruction it is and what became of it, in 64-, 32- and 16-bit code: `data/decode_random.bin` (580,000 strings) and `data/decode_forms.bin` (2,002,944), 1.65 MB together. The strings are not in the files: `hack/hwcorpus/decode_probe.c` and `cpu/hwcorpus/decode_strings.rs` make the same ones from a family, a mode, a seed and an index, and each section carries a hash of a sample of them.
@@ -396,6 +424,7 @@ The recorder is a user process, so ring 0 (paging structures, control registers,
 - `emms` left TOP where it was; it clears it, like the other MMX instructions.
 - A load of a denormal single or double with the denormal exception unmasked did not push the value. The recording host pushes it and then has the exception pending.
 - An aligned 16-byte EVEX store (`vmovdqa64 [m], xmm`) was made an element at a time in the interpreter, which the JIT falls back to for forms it does not compile, so another vCPU could see half of it; both manuals promise one access (SDM vol. 3, 9.1.1; APM vol. 2, 7.3.2) and the host never tore it. A long litmus run found it (3 times in 60000), `smp_litmus.rs` shows it every time. `Cpu::store_vector` now writes a whole lane at once.
+- Compiled programs: none found, in the 1000 cases and 246,491 fresh ones, on both engines.
 - Self-modifying code: none found, in the 1114 cases and 8 `hunt.py smc` runs with other seeds, on both engines.
 - `vpcmpestri` and `vpcmpestrm` with VEX.W set took the string lengths from rax and rdx in 32-bit code too, so a negative length in eax counted as a long one. W has no meaning there.
 
