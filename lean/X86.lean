@@ -7,3 +7,5 @@ import X86.Step
 import X86.Proofs.Carry
 import X86.Proofs.Conditions
 import X86.Proofs.Witness
+import X86.Proofs.Laws
+import X86.Proofs.Frame

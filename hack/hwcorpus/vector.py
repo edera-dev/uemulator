@@ -7,6 +7,7 @@ instruction and several starting states in a few dozen bytes each instead of a f
 
     python3 hack/hwcorpus/vector.py record              # rewrite data/vector_*.bin
     python3 hack/hwcorpus/vector.py record --hidden     # data/vector_hidden.bin: see HIDDEN_FEATURES
+    python3 hack/hwcorpus/vector.py record --added      # data/vector_added.bin: see ADDED_FEATURES
     python3 hack/hwcorpus/vector.py check               # record again and compare with them
     python3 hack/hwcorpus/vector.py hunt [--seeds 1-20] [--rows N] [--states N] [--space evex32]
                                          [--only REGEX] [--immediates] [--test BINARY]
@@ -34,7 +35,6 @@ from sweep import name_of, wanted
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = range(8)
 MAGIC = b"HWV1"
 HOST_END = len(MAGIC) + 3
-HIDDEN_FILE = "vector_hidden"
 RECORDERS = 4
 HUNT = os.path.join(BUILD, "hunt")
 FOUND = os.path.join(HERE, "vector_found.txt")
@@ -62,7 +62,7 @@ SPACES = {
 FLOATING_POINT = re.compile(
     r"v?(add|sub|mul|div|sqrt|min|max|cmp\w*|hadd|hsub|addsub|dp|round|rndscale|range|reduce|getexp|"
     r"getmant|scalef|fixupimm|fpclass|u?comi|rcp(14)?|rsqrt(14)?)[ps][sd][xyz]?$|"
-    r"v?cvt|vfn?m(add|sub)|vdpbf16ps|vbcstne")
+    r"v?cvt(?!ne2?ps2bf16)|vfn?m(add|sub)|vbcstne")
 VECTOR_OPERAND = re.compile(r"\b([xyz]?mm\d+|k[0-7])\b|[xyz]mmword")
 MMX_OPERAND = re.compile(r"\bmm[0-7]\b")
 # A memory operand of 16 bytes does not make these vector instructions.
@@ -80,10 +80,9 @@ SHIFT_BY_REGISTER = {0xD1, 0xD2, 0xD3, 0xE1, 0xE2, 0xF1, 0xF2, 0xF3}
 MASKMOV = 0xF7
 
 
-# Features the processor that recorded the files does not report in CPUID though it executes their
-# instructions, by their names in /proc/cpuinfo. Their forms have a file of their own. Like all
-# forms they are chosen by running them, so what a processor really lacks (this one, the VEX forms
-# of avx_vnni) is left out and has to wait for another.
+# Features the processor that recorded the first files does not report in CPUID though it executes
+# their instructions, by their names in /proc/cpuinfo. Their forms have a file of their own. Like
+# all forms they are chosen by running them, so what a processor lacks is left out.
 HIDDEN_FEATURES = [
     ("sha_ni", re.compile(r"sha\d")),
     ("gfni", re.compile(r"v?gf2p8")),
@@ -92,26 +91,36 @@ HIDDEN_FEATURES = [
     ("avx512ifma", re.compile(r"vpmadd52")),
     ("avx512_bitalg", re.compile(r"vpopcnt[bw]|vpshufbitqmb")),
     ("avx512_vpopcntdq", re.compile(r"vpopcnt[dq]")),
-    ("avx_vnni", re.compile(r"vpdp(bu|ws)")),
     ("vaes", re.compile(r"vaes(enc|dec)")),
     ("vpclmulqdq", re.compile(r"vpclmulqdq")),
 ]
-# Of these the 128-bit VEX forms are older than the feature, and the EVEX ones of `avx_vnni` are
-# another feature.
+# Features that processor really lacks, so another one recorded them, in a file of its own again. The
+# BF16 instructions are the only arithmetic here: they round one way and never look at MXCSR.
+ADDED_FEATURES = [
+    ("avx_vnni", re.compile(r"vpdp(bu|ws)")),
+    ("avx512_bf16", re.compile(r"vdpbf16ps|vcvtne2?ps2bf16")),
+    ("avx512_vp2intersect", re.compile(r"vp2intersect")),
+    ("movdir64b", re.compile(r"movdir64b")),
+]
+# Of these the 128-bit VEX forms are older than the feature.
 WIDER_ONLY = ("vaes", "vpclmulqdq")
 
 
-def hidden_feature(form):
-    """The feature of HIDDEN_FEATURES a form needs, or None."""
+MAIN, HIDDEN, ADDED = "main", "hidden", "added"
+
+
+def group_of(form):
+    """Which of the files a form goes in."""
     e = form.first
+    for feature, names in ADDED_FEATURES:
+        # The EVEX forms of vpdpbusd and its kin are AVX512_VNNI, which is older.
+        if names.match(form.name) and (feature != "avx_vnni" or e.space == "vex"):
+            return ADDED
     for feature, names in HIDDEN_FEATURES:
-        if not names.match(form.name):
-            continue
-        if feature in WIDER_ONLY and e.space == "vex" and e.length == 0 or \
-                feature == "avx_vnni" and e.space != "vex":
-            return None
-        return feature
-    return None
+        if names.match(form.name):
+            older = feature in WIDER_ONLY and e.space == "vex" and e.length == 0
+            return MAIN if older else HIDDEN
+    return MAIN
 
 
 def cpuinfo():
@@ -160,8 +169,8 @@ def in_part(e):
         name in NO_OPERANDS or bool(VECTOR_OPERAND.search(e.text)))
 
 
-def forms_of(space_name, hidden=False):
-    """The forms of a space that need no feature of HIDDEN_FEATURES, or those that do."""
+def forms_of(space_name, group=MAIN):
+    """The forms of a space that belong to a group."""
     space, mode = SPACES[space_name]
     forms = {}
     for e in survey(space(), mode):
@@ -185,7 +194,7 @@ def forms_of(space_name, hidden=False):
             # the probe's displacement is an uncompressed 0x40: LLVM prints it scaled
             text, _size = disassemble(e.code + b"\xf4" * 12)
             form.displacement_unit = int(re.search(r"\+ (\d+)\]", text).group(1)) // 0x40
-    return [form for form in forms.values() if hidden == (hidden_feature(form) is not None)]
+    return [form for form in forms.values() if group_of(form) == group]
 
 
 class Row:
@@ -249,6 +258,9 @@ def make_row(form, rng, compat, states, immediate=None):
             row.gprs[RDI] = WINDOW + rng.below(WINDOW_BYTES - 16)
     else:
         tail, x, b, index_high = memory_operand(form, row, reg, rng, compat)
+    if form.name == "movdir64b":
+        # reg is the address of the destination, a #GP unless it is aligned
+        row.gprs[reg] = WINDOW + rng.below(WINDOW_BYTES // 64) * 64 + 8 * rng.chance(1, 8)
     if not form.vvvv:
         vvvv = 0
     # a row has room for three registers
@@ -443,6 +455,8 @@ COMMITTED_SEED = 0x7EC7
 # Rows for each form, by space; two states for each row.
 COMMITTED_ROWS = {"legacy64": 5, "legacy32": 3, "vex64": 5, "vex32": 2, "evex64": 7, "evex32": 2}
 COMMITTED_STATES = 2
+# How many times that for the few forms of ADDED_FEATURES.
+ADDED_MORE = 4
 
 
 def found_rows():
@@ -540,26 +554,28 @@ def rows_in(data):
             sys.exit(f"{name}: the rows do not fill their section")
 
 
-def committed_files(hidden):
-    files = {} if hidden else {"vector_found": found_rows()}
+def committed_files(group):
+    one_file = None if group == MAIN else f"vector_{group}"
+    files = {"vector_found": found_rows()} if group == MAIN else {}
     with_immediates = []
     for number, (name, count) in enumerate(COMMITTED_ROWS.items()):
-        forms = forms_of(name, hidden)
+        forms = forms_of(name, group)
         compat = SPACES[name][1] == MODE_COMPAT32
-        family = HIDDEN_FILE if hidden else "vector_" + name.rstrip("0123456789")
-        files.setdefault(family, []).extend(
+        if group == ADDED:
+            count *= ADDED_MORE
+        files.setdefault(one_file or "vector_" + name.rstrip("0123456789"), []).extend(
             volume(forms, Rng(COMMITTED_SEED + number), compat, count, COMMITTED_STATES))
         if not compat:
             with_immediates += forms
-    files.setdefault(HIDDEN_FILE if hidden else "vector_immediates", []).extend(
+    files.setdefault(one_file or "vector_immediates", []).extend(
         immediates(with_immediates, Rng(COMMITTED_SEED - 1), False, 1, False))
     return {name: file_bytes(rows) for name, rows in files.items()}, files
 
 
-def record(check, hidden):
+def record(check, group):
     before = processor()
     print(f"on {before}")
-    data, files = committed_files(hidden)
+    data, files = committed_files(group)
     if processor() != before:
         sys.exit("the processor changed during the recording")
     if not check:
@@ -588,7 +604,7 @@ def record(check, hidden):
 def hunt(options):
     first, _, last = options.seeds.partition("-")
     only = re.compile(options.only)
-    spaces = {name: [form for form in forms_of(name, options.hidden) if only.match(form.name)]
+    spaces = {name: [form for form in forms_of(name, options.group) if only.match(form.name)]
               for name in options.space or SPACES}
     os.makedirs(HUNT, exist_ok=True)
     print(f"on {processor()}")
@@ -632,15 +648,17 @@ def main():
     parser.add_argument("--only", default="", help="regular expression over mnemonics")
     parser.add_argument("--immediates", action="store_true",
                         help="all 256 immediates of every form instead of random ones")
-    parser.add_argument("--hidden", action="store_true",
+    parser.add_argument("--hidden", dest="group", action="store_const", const=HIDDEN, default=MAIN,
                         help="the forms that need a feature of HIDDEN_FEATURES")
+    parser.add_argument("--added", dest="group", action="store_const", const=ADDED,
+                        help="the forms that need a feature of ADDED_FEATURES")
     parser.add_argument("--shown", type=int, default=1, help="failures printed per mnemonic")
     parser.add_argument("--test", help="a test binary to run instead of cargo test")
     options = parser.parse_args()
     if options.command == "hunt":
         hunt(options)
     else:
-        record(options.command == "check", options.hidden)
+        record(options.command == "check", options.group)
 
 
 if __name__ == "__main__":
