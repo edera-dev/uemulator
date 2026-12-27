@@ -14845,9 +14845,15 @@ impl<'a> Gen<'a> {
         const QUADWORD_BYTES: u32 = 8;
         const MMX_EXPONENT_FIELD: u64 = 0xffff;
         const FSW_TOP_MASK: u64 = 7 << 11;
+        const FSW_ERROR_SUMMARY: u64 = 1 << 7;
         const ALL_X87_REGISTERS_VALID: u64 = 0xff;
         const WORD_BITS: u32 = 16;
         let (slow, resume) = self.evex_entry(VectorGate::Mmx, insn_index, rip);
+        // A pending x87 exception is #MF. Unlike the gate this holds for no longer than the
+        // instruction: x87 instructions do not end a block.
+        self.load_cpu_field(SCRATCH_A, FSW_OFFSET, 2);
+        self.and_constant(SCRATCH_A, SCRATCH_A, FSW_ERROR_SUMMARY);
+        self.asm.cbnz(SCRATCH_A, slow, true);
         let mm = |reg: u8| ST_OFFSET + X87_REGISTER_BYTES * (reg & MMX_REGISTER_MASK) as u32;
         let memory = insn.md != MODRM_MOD_REGISTER;
         let bytes = form.memory_bytes(insn);

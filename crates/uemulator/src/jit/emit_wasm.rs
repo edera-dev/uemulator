@@ -141,6 +141,7 @@ const PUSHF_CLEARED: u64 = RF | VM;
 const XMM: u32 = offset_of!(Cpu, xmm) as u32;
 const ST: u32 = offset_of!(Cpu, st) as u32;
 const FSW: u32 = offset_of!(Cpu, fsw) as u32;
+const FSW_ERROR_SUMMARY: i64 = 1 << 7;
 const FTW: u32 = offset_of!(Cpu, ftw) as u32;
 const XMM_SIZE: u32 = size_of::<u128>() as u32;
 const XMM_HALF: u32 = XMM_SIZE / 2;
@@ -1625,16 +1626,24 @@ impl<'a> Gen<'a> {
     /// checked it already.
     fn vector_gate(&mut self, gate: Option<VectorGate>) -> bool {
         if gate == Some(VectorGate::Mmx) {
-            if self.mmx_gated {
-                return false;
-            }
-            self.mmx_gated = true;
+            // A pending x87 exception is #MF. x87 instructions do not end a block, so unlike the
+            // control bits this is checked for each instruction.
             self.c
                 .local_get(CPU)
-                .mem(op::I64_LOAD, CR0)
-                .i64_const((CR0_EM | CR0_TS) as i64)
+                .mem(op::I64_LOAD16_U, FSW)
+                .i64_const(FSW_ERROR_SUMMARY)
                 .op(op::I64_AND)
                 .op(op::I64_EQZ);
+            if !self.mmx_gated {
+                self.mmx_gated = true;
+                self.c
+                    .local_get(CPU)
+                    .mem(op::I64_LOAD, CR0)
+                    .i64_const((CR0_EM | CR0_TS) as i64)
+                    .op(op::I64_AND)
+                    .op(op::I64_EQZ)
+                    .op(op::I32_AND);
+            }
             return true;
         }
         if let Some(gate) = gate.filter(|&gate| gate != VectorGate::Sse) {

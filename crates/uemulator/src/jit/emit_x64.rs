@@ -114,6 +114,7 @@ const CR4: i32 = offset_of!(Cpu, cr4) as i32;
 const XMM: i32 = offset_of!(Cpu, xmm) as i32;
 const ST: i32 = offset_of!(Cpu, st) as i32;
 const FSW: i32 = offset_of!(Cpu, fsw) as i32;
+const FSW_ERROR_SUMMARY: u64 = 1 << 7;
 const FTW: i32 = offset_of!(Cpu, ftw) as i32;
 const OPMASK: i32 = offset_of!(Cpu, opmask) as i32;
 const OPMASK_SIZE: i32 = size_of::<u64>() as i32;
@@ -8706,6 +8707,10 @@ impl<'a> Gen<'a> {
                 self.test_control_bits(CR0, CR0_EM | CR0_TS);
                 self.a.jcc(NE, slow);
             }
+            // A pending x87 exception is #MF. x87 instructions do not end a block, so unlike the
+            // gate this is checked for each instruction.
+            self.test_control_bits(FSW, FSW_ERROR_SUMMARY);
+            self.a.jcc(NE, slow);
             return (slow, resume);
         }
         let (gated, state) = match gate {

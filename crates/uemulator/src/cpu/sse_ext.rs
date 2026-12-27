@@ -1309,14 +1309,15 @@ impl Cpu {
     }
 
     /// The MMX-register forms of SSSE3: `mm, mm/m64` (palignr also takes an imm8). The enable
-    /// rules are MMX's (CR0.EM #UD, CR0.TS #NM, CR4.OSFXSR irrelevant), the memory operand has no
-    /// alignment rule, and the result puts the x87 unit in MMX state, as every MMX instruction
-    /// does (`Cpu::mmx`).
+    /// rules are MMX's (CR0.EM #UD, CR0.TS #NM, a pending x87 exception #MF, CR4.OSFXSR
+    /// irrelevant), the memory operand has no alignment rule, and the result puts the x87 unit in
+    /// MMX state, as every MMX instruction does (`Cpu::mmx`).
     fn ssse3_mmx(&mut self, i: &Insn, next: u64, map: u16, opcode: u8) -> ExecResult<()> {
         if self.cr0 & CR0_EM != 0 {
             return Err(Exception::invalid_opcode());
         }
         self.fpu_check()?;
+        self.x87_pending_check()?;
         let source = if i.md == MODRM_MOD_REGISTER {
             self.mm_get(i.rm)
         } else {
