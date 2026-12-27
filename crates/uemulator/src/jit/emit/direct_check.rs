@@ -13,8 +13,11 @@ use super::{
     Addrs, CALL_TARGET, CPU, CompiledBlock, FLUSH_SCRATCH as LINK, LinkEntry, PINNED_HOSTS,
     RETURN_RING_OFFSET, SP, TLB_ACTIVE_BASE_OFFSET, TLB_BASE,
 };
+use crate::cpu::Cpu;
 use crate::jit::a64::Asm;
+use crate::jit::arch::FRAME_SIZE;
 use crate::jit::host_mmu::BIAS_GUARD;
+use crate::jit::native::{RETURN_RING_ENTRIES, ReturnEntry};
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -23,11 +26,35 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 enum Value {
     /// Nothing: the guest may have chosen it.
     Any,
-    /// Something of the library's own, which guest data never went into except as a bounded
-    /// index.
-    Host,
+    /// The address of one of the library's own things, plus something in this range.
+    Host(Thing, i64, i64),
     /// A number between 0 and 2^63 - 1, plus something in this range.
     Below(i64, i64),
+}
+
+/// What of the library's the code of a block has an address of.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Thing {
+    Cpu,
+    Frame,
+    Tlb,
+    ReturnRing,
+    /// The block, from the instruction at this offset.
+    Code(i64),
+}
+
+impl Thing {
+    /// Where an access may be, from the address of the thing.
+    fn extent(self, code_bytes: usize) -> core::ops::RangeInclusive<i64> {
+        match self {
+            Thing::Cpu => 0..=size_of::<Cpu>() as i64,
+            Thing::Frame => 0..=FRAME_SIZE as i64,
+            // Direct blocks have no use for the TLB; only the prologue looks code up in it.
+            Thing::Tlb => 0..=0,
+            Thing::ReturnRing => 0..=size_of::<[ReturnEntry; RETURN_RING_ENTRIES]>() as i64,
+            Thing::Code(at) => -at..=code_bytes as i64 - at,
+        }
+    }
 }
 
 /// Offsets past this are of no use: the sums stay far from overflowing.
@@ -49,9 +76,19 @@ impl Value {
         }
     }
 
+    fn host(thing: Thing, low: i64, high: i64) -> Value {
+        if low < -LARGEST_OFFSET || high > LARGEST_OFFSET {
+            Value::Any
+        } else {
+            Value::Host(thing, low, high)
+        }
+    }
+
     fn join(self, other: Value) -> Value {
         match (self, other) {
-            (Value::Host, Value::Host) => Value::Host,
+            (Value::Host(one, a, b), Value::Host(other, c, d)) if one == other => {
+                Value::Host(one, a.min(c), b.max(d))
+            }
             (Value::Below(a, b), Value::Below(c, d)) => Value::Below(a.min(c), b.max(d)),
             _ => Value::Any,
         }
@@ -70,12 +107,15 @@ const ANY: Register = Register {
     value: Value::Any,
     number: None,
 };
-const HOST: Register = Register {
-    value: Value::Host,
-    number: None,
-};
 
 impl Register {
+    const fn host(thing: Thing) -> Register {
+        Register {
+            value: Value::Host(thing, 0, 0),
+            number: None,
+        }
+    }
+
     /// A number in `low..=high`.
     fn number(low: i64, high: i64) -> Register {
         let value = if low >= 0 {
@@ -114,7 +154,10 @@ impl Register {
         }
         let add = |base: Register, (low, high): (i64, i64)| match base.value {
             Value::Any => ANY,
-            Value::Host => HOST,
+            Value::Host(thing, a, b) => Register {
+                value: Value::host(thing, a + low, b + high),
+                number: None,
+            },
             Value::Below(a, b) => Register {
                 value: Value::below(a + low, b + high),
                 number: None,
@@ -186,6 +229,7 @@ struct Access {
     /// What it adds to its base register.
     writeback: Option<i64>,
     prefetch: bool,
+    stores: bool,
 }
 
 /// The loads and stores the encoders in `a64.rs` make; `None` for a literal load, which reads
@@ -209,6 +253,8 @@ fn decode_access(word: u32) -> Option<Access> {
         writes: [None; 3],
         writeback: None,
         prefetch: false,
+        // Unless told otherwise below.
+        stores: true,
     };
     let general = |register: usize, value: Register| {
         (!vector && register != ZERO_REGISTER).then_some((register, value))
@@ -269,6 +315,7 @@ fn decode_access(word: u32) -> Option<Access> {
                 }
                 _ => panic!("pair {word:#010x}"),
             }
+            access.stores = !load;
             if load {
                 access.writes[0] = general(rt, loaded(one as u32, false));
                 access.writes[1] = general(rt2, loaded(one as u32, false));
@@ -287,6 +334,7 @@ fn decode_access(word: u32) -> Option<Access> {
             if vector && operation >= 2 {
                 access.bytes = 16;
             }
+            access.stores = operation == 0 || vector && operation == 2;
             access.prefetch = !vector && size == 3 && operation == 2;
             let mut load = operation != 0;
             let mut sign_extended = operation >= 2;
@@ -302,6 +350,7 @@ fn decode_access(word: u32) -> Option<Access> {
                 // Atomics and ldapr.
                 assert!(!vector && bits(word, 10, 2) == 0, "access {word:#010x}");
                 (load, sign_extended) = (true, false);
+                access.stores = true;
             }
             if load && !access.prefetch {
                 access.writes[0] = general(rt, loaded(1 << size, sign_extended));
@@ -432,7 +481,8 @@ fn compute(word: u32, state: &mut State) {
         // adr
         0b100000..=0b100001 => {
             assert_eq!(bits(word, 31, 1), 0, "adrp");
-            result = HOST;
+            // `verdict` knows of what.
+            result = ANY;
         }
         _ => {
             if word & 0x1f20_0000 == 0x0b00_0000 {
@@ -562,9 +612,9 @@ fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), Str
         [asm.code[0], asm.code[1]]
     };
     let mut entry = [ANY; 32];
-    entry[CPU as usize] = HOST;
-    entry[TLB_BASE as usize] = HOST;
-    entry[SP as usize] = HOST;
+    entry[CPU as usize] = Register::host(Thing::Cpu);
+    entry[TLB_BASE as usize] = Register::host(Thing::Tlb);
+    entry[SP as usize] = Register::host(Thing::Frame);
     let mut states: Vec<Option<(State, u32)>> = vec![None; words.len()];
     let mut work = Vec::new();
     let reach = |from: usize,
@@ -683,7 +733,27 @@ fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), Str
                     .iter()
                     .find(|site| (site.start..site.end).contains(&offset));
                 match place.value {
-                    Value::Host => {}
+                    Value::Host(thing, low, high) => {
+                        let extent = thing.extent(block.code.len());
+                        let (first, last) =
+                            (low + access.offset, high + access.offset + access.bytes);
+                        let pointers = [RETURN_RING_OFFSET, TLB_ACTIVE_BASE_OFFSET]
+                            .map(|offset| offset as i64)
+                            .into_iter()
+                            .any(|pointer| first < pointer + 8 && last > pointer);
+                        let forbidden = match thing {
+                            // The pointers the code goes by, which it only loads.
+                            Thing::Cpu => pointers && access.stores,
+                            Thing::Code(_) => access.stores,
+                            _ => false,
+                        };
+                        if forbidden || !extent.contains(&first) || !extent.contains(&last) {
+                            return Err(format!(
+                                "an access outside {thing:?} or to what is only read at \
+                                 {offset:#x}, {word:#010x}: {place:?}"
+                            ));
+                        }
+                    }
                     Value::Below(low, high)
                         if low + access.offset >= -GUARD
                             && high + access.offset + access.bytes <= GUARD =>
@@ -716,7 +786,10 @@ fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), Str
                     && access.offset == RETURN_RING_OFFSET as i64
                     && access.bytes == 8;
                 for (register, value) in access.writes.into_iter().flatten() {
-                    state[register] = if own { HOST } else { value };
+                    state[register] = match own {
+                        true => Register::host(Thing::ReturnRing),
+                        false => value,
+                    };
                 }
             } else if bits(word, 26, 1) == 0 && bits(word, 0, 5) as usize != ZERO_REGISTER {
                 state[bits(word, 0, 5) as usize] = ANY;
@@ -736,11 +809,20 @@ fn verdict(block: &CompiledBlock, address: u64, addrs: &Addrs) -> Result<(), Str
                 }
             }
             compute(word, &mut state);
+            if word & 0x9f00_0000 == 0x1000_0000 {
+                let field = (bits(word, 5, 19) << 2 | bits(word, 29, 2)) as i64;
+                let field = field << 43 >> 43;
+                state[bits(word, 0, 5) as usize] =
+                    Register::host(Thing::Code(4 * at as i64 + field));
+            }
             if at > 0 && word == bias_of_the_tlb && words[at - 1] == load_of_the_tlb {
-                state[TLB_BASE as usize] = HOST;
+                state[TLB_BASE as usize] = Register::host(Thing::Tlb);
             }
         }
-        if [CPU, SP].iter().any(|&own| state[own as usize] != HOST) {
+        if [CPU, SP]
+            .iter()
+            .any(|&own| state[own as usize] != entry[own as usize])
+        {
             return Err(format!("a register of the library lost at {:#x}", 4 * at));
         }
         if falls_through {
@@ -887,6 +969,46 @@ mod tests {
             .is_err(),
             "the library's memory at the guest's index"
         );
+    }
+
+    #[test]
+    fn the_librarys_memory_is_only_what_the_code_was_given() {
+        const CPU_BYTES: i64 = size_of::<Cpu>() as i64;
+        assert!(checked(|asm| asm.ldr(0, SP, FRAME_SIZE as u32 - 8)).is_ok());
+        assert!(checked(|asm| asm.ldr(0, SP, FRAME_SIZE as u32)).is_err());
+        assert!(checked(|asm| asm.ldr(0, TLB_BASE, 0)).is_err());
+        assert!(checked(|asm| asm.str(9, CPU, RETURN_RING_OFFSET)).is_err());
+        assert!(checked(|asm| asm.str(9, CPU, TLB_ACTIVE_BASE_OFFSET)).is_err());
+        assert!(
+            checked(|asm| {
+                asm.add_constant(2, CPU, CPU_BYTES, 3, true);
+                asm.ldr(0, 2, 0);
+            })
+            .is_err()
+        );
+        let indexed = |bits: u32| {
+            checked(|asm| {
+                asm.ubfx(2, 9, 0, bits, true);
+                asm.ldr_r(0, CPU, 2, 8, false);
+            })
+        };
+        assert_eq!(indexed(8), Ok(()));
+        assert!(indexed(32).is_err(), "a guest's 32-bit register");
+        let code = |stores: bool| {
+            judge(|asm| {
+                let own = asm.label();
+                asm.adr(2, own);
+                match stores {
+                    true => asm.str(9, 2, 0),
+                    false => asm.ldr(0, 2, 0),
+                }
+                asm.bind(own);
+                asm.nop();
+                0..0
+            })
+        };
+        assert_eq!(code(false), Ok(()));
+        assert!(code(true).is_err());
     }
 
     #[test]
