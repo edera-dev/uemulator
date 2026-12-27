@@ -14,4 +14,6 @@ import HwCorpus.Integers
 import HwCorpus.IntegerReplay
 import HwCorpus.Footprints
 import HwCorpus.FootprintReplay
+import HwCorpus.Stacks
+import HwCorpus.StackReplay
 import HwCorpus.Approx
