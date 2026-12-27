@@ -242,7 +242,6 @@ struct Prober {
     code_page: u64,
     fetch_error: u32,
     jit: bool,
-    mode: Mode,
 }
 
 /// What one instruction did: `None` for the fetch fault a string that is too short ends in.

@@ -33,6 +33,8 @@ mod avx512;
 mod bits;
 mod bmi;
 mod code16;
+mod compiled32;
+mod compiled64;
 mod crypto;
 mod decode_strings;
 mod decoding;
@@ -126,6 +128,8 @@ pub(crate) static CORPORA: &[&Corpus] = &[
     &bits::CORPUS,
     &bmi::CORPUS,
     &code16::CORPUS,
+    &compiled32::CORPUS,
+    &compiled64::CORPUS,
     &crypto::CORPUS,
     &faults::CORPUS,
     &flow::CORPUS,

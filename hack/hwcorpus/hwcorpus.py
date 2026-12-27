@@ -36,6 +36,9 @@ OVERRIDE_CODE_ALIAS = 60
 MODE_USER64 = 1
 MODE_COMPAT32 = 2
 
+# In place of a code length: the code of the case before (runner.c).
+SAME_CODE = 0xFFFFFFFF
+
 GPR = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
 GPR_INDEX = {name: i for i, name in enumerate(GPR)}
@@ -183,9 +186,14 @@ def runner_path():
 def run_on_host(cases, blobs):
     """Runs every case on the host CPU and stores the hardware's final state in case.expected."""
     jobs = bytearray()
+    before = None
     for case in cases:
-        code = blobs[case.blob] if case.blob is not None else case.code
-        jobs += struct.pack("<I", len(code)) + code
+        if case.blob is not None and case.blob == before:
+            jobs += struct.pack("<I", SAME_CODE)
+        else:
+            code = blobs[case.blob] if case.blob is not None else case.code
+            jobs += struct.pack("<I", len(code)) + code
+        before = case.blob
         jobs += struct.pack("<IQB", case.entry, case.seed, len(case.overrides))
         for reg, value in sorted(case.overrides.items()):
             jobs += struct.pack("<BQ", reg, value & (2**64 - 1))

@@ -92,6 +92,28 @@ deriving DecidableEq, Repr
 inductive VecOperand where
   | reg (r : VecReg)
   | mem (m : MemOperand)
+  /-- One element of memory for all of the vector's. -/
+  | broadcast (n : Nat) (m : MemOperand)
+deriving DecidableEq, Repr
+
+inductive MaskOp where
+  | and | andn | or | xnor | xor | add
+  /-- kunpck: the low halves side by side. -/
+  | unpack
+deriving DecidableEq, Repr
+
+abbrev MaskReg := Fin 8
+
+/-- The instructions on opmasks alone. `w` bits of a register are used, and the rest cleared. -/
+inductive MaskInsn where
+  | binary (op : MaskOp) (w : Nat) (dst a b : MaskReg)
+  | not (w : Nat) (dst src : MaskReg)
+  | shift (left : Bool) (w count : Nat) (dst src : MaskReg)
+  /-- kortest, or ktest. -/
+  | test (both : Bool) (w : Nat) (a b : MaskReg)
+  | move (w : Width) (dst src : MaskReg)
+  | fromGeneral (w : Width) (dst : MaskReg) (src : Operand)
+  | toGeneral (w : Width) (dst : Operand) (src : MaskReg)
 deriving DecidableEq, Repr
 
 /-- How an instruction with a vector operand is encoded, which decides three things: a VEX one
@@ -100,6 +122,18 @@ its memory operand aligned; and only VEX has 32-byte vectors. -/
 structure VecForm where
   vex : Bool
   bytes : Nat
+  /-- The write mask; k0 is none. Only EVEX has one, and what follows. An EVEX instruction clears
+  its destination above the result as a VEX one does. -/
+  mask : Fin 8 := 0
+  /-- Elements the mask leaves out become zero instead of keeping their old value. -/
+  zeroing : Bool := false
+  /-- Bits of the elements the mask counts. -/
+  element : Nat := 8
+  /-- Memory elements the mask leaves out are not read, and cannot fault. -/
+  suppress : Bool := false
+  /-- Embedded rounding, which also suppresses all floating-point exceptions. -/
+  rounding : Option Fp.Rounding := none
+  quiet : Bool := false
 deriving DecidableEq, Repr
 
 inductive VecInsn where
@@ -129,14 +163,25 @@ inductive VecInsn where
   | broadcast (n : Nat) (dst : VecReg) (src : VecOperand)
   /-- vpermq and vpermpd. -/
   | permuteQwords (imm : Nat) (dst : VecReg) (src : VecOperand)
-  /-- vpermd and vpermps: the indexes are in `a`. -/
-  | permuteDwords (dst a : VecReg) (b : VecOperand)
+  /-- vpermd, vpermps and AVX-512's: the indexes are in `a`. -/
+  | permuteElements (n : Nat) (dst a : VecReg) (b : VecOperand)
   | permuteLanes (imm : Nat) (dst a : VecReg) (b : VecOperand)
   /-- vpmaskmov and vmaskmovp. An element that is not selected cannot fault. -/
   | maskedLoad (n : Nat) (dst mask : VecReg) (src : MemOperand)
   | maskedStore (n : Nat) (dst : MemOperand) (mask src : VecReg)
+  /-- vpgatherdd and its like: each element from an address of its own. With `opmask` the write mask
+  is the form's and not the signs of the register `mask`. -/
+  | gather (n indexBits : Nat) (opmask : Bool) (dst mask : VecReg) (src : MemOperand) (index : VecReg)
+  | scatter (n indexBits : Nat) (dst : MemOperand) (index src : VecReg)
   /-- An operation on every element, or on the lowest one with the rest of the lane from `a`. -/
   | float (op : Fp.Op) (f : Fp.Format) (scalar : Bool) (dst a : VecReg) (b : VecOperand)
+  /-- pcmpestri and its like: to ecx or, for a `mask`, to xmm0. The `explicit` lengths are in eax and
+  edx, or rax and rdx. -/
+  | compareStrings (mask : Bool) (explicit : Option Width) (imm : Nat) (a : VecReg) (b : VecOperand)
+  /-- sha256rnds2, with xmm0. -/
+  | sha256Rounds (dst : VecReg) (b : VecOperand)
+  | loadMxcsr (src : Operand)
+  | storeMxcsr (dst : Operand)
   /-- haddps and hsubps. -/
   | floatHorizontal (subtract : Bool) (f : Fp.Format) (dst a : VecReg) (b : VecOperand)
   /-- dpps and dppd. -/
@@ -148,11 +193,69 @@ inductive VecInsn where
       (src : VecOperand)
   /-- cvtss2sd and cvtsd2ss. -/
   | convertScalar (source target : Fp.Format) (dst a : VecReg) (b : VecOperand)
-  | fromInteger (target : Fp.Format) (w : Width) (dst a : VecReg) (src : Operand)
-  | toInteger (source : Fp.Format) (w : Width) (rounding : Option Fp.Rounding) (dst : Reg)
+  | fromInteger (target : Fp.Format) (signed : Bool) (w : Width) (dst a : VecReg) (src : Operand)
+  | toInteger (source : Fp.Format) (signed : Bool) (w : Width) (rounding : Option Fp.Rounding) (dst : Reg)
       (src : VecOperand)
+  | ternary (op : Vec.Ternary) (dst a : VecReg) (b : VecOperand)
+  /-- vpermi2 (the indexes are in the destination) and vpermt2 (they are in `a`). -/
+  | permuteTwo (n : Nat) (indexInDst : Bool) (dst a : VecReg) (b : VecOperand)
+  /-- valignd and valignq. -/
+  | alignElements (n count : Nat) (dst a : VecReg) (b : VecOperand)
+  /-- vshuff32x4 and its like. -/
+  | shuffleLanes (imm : Nat) (dst a : VecReg) (b : VecOperand)
+  | truncate (kind : Vec.Narrowing) (fromBits toBits : Nat) (dst : VecOperand) (src : VecReg)
+  /-- The selected elements side by side, and back. -/
+  | compress (n : Nat) (dst : VecOperand) (src : VecReg)
+  | expand (n : Nat) (dst : VecReg) (src : VecOperand)
+  /-- `b` where the mask selects and `a` elsewhere. -/
+  | blendByMask (n : Nat) (dst a : VecReg) (b : VecOperand)
+  /-- vpconflict: which elements before it each one equals. -/
+  | conflicts (n : Nat) (dst : VecReg) (src : VecOperand)
+  | broadcastGeneral (w : Width) (dst : VecReg) (src : Reg)
+  /-- movss and movsd between registers. -/
+  | moveScalar (n : Nat) (dst a src : VecReg)
+  | broadcastMask (fromBits toBits : Nat) (dst : VecReg) (src : MaskReg)
+  | expandMask (n : Nat) (dst : VecReg) (src : MaskReg)
+  | signsToMask (n : Nat) (dst : MaskReg) (src : VecReg)
+  /-- The ones below write a mask, a bit for each element. -/
+  | compareToMask (code : Nat) (signed : Bool) (n : Nat) (dst : MaskReg) (a : VecReg)
+      (b : VecOperand)
+  /-- vpshufbitqmb. -/
+  | bitsToMask (dst : MaskReg) (a : VecReg) (b : VecOperand)
+  /-- vptestm (whether the elements have a bit in common), or vptestnm. -/
+  | testToMask (disjoint : Bool) (n : Nat) (dst : MaskReg) (a : VecReg) (b : VecOperand)
+  | floatToMask (code : Nat) (f : Fp.Format) (scalar : Bool) (dst : MaskReg) (a : VecReg)
+      (b : VecOperand)
+  | classify (imm : Nat) (f : Fp.Format) (scalar : Bool) (dst : MaskReg) (src : VecOperand)
   /-- vzeroupper, or vzeroall. -/
   | zero (all : Bool)
+deriving DecidableEq, Repr
+
+abbrev MmReg := Fin 8
+
+inductive MmOperand where
+  | reg (r : MmReg)
+  | mem (m : MemOperand)
+deriving DecidableEq, Repr
+
+inductive MmxInsn where
+  /-- `count` bytes of a memory operand are read. -/
+  | op (op : Vec.Op) (count : Nat) (dst : MmReg) (src : MmOperand)
+  | shift (kind : Vec.ShiftKind) (n : Nat) (dst : MmReg) (count : MmOperand)
+  | move (dst src : MmOperand)
+  | fromGeneral (w : Width) (dst : MmReg) (src : Operand)
+  | toGeneral (w : Width) (dst : Operand) (src : MmReg)
+  | insertWord (to : Nat) (dst : MmReg) (src : Operand)
+  | extractWord (first : Nat) (dst : Reg) (src : MmReg)
+  | signs (dst : Reg) (src : MmReg)
+  /-- movdq2q and movq2dq. -/
+  | fromVector (dst : MmReg) (src : VecReg)
+  | toVector (dst : VecReg) (src : MmReg)
+  /-- cvtps2pi and its like, whose two integers are 32 bits. -/
+  | convertTo (source : Fp.Format) (truncating : Bool) (dst : MmReg) (src : VecOperand)
+  | convertFrom (target : Fp.Format) (dst : VecReg) (src : MmOperand)
+  | maskedStore (address : MemOperand) (src mask : MmReg)
+  | empty
 deriving DecidableEq, Repr
 
 inductive Insn where
@@ -211,6 +314,8 @@ inductive Insn where
   /-- Decimal adjustments, which 64-bit code does not have. -/
   | bcd (op : BcdOp)
   | vector (form : VecForm) (insn : VecInsn)
+  | mask (insn : MaskInsn)
+  | mmx (insn : MmxInsn)
   | nop
   | hlt
   | int3
