@@ -80,9 +80,9 @@ SHIFT_BY_REGISTER = {0xD1, 0xD2, 0xD3, 0xE1, 0xE2, 0xF1, 0xF2, 0xF3}
 MASKMOV = 0xF7
 
 
-# Features the processor that recorded the first files does not report in CPUID though it executes their
-# instructions, by their names in /proc/cpuinfo. Their forms have a file of their own. Like all
-# forms they are chosen by running them, so what a processor lacks is left out.
+# Features the processor that recorded the first files does not report in CPUID though it executes
+# their instructions, by their names in /proc/cpuinfo. Their forms have a file of their own. Like
+# all forms they are chosen by running them, so what a processor lacks is left out.
 HIDDEN_FEATURES = [
     ("sha_ni", re.compile(r"sha\d")),
     ("gfni", re.compile(r"v?gf2p8")),
