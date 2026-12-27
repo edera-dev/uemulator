@@ -287,7 +287,7 @@ fn pops_that_fault_late_keep_the_flags_of_a_register_they_overwrote() {
             let result = run_serialized(code, |harness| {
                 map_stack_page(harness);
                 harness.cpu.gpr[RSP as usize] = STACK_PAGE + PAGE - 8 * slots_before_the_end;
-                harness.cpu.gpr[RDI as usize] = u64::MAX;
+                harness.cpu.gpr[RDI] = u64::MAX;
             });
             if let Some(difference) = difference_in(&result, HOT_RAM) {
                 panic!("{code:02x?}, {slots_before_the_end} slots: {difference}");

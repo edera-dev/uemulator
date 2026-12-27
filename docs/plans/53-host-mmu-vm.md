@@ -65,7 +65,7 @@ Each emulated vCPU has a VM of its own (Hypervisor.framework allows one per proc
 - **Doorbell**: KVM hands `hvc` to user space only with SMCCC filters (Linux 6.4), so there it is a store to an unmapped physical page, at the first address of the biased half. Elsewhere `hvc #0`.
 - **Host page size**: only regions are aligned to it (`Platform::map_granule`). The VM's own tables have 4 KiB pages on a 16 or 64 KiB host too, so guest pages need no grouping, unlike in `47-host-mmu.md`.
 - **New code**: the cache maintenance by the library's address covers the biased one (`monitor_a64.rs` says why).
-- **Not visible in the rig**: QEMU's emulation keeps no stale read-only TLB entries, has coherent instruction caches and ignores memory types. Those points rest on the architecture until real hardware runs them. FEAT_AFP needs QEMU 10 or hardware.
+- **Not tested by the rig**: QEMU's emulation drops its TLB at every exit from the VM (the self-test passes there with the monitor's `tlbi` taken out), has coherent instruction caches and ignores memory types, and has no FEAT_AFP before version 10. Those points rest on the architecture until real hardware runs them.
 
 ## Who implements what
 
