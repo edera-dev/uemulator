@@ -361,7 +361,7 @@ Most are undefined by the manuals, or are for the counts the form's few cases ha
 
 ### Vector forms
 
-Integer, logic, permute, shuffle, mask, crypto and memory-moving instructions of MMX, SSE, VEX and EVEX, in 64-bit and 32-bit code: every encoding the survey finds on the host and a Zen 5 has too, with many operands each instead of one. Floating-point arithmetic, conversions and comparisons are not here; what only moves, selects or combines the bits of floating-point numbers is.
+Integer, logic, permute, shuffle, mask, crypto and memory-moving instructions of MMX, SSE, VEX and EVEX, in 64-bit and 32-bit code: every encoding the survey finds on the host and a Zen 5 has too, with many operands each instead of one. Floating-point arithmetic, conversions and comparisons are not here, BF16 excepted; what only moves, selects or combines the bits of floating-point numbers is.
 
 A case is one instruction and one starting state. The files are in a format of their own ([spec](../spec/hardware-corpus-format.md#vector-forms-vector_bin)): a row has the instruction, a seed and the results of consecutive seeds, only what changed, which comes to 35 bytes a case. The replay compares everything: all 32 vector registers (so zeroed upper parts in VEX and EVEX, and kept ones in legacy SSE), masks, general registers, the six flags, MXCSR, the x87 state and two pages of memory.
 
@@ -372,6 +372,7 @@ A case is one instruction and one starting state. The files are in a format of t
 | `vector_evex.bin` | 22,347 | 44,694 | 313 | 1,596,799 |
 | `vector_immediates.bin` | 24,064 | 24,064 | 130 | 948,368 |
 | `vector_hidden.bin` | 5,609 | 8,658 | 45 | 384,336 |
+| `vector_added.bin` | 1,472 | 2,944 | 8 | 108,462 |
 | `vector_found.bin` | 2 | 4 | 2 | 125 |
 
 - *Operands.* Registers are random, 8 to 31 included, with each pair of operands equal in some rows; every vector length; masks k1 to k7 merging and zeroing, with sparse, single-bit, full and empty contents; broadcasts; memory through every ModRM and SIB shape, aligned, misaligned and across a page boundary, with 8-bit (compressed) and 32-bit displacements. A misaligned legacy operand is recorded as its #GP.
@@ -380,17 +381,19 @@ A case is one instruction and one starting state. The files are in a format of t
 - *Gathers and scatters* have signed indices, a quarter of them repeated, so elements overlap and scatters write the same bytes twice; in 32-bit code quadword indices also have random upper halves.
 - *MXCSR* is random in half of the cases, since none of these instructions may look at it.
 
-All of it was recorded on `intel-6-85-7`. That processor's CPUID does not report SHA, GFNI, VAES, VPCLMULQDQ, VBMI, VBMI2, IFMA, BITALG or VPOPCNTDQ, but it executes them; their forms are chosen by running them, like all others, and are apart in `vector_hidden.bin`. A later host with the same model number (`intel-6-85-7-number2`) raises #UD for them, so that file cannot be made again there.
+All of it but `vector_added.bin` was recorded on `intel-6-85-7`. That processor's CPUID does not report SHA, GFNI, VAES, VPCLMULQDQ, VBMI, VBMI2, IFMA, BITALG or VPOPCNTDQ, but it executes them; their forms are chosen by running them, like all others, and are apart in `vector_hidden.bin`. A later host with the same model number (`intel-6-85-7-number2`) raises #UD for them, so that file cannot be made again there.
 
-    python3 hack/hwcorpus/vector.py record [--hidden]
-    python3 hack/hwcorpus/vector.py check [--hidden]    # record again and compare
-    python3 hack/hwcorpus/vector.py hunt --seeds 1-20 [--rows N] [--states N] [--immediates] [--hidden] [--only REGEX]
+`vector_added.bin` was recorded on `intel-6-167-1` and has what `intel-6-85-7` lacks: AVX-VNNI (the VEX forms of `vpdpbusd` and its kin), BF16 (`vdpbf16ps`, `vcvtneps2bf16`, `vcvtne2ps2bf16`) and `movdir64b`, with four times the rows per form.
 
-Besides the committed cases, 11.4 million fresh ones (all six spaces, all 256 immediates of every form, and the hidden features) were recorded and replayed on the interpreter and the x86-64 JIT. They found one bug, the W bit of `vpcmpestri` and `vpcmpestrm` below. Recording the files again gave the same bytes, on `intel-6-85-7-number2` too for all but the hidden one, and 200 changed bytes in the expectations of `vector_evex.bin` gave 200 failed cases. The aarch64 and WebAssembly JITs were not run on this host.
+    python3 hack/hwcorpus/vector.py record [--hidden | --added]
+    python3 hack/hwcorpus/vector.py check [--hidden | --added]    # record again and compare
+    python3 hack/hwcorpus/vector.py hunt --seeds 1-20 [--rows N] [--states N] [--immediates] [--hidden | --added] [--only REGEX]
+
+Besides the committed cases, 11.4 million fresh ones (all six spaces, all 256 immediates of every form, and the hidden features) were recorded and replayed on the interpreter and the x86-64 JIT. They found one bug, the W bit of `vpcmpestri` and `vpcmpestrm` below. Another 341,760 of the forms in `vector_added.bin`, on `intel-6-207-2`, found none. Recording the files again gave the same bytes, on `intel-6-85-7-number2` too for all but the hidden one and on `intel-6-167-1` for all of them (`vector_added.bin` came out the same on `intel-6-207-2`), and 200 changed bytes in the expectations of `vector_evex.bin` gave 200 failed cases. The aarch64 and WebAssembly JITs were not run on this host.
 
 By `coverage.py`, 2,774 of the 4,938 EVEX forms in 64-bit code now have 10 cases or more, and in 32-bit code 2,754 have 2 to 9; most of the rest is floating-point arithmetic. The tables under "Coverage" are from before.
 
-**Not recorded.** AVX-VNNI (the VEX forms of `vpdpbusd` and its kin) and `vp2intersect`, which the host lacks: the first joins `vector_hidden.bin` by itself on a host that has it. Page faults in the middle of a gather or scatter, rip-relative operands, and segment and address-size prefixes, which belong to other parts. Encodings LLVM does not name.
+**Not recorded.** `vp2intersect`, which neither of the two hosts has: it joins `vector_added.bin` by itself if that is recorded on one that has it. Page faults in the middle of a gather or scatter, rip-relative operands, and segment and address-size prefixes, which belong to other parts. Encodings LLVM does not name.
 
 ## Which processor
 
