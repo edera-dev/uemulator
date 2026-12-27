@@ -117,7 +117,8 @@ impl Cpu {
             self.zmm(i.rm as usize)[0] & size_mask_wide(source_bytes)
         } else {
             let address = self.evex_address(i, next, source_bytes)?;
-            self.read(address, source_bytes as u8)? as u128
+            self.check_alignment(address, source_bytes as u64)?;
+            self.load_repeated(i, address, bytes, source_bytes, element)?[0]
         };
         let mut value = [0u128; LANES];
         for k in 0..bytes / source_bytes {
@@ -126,6 +127,25 @@ impl Cpu {
         }
         self.commit_masked(i, i.reg as usize, element, bytes, &value);
         Ok(())
+    }
+
+    /// The `block` bytes a broadcast to `bytes` bytes repeats, less the elements that every
+    /// repetition masks out: those are not read.
+    fn load_repeated(
+        &mut self,
+        i: &Insn,
+        address: u64,
+        bytes: usize,
+        block: usize,
+        element: usize,
+    ) -> ExecResult<Vector> {
+        let per_block = block / element;
+        let needed = self.fault_suppression(i).map(|mask| {
+            (0..bytes / element)
+                .filter(|k| mask >> k & 1 == 1)
+                .fold(0, |needed, k| needed | 1 << (k % per_block))
+        });
+        self.unchecked_alignment(|cpu| cpu.load_unchecked_vector(address, block, element, needed))
     }
 
     /// vbroadcast{f,i}32x4/64x2 (`block` 16) and the x8/x4 forms (`block` 32): a memory block
@@ -146,7 +166,7 @@ impl Cpu {
             return Err(Exception::invalid_opcode());
         }
         let address = self.evex_address(i, next, block)?;
-        let chunk = self.load_vector(address, block, element, None)?;
+        let chunk = self.load_repeated(i, address, bytes, block, element)?;
         let lanes_per_block = block / LANE_BYTES;
         let mut value = [0u128; LANES];
         for (lane, slot) in value.iter_mut().enumerate().take(bytes / LANE_BYTES) {
@@ -223,6 +243,8 @@ impl Cpu {
         }
         let address = self.evex_address(i, next, block)?;
         let mask = self.write_mask(i);
+        // The whole block must be writable, whatever the mask (class E6NF).
+        self.probe(address, block as u64, crate::cpu::mem::AccessKind::Write)?;
         self.store_vector(address, &part, block, element, mask)
     }
 

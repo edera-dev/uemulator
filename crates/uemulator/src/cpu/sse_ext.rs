@@ -894,15 +894,19 @@ impl Cpu {
             } else {
                 u64::MAX
             };
+        let source = self.linear_address(i, self.effective_address(i, next))?;
+        let mut data = [0u64; (BYTES / CHUNK as u64) as usize];
+        self.unchecked_alignment(|cpu| {
+            for (k, word) in data.iter_mut().enumerate() {
+                *word = cpu.read(source.wrapping_add(k as u64 * CHUNK as u64), CHUNK)?;
+            }
+            Ok(())
+        })?;
+        // Hardware reports what is wrong with the source before a misaligned destination.
         if !offset.is_multiple_of(BYTES) {
             return Err(Exception::general_protection(0));
         }
         let destination = self.segment_access(SEG_ES, offset, BYTES as u8, true)?;
-        let source = self.linear_address(i, self.effective_address(i, next))?;
-        let mut data = [0u64; (BYTES / CHUNK as u64) as usize];
-        for (k, word) in data.iter_mut().enumerate() {
-            *word = self.read(source + k as u64 * CHUNK as u64, CHUNK)?;
-        }
         // The SDM makes the 64-byte store a single write, and no host has a 64-byte atomic
         // store for ordinary memory (aarch64's ST64B is for device memory and optional, wasm32
         // stops at 8 bytes). With the other vCPUs stopped, they see none of it or all of it.
@@ -1317,6 +1321,7 @@ impl Cpu {
             return Err(Exception::invalid_opcode());
         }
         self.fpu_check()?;
+        self.x87_pending_check()?;
         let source = if i.md == MODRM_MOD_REGISTER {
             self.mm_get(i.rm)
         } else {

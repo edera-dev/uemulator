@@ -65,8 +65,8 @@ use crate::cpu::flags::{
 use crate::cpu::sys::{CR8_MASK, CR8_TPR_SHIFT};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{
-    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, SEG_GS, Seg, TLB_ENTRIES_PER_MODE,
-    TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
+    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, FSW_ERROR_SUMMARY, SEG_GS, Seg,
+    TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
 mod host_float;
@@ -5746,16 +5746,16 @@ impl<'a> Gen<'a> {
             self.branch_if_backwards(backwards);
             let reads_source = matches!(insn.op, 0xa6 | 0xa7);
             if reads_source {
-                // The first operand waits in the frame while the second load's slow path
-                // clobbers the scratch registers.
-                self.mem_load(source, VALUE, size, false, insn_index, rip);
+                // [rdi] first, as the interpreter reads them. It waits in the frame while the
+                // second load's slow path clobbers the scratch registers.
+                self.mem_load(destination, VALUE, size, false, insn_index, rip);
                 self.a.st(mem(RSP, CARRY_IN_SLOT), VALUE, 8);
-            }
-            self.mem_load(destination, OPERAND, size, false, insn_index, rip);
-            if reads_source {
-                self.a.ld(ACC, mem(RSP, CARRY_IN_SLOT));
+                self.mem_load(source, VALUE, size, false, insn_index, rip);
+                self.a.mov_rr(ACC, VALUE, true);
+                self.a.ld(OPERAND, mem(RSP, CARRY_IN_SLOT));
                 self.step_register(GUEST_RSI, size);
             } else {
+                self.mem_load(destination, OPERAND, size, false, insn_index, rip);
                 self.read_reg(ACC, GUEST_RAX, false, size);
             }
             self.step_register(GUEST_RDI, size);
@@ -8706,6 +8706,10 @@ impl<'a> Gen<'a> {
                 self.test_control_bits(CR0, CR0_EM | CR0_TS);
                 self.a.jcc(NE, slow);
             }
+            // A pending x87 exception is #MF. Not once a block: x87 instructions of the same block
+            // can leave one.
+            self.test_control_bits(FSW, FSW_ERROR_SUMMARY as u64);
+            self.a.jcc(NE, slow);
             return (slow, resume);
         }
         let (gated, state) = match gate {
