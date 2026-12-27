@@ -1,5 +1,5 @@
 {
- "about": "files: the host that recorded each file of crates/uemulator/src/cpu/hwcorpus/data. The files older than this record are listed under the host that recorded alu, state, faults, crypto, system, addressing, strings, programs and moves again byte for byte; the others were not recorded again.",
+ "about": "files: the host that recorded each file of crates/uemulator/src/cpu/hwcorpus/data. The files older than this record are listed under the host that recorded alu, state, faults, crypto, system, addressing, strings, programs and moves again byte for byte; the others were not recorded again. executes: what provenance.py's probe found the host to execute, whatever CPUID says; for intel-6-207-2 and intel-6-85-7, which were gone when the probe was written, what their recordings show.",
  "hosts": {
   "intel-6-207-2": {
    "vendor": "GenuineIntel",
@@ -15,6 +15,23 @@
    "mxcsr_mask": "0xffff",
    "fdp_only_with_exceptions": true,
    "fcs_fds_deprecated": true,
+   "executes": [
+    "sha",
+    "gfni",
+    "vaes",
+    "vpclmulqdq",
+    "avx512_vbmi",
+    "avx512_vbmi2",
+    "avx512_ifma",
+    "avx512_bitalg",
+    "avx512_vpopcntdq",
+    "avx512_vnni",
+    "avx512_bf16",
+    "avx_vnni",
+    "avx512_fp16",
+    "movdiri",
+    "serialize"
+   ],
    "cpuid": {
     "0x0.0": {
      "what": "vendor and highest leaf",
@@ -213,6 +230,19 @@
    "mxcsr_mask": "0xffff",
    "fdp_only_with_exceptions": true,
    "fcs_fds_deprecated": true,
+   "hidden_features": "CPUID does not show SHA, GFNI, VAES, VPCLMULQDQ, VBMI, VBMI2, IFMA, BITALG and VPOPCNTDQ, but they execute, and give what intel-6-207-2 gives: the hypervisor hides them. Probe, do not ask CPUID.",
+   "executes": [
+    "sha",
+    "gfni",
+    "vaes",
+    "vpclmulqdq",
+    "avx512_vbmi",
+    "avx512_vbmi2",
+    "avx512_ifma",
+    "avx512_bitalg",
+    "avx512_vpopcntdq",
+    "avx512_vnni"
+   ],
    "cpuid": {
     "0x0.0": {
      "what": "vendor and highest leaf",
@@ -360,8 +390,173 @@
      "ecx": "0x00000000",
      "edx": "0x00000000"
     }
-   },
-   "hidden_features": "CPUID does not show SHA, GFNI, VAES, VPCLMULQDQ, VBMI, VBMI2, IFMA, BITALG and VPOPCNTDQ, but they execute, and give what intel-6-207-2 gives: the hypervisor hides them. Probe, do not ask CPUID."
+   }
+  },
+  "intel-6-85-7-number2": {
+   "vendor": "GenuineIntel",
+   "brand": "Intel(R) Xeon(R) Processor @ 2.80GHz",
+   "family": 6,
+   "model": 85,
+   "stepping": 7,
+   "microcode": "0x1",
+   "microcode_note": "as the hypervisor reports it; 0x1 is no real revision",
+   "hypervisor": true,
+   "kernel": "6.18.44-fc-v5705",
+   "xcr0": "0xe7",
+   "mxcsr_mask": "0xffff",
+   "fdp_only_with_exceptions": true,
+   "fcs_fds_deprecated": true,
+   "executes": [
+    "avx512_vnni"
+   ],
+   "cpuid": {
+    "0x0.0": {
+     "what": "vendor and highest leaf",
+     "eax": "0x0000000d",
+     "ebx": "0x756e6547",
+     "ecx": "0x6c65746e",
+     "edx": "0x49656e69"
+    },
+    "0x1.0": {
+     "what": "family, model, stepping and features",
+     "eax": "0x00050657",
+     "ecx": "0xfffa3203",
+     "edx": "0x1f8bfbff"
+    },
+    "0x7.0": {
+     "what": "structured features",
+     "eax": "0x00000000",
+     "ebx": "0xd19f2ffb",
+     "ecx": "0x00000804",
+     "edx": "0xac000400"
+    },
+    "0x7.1": {
+     "what": "structured features",
+     "eax": "0x00000000",
+     "ebx": "0x00000000",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0x7.2": {
+     "what": "structured features",
+     "eax": "0x00000000",
+     "ebx": "0x00000000",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0xd.0": {
+     "what": "XCR0 components and the size of the area",
+     "eax": "0x000000e7",
+     "ebx": "0x00000a80",
+     "ecx": "0x00000a80",
+     "edx": "0x00000000"
+    },
+    "0xd.1": {
+     "what": "xsaveopt, xsavec, xgetbv1, xsaves",
+     "eax": "0x0000000f",
+     "ebx": "0x00000980",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0xd.2": {
+     "what": "size and offset of a state component",
+     "eax": "0x00000100",
+     "ebx": "0x00000240",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0xd.5": {
+     "what": "size and offset of a state component",
+     "eax": "0x00000040",
+     "ebx": "0x00000440",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0xd.6": {
+     "what": "size and offset of a state component",
+     "eax": "0x00000200",
+     "ebx": "0x00000480",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0xd.7": {
+     "what": "size and offset of a state component",
+     "eax": "0x00000400",
+     "ebx": "0x00000680",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0xd.9": {
+     "what": "size and offset of a state component",
+     "eax": "0x00000000",
+     "ebx": "0x00000000",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0xd.17": {
+     "what": "size and offset of a state component",
+     "eax": "0x00000000",
+     "ebx": "0x00000000",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0xd.18": {
+     "what": "size and offset of a state component",
+     "eax": "0x00000000",
+     "ebx": "0x00000000",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0x40000000.0": {
+     "what": "hypervisor",
+     "eax": "0x40000001",
+     "ebx": "0x4b4d564b",
+     "ecx": "0x564b4d56",
+     "edx": "0x0000004d"
+    },
+    "0x80000000.0": {
+     "what": "highest extended leaf",
+     "eax": "0x80000008",
+     "ebx": "0x00000000",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0x80000001.0": {
+     "what": "extended features",
+     "eax": "0x00000000",
+     "ebx": "0x00000000",
+     "ecx": "0x00000121",
+     "edx": "0x2c100800"
+    },
+    "0x80000002.0": {
+     "what": "brand string",
+     "eax": "0x65746e49",
+     "ebx": "0x2952286c",
+     "ecx": "0x6f655820",
+     "edx": "0x2952286e"
+    },
+    "0x80000003.0": {
+     "what": "brand string",
+     "eax": "0x6f725020",
+     "ebx": "0x73736563",
+     "ecx": "0x4020726f",
+     "edx": "0x382e3220"
+    },
+    "0x80000004.0": {
+     "what": "brand string",
+     "eax": "0x7a484730",
+     "ebx": "0x00000000",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0x80000008.0": {
+     "what": "address sizes and extended features",
+     "eax": "0x002e302e",
+     "ebx": "0x0100d000",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    }
+   }
   }
  },
  "files": {
@@ -412,6 +607,12 @@
   "traces.bin": "intel-6-207-2",
   "undefined.bin": "intel-6-207-2",
   "undefined_state.bin": "intel-6-207-2",
+  "vector_evex.bin": "intel-6-85-7",
+  "vector_found.bin": "intel-6-85-7",
+  "vector_hidden.bin": "intel-6-85-7",
+  "vector_immediates.bin": "intel-6-85-7",
+  "vector_legacy.bin": "intel-6-85-7",
+  "vector_vex.bin": "intel-6-85-7",
   "x87.bin": "intel-6-207-2"
  }
 }
