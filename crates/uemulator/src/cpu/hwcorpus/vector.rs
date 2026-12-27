@@ -425,7 +425,7 @@ impl Draws {
         for i in 0..N {
             let draw = self.rng.next();
             values[i] = if i > 0 && draw.is_multiple_of(4) {
-                values[(draw >> 2) as usize % i]
+                values[((draw >> 2) % i as u64) as usize]
             } else {
                 ((draw >> 2) % INDEX_RANGE) as i32 - INDEX_BIAS
             };
