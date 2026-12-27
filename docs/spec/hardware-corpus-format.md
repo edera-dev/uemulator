@@ -404,6 +404,72 @@ rip is stored as its exclusive or with where it would be anyway: the end of the 
 
 The mask has the arithmetic flags that both manuals define after this instruction with this input, and in bit 1 whether they define its registers and memory: that is clear for `bsf` and `bsr` of zero, `shld` and `shrd` of 16 bits by more than 16, `bswap` of 16 bits, and a `popa` that faults half way. Bit 5 says the same of bits 63:32 of rcx, rsi and rdi: clear for a repeated string instruction with a 67 prefix in 64-bit code that has no element to do or faults on the first. Intel's processors clear the upper halves even then; AMD's leave them. The bits of RFLAGS outside 0x8d5 are always defined. After an exception all flags are, whatever the mask says of them; bits 1 and 5 still count. What is not defined is recorded all the same: it is what this processor did.
 
+## Floating point
+
+`varint` is LEB128 as above, `string` is a u8 length and UTF-8. A number of the 80-bit format is 10 bytes.
+
+### HWF1: operations as tables (`float_arithmetic`, `float_conversions`, `float_functions`, `float_x87`)
+
+A table is one function: for each case (a tuple of operands) and each mode (a control word) the result and the exception flags. With it go the instruction forms that computed exactly that on the processor.
+
+The file is `HWF1`; a u16 count of operand sets, each a u32 length and its bytes; a u16 count of tables, each a string name, a u32 length and its bytes.
+
+An operand set:
+
+| field | type | |
+|---|---|---|
+| arity | u8 | 1 to 3 |
+| sizes | u8 each | bytes of a value of each operand |
+| lists | per operand: u16 count, the values | |
+| explicit count | u32 | |
+| explicit | | rows, a value of each operand |
+
+The cases are the product of the lists, the last operand changing fastest (none if the lists are empty), then the explicit rows.
+
+A table:
+
+| field | type | |
+|---|---|---|
+| operand set | u16 | |
+| result size | u8 | bytes; 0 if there are only flags |
+| status kind | u8 | 0 none, 1 the low six bits of MXCSR, 2 the x87 status word without TOP |
+| compared | u16 | the status bits that both vendors define; the recorded status has the others too |
+| modes | u8 count, u32 each | MXCSR, or FCW with status kind 2. Every exception is masked |
+| forms | u16 count | each: string name, u16 length, code, u8 lanes, u8 rounding, u8 quiet |
+| streams | one per mode | |
+| unmasked groups | u16 count | |
+
+What the operands are: operand 0 is the first source, 1 the second and 2 the third (for a fused operation, a×b+c whatever register each is in; for `vfixupimm`, the destination, the source and the table). For x87 0 is ST(0) or the value loaded or stored, 1 is ST(1) or the memory operand. A compare has as its result all ones or zero, also where the instruction writes an opmask bit. The compares into RFLAGS have two bytes: OF, then the byte `lahf` stores (SF, ZF, AF, PF, CF, with bit 1 set). A name ends in the immediate operand, if there is one, before the `_`. The operands of `addsub`, `hadd`, `hsub`, `dp`, `fmaddsub` and `fmsubadd` are whole 128-bit vectors.
+
+A stream is u8 reference, u8 kind, u32 entry count, u32 length, and the entries. It starts from the results and flags of the mode `reference`, or from zeros (0xff), and each entry changes one case: a varint, how many cases to skip since the last entry, then
+
+- kind 0: a varint to xor to the status, and the result, raw;
+- kind 1: a varint `t`. The result is increased by the signed number `t >> 1` stands for (n even: n/2; odd: -(n+1)/2), modulo 2^(8×size). If `t` is odd, a varint to xor to the status follows.
+
+A form handles `lanes` cases at a time, and the status word it leaves is the OR of theirs. `rounding` 0 to 3 is an embedded rounding mode (the result is the one of the mode that has it in place of MXCSR's), 0xff none. A `quiet` form (`{er}`, `{sae}`) leaves the flags alone. Its code is a loop that may be put anywhere: rsi, rdx and rcx point at the arrays of the operands, r8 at the control word, r9 has the number of vectors, results go to rdi and a u32 status per vector to rbx; it ends in `hlt`. An 80-bit value takes 16 bytes of an array, any other its size.
+
+An unmasked group is u16 form, u8 sink, u8 preloaded, u16 length and code (the same without the loop and the stores), u16 count, and the cases: u16 start, u16 stride, u8 mode, u8 masks, u8 status. The lanes hold the cases `start + n×stride` modulo the number of cases. `masks` replaces the six mask bits of the mode's MXCSR. `status` has the flags afterwards, and 0x40 if the instruction raised #XM. The destination is then as it was: `sink` 0 zmm0, 1 k1, 2 rax, 3 RFLAGS; before the instruction every byte of the first three is 0xa5 and RFLAGS has ZF and PF, except that zmm0 holds the operand `preloaded` (0xff none) with zeros above. Without #XM it holds the table's result.
+
+### HWI1: x87 register stacks (`float_images`, `float_wrapped`)
+
+Not the format of `integer.bin`, which has the same magic: go by the name of the file.
+
+`HWI1`; a u16 count of values and the values, 10 bytes each; a u16 count of memory operands and those, 10 bytes each; a u16 count of groups. A group is a string name, what to compare, u16 code length, u16 case count, the code, and the cases. What to compare is three pairs of u16 FSW bits and u8 bits of the byte `lahf` stores: the third is for a case whose FSW afterwards has IE, DE or ZE raised and not masked, else the second for one with IE raised or a quiet NaN in ST(0), else the first. The bits left out are undefined, or the recording host does not do what the manuals say.
+
+| field | type | |
+|---|---|---|
+| FCW, FSW | u16 each | |
+| in use | u8 | a bit for each physical register that is not empty |
+| registers | 8 u8 | indices into the values, by physical register |
+| memory | u8 | index into the memory operands |
+| FSW, tag word | u16 each | afterwards; the full tag word as fnsave stores it |
+| changed | u8 | a bit for each physical register whose contents changed |
+| contents | per bit | u8 index into the values, or 0xff and 10 bytes |
+| flags | 2 bytes | OF, then the byte `lahf` stores |
+| memory changed | u8 | 1: the 10 bytes at the operand follow |
+
+FCW does not change. The code is a loop of `frstor [rsi]`, `cmp r9, r9`, the instruction with `[rdx]` as its memory operand, and `fnsave [rdi]`. The instruction pointers in the image are not recorded.
+
 ## Vector forms (`vector_*.bin`)
 
 One instruction with several starting states, in a few dozen bytes a case. `vector_runner.c` records them, `vector.rs` replays them and `vector.py` drives both.

@@ -126,15 +126,21 @@ const ROUND_TOWARD_ZERO: u32 = 3;
 /// #XM, raised for an unmasked SIMD floating-point exception when CR4.OSXMMEXCPT is set.
 const VECTOR_SIMD_FLOATING_POINT: u8 = 19;
 
+/// From the exception flags of one stage of an instruction to the next one's in `FpEnv::flags`.
+const FLAG_STAGE_SHIFT: u32 = 8;
+
 /// Rounding mode, DAZ/FTZ and the exception flags one instruction raises. The flags are merged
 /// into MXCSR (and checked against the masks) by `Cpu::fp_commit` only after every lane is done,
 /// so an unmasked exception leaves the destination untouched.
+#[derive(Clone, Copy)]
 struct FpEnv {
     rounding: u32,
     denormals_are_zero: bool,
     flush_to_zero: bool,
     underflow_masked: bool,
     overflow_masked: bool,
+    /// The exceptions raised, as MXCSR has them. dpps and dppd, which compute in stages, keep the
+    /// later stages' in the bytes above (`FLAG_STAGE_SHIFT`).
     flags: u32,
     /// MXCSR already holds the precision flag and masks it, the steady state of float-heavy code:
     /// whether this instruction is inexact cannot change MXCSR or raise anything, so the host
@@ -1119,6 +1125,15 @@ impl Cpu {
     }
 
     fn commit_fp_flags(&mut self, raised: u32) -> ExecResult<()> {
+        let mut stages = raised;
+        while stages >> FLAG_STAGE_SHIFT != 0 {
+            self.commit_fp_stage(stages & MXCSR_EXCEPTION_FLAGS)?;
+            stages >>= FLAG_STAGE_SHIFT;
+        }
+        self.commit_fp_stage(stages)
+    }
+
+    fn commit_fp_stage(&mut self, raised: u32) -> ExecResult<()> {
         let enabled = !(self.mxcsr >> MXCSR_MASK_SHIFT) & MXCSR_EXCEPTION_FLAGS;
         // An unmasked pre-computation exception (invalid, denormal, divide-by-zero) stops the
         // instruction before any result is rounded, so no post-computation flag (overflow,

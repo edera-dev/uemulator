@@ -97,6 +97,7 @@ census!(
     compiled64,
     crypto,
     faults,
+    float_sequences,
     flow,
     lanes,
     mmx,

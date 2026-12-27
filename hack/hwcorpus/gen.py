@@ -26,6 +26,7 @@ import categories_undefined_state
 import categories_user
 import code16
 import compiled
+import float_sequences
 import opcode_map
 import programs
 import sequences
@@ -50,6 +51,7 @@ GROUPED = {
     **categories_undefined_state.CATEGORIES,
     **categories_user.CATEGORIES,
     **compiled.CATEGORIES,
+    **float_sequences.CATEGORIES,
     **sequences.CATEGORIES,
     **smc_categories.CATEGORIES,
     **sweep.CATEGORIES,

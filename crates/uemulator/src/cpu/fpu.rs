@@ -547,6 +547,8 @@ impl Cpu {
             if pops {
                 self.fpop();
             }
+        } else {
+            env.forget_rounding();
         }
         self.x87_finish(&env);
         Ok(())

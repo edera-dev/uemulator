@@ -240,6 +240,15 @@ impl Env {
         self.unmasked() & (PRE_COMPUTATION | EXCEPTION_OVERFLOW | EXCEPTION_UNDERFLOW) == 0
     }
 
+    /// An unmasked overflow or underflow of a store to memory leaves the value in its register as
+    /// it was, so nothing was inexact and C1 is clear.
+    pub(super) fn forget_rounding(&mut self) {
+        if self.flags & EXCEPTION_STACK_FAULT == 0 {
+            self.flags &= !EXCEPTION_PRECISION;
+            self.condition_1 = Some(false);
+        }
+    }
+
     pub(super) fn stack_underflow(&mut self) {
         self.flags |= EXCEPTION_INVALID | EXCEPTION_STACK_FAULT;
         self.condition_1 = Some(false);
@@ -858,7 +867,8 @@ pub(super) fn remainder(
             env.forget_denormal(before);
             return done(env.invalid());
         }
-        (Kind::Zero, _) | (_, Kind::Infinity) => return done(dividend),
+        (Kind::Zero, _) => return done(dividend),
+        (_, Kind::Infinity) => return done(unchanged(&x)),
         _ => {}
     }
     let difference = x.exponent - y.exponent;
@@ -868,14 +878,19 @@ pub(super) fn remainder(
         let scaled = (x.significand as u128) << step;
         let left = scaled % y.significand as u128;
         return Remainder {
-            value: exact_remainder(x.sign, x.exponent - step, left),
+            value: exact_remainder(env, x.sign, x.exponent - step, left),
             quotient: 0,
             partial: true,
         };
     }
     if difference < -1 || (difference < 0 && !nearest) {
         // |x| < |y| / 2 (or < |y| when truncating): the quotient is 0 and x is the remainder.
-        return done(dividend);
+        return done(exact_remainder(
+            env,
+            x.sign,
+            x.exponent,
+            x.significand as u128,
+        ));
     }
     // Both significands in units of the smaller exponent's last bit. The difference is below 64,
     // so neither shift reaches bit 128.
@@ -894,21 +909,28 @@ pub(super) fn remainder(
         sign = x.sign;
     }
     Remainder {
-        value: exact_remainder(sign, base, left),
+        value: exact_remainder(env, sign, base, left),
         quotient: quotient as u64,
         partial: false,
     }
 }
 
-/// `left` x 2^(exponent - 63), which is exact in extended precision (possibly as a denormal).
-fn exact_remainder(sign: bool, exponent: i32, left: u128) -> Extended {
+/// What fprem by an infinity and fscale by zero make of a finite value: a denormal is not an
+/// underflow even with that unmasked, unlike in every other case where it is the result.
+fn unchanged(x: &Unpacked) -> Extended {
+    let mut masked = Env::new(EXCEPTION_FLAGS);
+    exact_remainder(&mut masked, x.sign, x.exponent, x.significand as u128)
+}
+
+/// `left` x 2^(exponent - 63), which is exact in extended precision (possibly as a denormal, which
+/// is an underflow when that is unmasked). A pseudo-denormal comes out as the normal number it is.
+fn exact_remainder(env: &mut Env, sign: bool, exponent: i32, left: u128) -> Extended {
     if left == 0 {
         return Extended::zero(sign);
     }
     let leading = leading_bit(left);
-    let mut scratch = Env::new(EXCEPTION_FLAGS);
     round_extended(
-        &mut scratch,
+        env,
         EXTENDED_PRECISION_BITS,
         sign,
         exponent - 63 + leading as i32,
@@ -931,13 +953,13 @@ pub(super) fn scale(env: &mut Env, value: Extended, scale: Extended) -> Extended
         (Kind::Zero | Kind::Infinity, _) => return value,
         (_, Kind::Infinity) if s.sign => return Extended::zero(x.sign),
         (_, Kind::Infinity) => return Extended::infinity(x.sign),
+        (_, Kind::Zero) => return unchanged(&x),
         _ => {}
     }
-    let count = match s.kind {
-        Kind::Zero => 0,
-        _ if s.exponent < 0 => 0,
-        _ if s.exponent >= 17 => SCALE_LIMIT,
-        _ => ((s.significand >> (63 - s.exponent)) as i64).min(SCALE_LIMIT),
+    let count = match s.exponent {
+        ..0 => 0,
+        17.. => SCALE_LIMIT,
+        exponent => ((s.significand >> (63 - exponent)) as i64).min(SCALE_LIMIT),
     };
     let count = if s.sign { -count } else { count };
     round_extended(
