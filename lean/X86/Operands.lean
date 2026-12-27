@@ -18,38 +18,19 @@ def offsetOf (m : MemOperand) : Exec M Address := do
   let base := if m.ripRelative then s.rip else part m.base
   return m.addressWidth.truncate (base + part m.index <<< m.scale + m.displacement)
 
-/-- An operand based on rsp or rbp goes through SS by default. -/
-def MemOperand.through (m : MemOperand) (mode : CodeMode) : Through :=
-  match m.segment with
-  | some .ss => .stack
-  | some _ => .data
-  | none =>
-    if m.base = some .rsp ∨ m.base = some .rbp then .stack
-    -- with no base register the default is DS in either mode
-    else match mode with | .long64 | .compat32 => .data
+/-- An operand based on rsp or rbp goes through ss, any other through ds. -/
+def MemOperand.through (m : MemOperand) : Segment :=
+  m.segment.getD (if m.base = some .rsp ∨ m.base = some .rbp then .ss else .ds)
 
-/-- The segment's part of an address. The recorder's process has flat segments and a GS base of
-zero; its FS base was its thread pointer, which the corpus does not record. -/
-def throughSegment (segment : Option Segment) (writes : Bool) : Exec M Unit := do
-  match segment, (← get).mode with
-  | some .fs, .long64 => notModelled "fs base"
-  -- null selectors
-  | some .fs, .compat32 | some .gs, .compat32 => raise (.protection 0)
-  -- a code segment is not writable
-  | some .cs, .compat32 => if writes then raise (.protection 0)
-  | _, _ => pure ()
-
-def addressOf (m : MemOperand) (writes : Bool) : Exec M (Through × Address) := do
-  let a ← offsetOf m
-  throughSegment m.segment writes
-  return (m.through (← get).mode, a)
+/-- An operand's segment and offset. -/
+def addressOf (m : MemOperand) : Exec M (Segment × Address) := do return (m.through, ← offsetOf m)
 
 def readOperand (w : Width) : Operand → Exec M (BitVec w.bits)
   | .reg r => getReg w r
   | .high r => return (((← get).reg r) >>> 8).setWidth _
   | .imm v => return v.setWidth _
   | .mem m => do
-    let (through, a) ← addressOf m false
+    let (through, a) ← addressOf m
     load through w a
 
 def writeRegister (w : Width) (dst : Operand) (value : BitVec w.bits) : Exec M Unit := do
@@ -63,7 +44,7 @@ def writeRegister (w : Width) (dst : Operand) (value : BitVec w.bits) : Exec M U
 def writeOperand (w : Width) (dst : Operand) (value : BitVec w.bits) : Exec M Unit := do
   match dst with
   | .mem m =>
-    let (through, a) ← addressOf m true
+    let (through, a) ← addressOf m
     store through w a value
   | _ => writeRegister w dst value
 
@@ -73,38 +54,85 @@ def modifyOperand (w : Width) (dst : Operand) :
     Exec M (BitVec w.bits × (BitVec w.bits → Exec M Unit)) := do
   match dst with
   | .mem m =>
-    let (through, a) ← addressOf m true
-    checkAccess through .write a w.bytes
+    let (through, a) ← addressOf m
+    discard <| checkAccess through .write a w.bytes
     return (← load through w a, store through w a)
   | _ => return (← readOperand w dst, writeRegister w dst)
 
 /-! ### The stack -/
 
-def stackAddress (a : BitVec 64) : Exec M Address :=
-  return match (← get).mode with
-    | .long64 => a
-    | .compat32 => Width.b32.truncate a
+/-- How much of rsp is the stack pointer. -/
+def State.stackWidth (s : State M) : Width :=
+  if s.mode = .long64 then .b64 else if (s.segment .ss).big then .b32 else .b16
 
-def setRsp (value : BitVec 64) : Exec M Unit := do setReg .b64 .rsp (← stackAddress value)
+def stackAddress (a : BitVec 64) : Exec M Address := return (← get).stackWidth.truncate a
+
+/-- A 16-bit stack pointer leaves the rest of rsp alone. -/
+def setRsp (value : BitVec 64) : Exec M Unit := do
+  setReg (← get).stackWidth .rsp (value.setWidth _)
 
 def pushValue (w : Width) (value : BitVec w.bits) : Exec M Unit := do
   let a ← stackAddress ((← get).reg .rsp - BitVec.ofNat 64 w.bytes)
-  store .stack w a value
+  store .ss w a value
   setRsp a
 
 def popValue (w : Width) : Exec M (BitVec w.bits) := do
   let a ← stackAddress ((← get).reg .rsp)
-  let value ← load .stack w a
+  let value ← load .ss w a
   setRsp (a + BitVec.ofNat 64 w.bytes)
   return value
 
-/-- A misaligned operand is #GP before its pages are looked at. -/
+/-- The linear address of an operand. A misaligned one is #GP before its pages are looked at. -/
 def vectorAddress (m : MemOperand) (access : Access) (count : Nat) (aligned : Bool) :
     Exec M Address := do
-  let (through, a) ← addressOf m (access = .write)
+  let (segment, offset) ← addressOf m
+  let a ← linearAddress segment access offset count
   if aligned ∧ a.toNat % count ≠ 0 then raise (.protection 0)
-  checkAccess through access a count
+  checkPages access a count
   return a
+
+/-! ### Control flow -/
+
+/-- A branch target cut to the width of rip that the operand size gives it, which has to be in the
+code segment. A target outside the canonical range is #GP at the branch, as the SDM has it (AMD's
+processors fault on fetching from it instead). -/
+def branchTarget (w : Width) (target : BitVec 64) : Exec M Address := do
+  let target := w.truncate target
+  let s ← get
+  let inside := if s.mode = .long64 then canonical target else (s.segment .cs).contains target 1
+  if !inside then raise (.protection 0)
+  return target
+
+/-- The target of a call. One outside the segment is #GP, and the processors measured have by then
+written the return address below the stack pointer, which stays. -/
+def callTarget (w : Width) (target : BitVec 64) : Exec M Address := do
+  if (← get).mode = .long64 then branchTarget w target
+  else afterEffect "a call out of the code segment" (branchTarget w target)
+
+def branch (w : Width) (target : BitVec 64) : Exec M Unit := do
+  let target ← branchTarget w target
+  modify ({ · with rip := target })
+
+def branchBy (w : Width) (offset : BitVec 64) : Exec M Unit := do
+  branch w ((← get).rip + offset)
+
+/-! ### Flags -/
+
+def Flags.setLow (f : Flags) (v : BitVec 64) : Flags :=
+  { f with cf := some (v.getLsbD 0), pf := some (v.getLsbD 2), af := some (v.getLsbD 4)
+           zf := some (v.getLsbD 6), sf := some (v.getLsbD 7) }
+
+/-- TF and AC: ring 3 may set them, and nothing here models what they do. -/
+def unmodelledFlags : BitVec 64 := 0x40100#64
+
+/-- RFLAGS from the stack, as ring 3 may change it: IF and IOPL stay, without a word. -/
+def loadFlags (w : Width) (value : BitVec 64) : Exec M Unit := do
+  if value &&& unmodelledFlags &&& (if w = .b16 then 0xffff else -1) ≠ 0 then
+    notModelled "popf of a system flag"
+  let f ← getFlags
+  setFlags { f.setLow value with
+    of := some (value.getLsbD 11), df := value.getLsbD 10, nt := value.getLsbD 14
+    id := if w = .b16 then f.id else value.getLsbD 21 }
 
 def condition (c : Condition) : Exec M Bool := do
   known (c.holds (← getFlags)) "flags"

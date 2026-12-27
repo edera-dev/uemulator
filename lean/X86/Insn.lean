@@ -7,10 +7,6 @@ import X86.Extended
 
 namespace X86
 
-inductive Segment where
-  | es | cs | ss | ds | fs | gs
-deriving DecidableEq, Repr
-
 structure MemOperand where
   base : Option Reg
   index : Option Reg
@@ -346,6 +342,26 @@ inductive StateInsn where
   | flushLine (m : MemOperand)
 deriving Repr
 
+/-- Segment registers, selectors and far transfers. -/
+inductive SegmentInsn where
+  | store (w : Width) (dst : Operand) (segment : Segment)
+  | load (segment : Segment) (src : Operand)
+  | push (w : Width) (segment : Segment)
+  | pop (w : Width) (segment : Segment)
+  /-- lds, les, lfs, lgs and lss. -/
+  | loadPointer (w : Width) (segment : Segment) (dst : Reg) (m : MemOperand)
+  | farBranch (call : Bool) (w : Width) (selector : BitVec 16) (offset : BitVec 64)
+  | farIndirect (call : Bool) (w : Width) (m : MemOperand)
+  | farReturn (w : Width) (release : BitVec 64)
+  | interruptReturn (w : Width)
+  | accessRights (w : Width) (dst : Reg) (src : Operand)
+  | limitOf (w : Width) (dst : Reg) (src : Operand)
+  | verify (write : Bool) (src : Operand)
+  | adjustPrivilege (dst src : Operand)
+  | readBase (w : Width) (segment : Segment) (dst : Reg)
+  | writeBase (w : Width) (segment : Segment) (src : Reg)
+deriving Repr
+
 inductive Insn where
   | alu (op : AluOp) (w : Width) (dst src : Operand)
   | test (w : Width) (a b : Operand)
@@ -376,7 +392,7 @@ inductive Insn where
   | pushf (w : Width)
   | popf (w : Width)
   | leave (w : Width)
-  | enter (w : Width) (size : BitVec 64)
+  | enter (w : Width) (size : BitVec 64) (level : Nat)
   | cmov (c : Condition) (w : Width) (dst : Reg) (src : Operand)
   | setcc (c : Condition) (dst : Operand)
   | jcc (c : Condition) (w : Width) (offset : BitVec 64)
@@ -407,10 +423,23 @@ inductive Insn where
   /-- `opcode` is what the x87 records of itself: the low bits of the first byte, and ModRM. -/
   | x87 (opcode : BitVec 11) (insn : X87Insn)
   | state (insn : StateInsn)
+  | segment (insn : SegmentInsn)
+  | pushAll (w : Width)
+  | popAll (w : Width)
+  /-- #BR if an index is outside the two bounds in memory. -/
+  | bound (w : Width) (index : Reg) (m : MemOperand)
+  /-- int3's relative for OF. -/
+  | into
   | nop
   | hlt
   | int3
   | ud2
 deriving Repr
+
+/-- Whether interrupts and the trap of TF wait until the instruction after this one, so that a new ss
+and esp can be loaded together. lss, which loads both, does not need it. -/
+def Insn.holdsTraps : Insn → Bool
+  | .segment (.load .ss _) | .segment (.pop _ .ss) => true
+  | _ => false
 
 end X86

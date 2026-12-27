@@ -30,7 +30,17 @@ end Reg
 inductive CodeMode where
   | long64
   | compat32
+  /-- 16-bit protected mode, which is compatibility mode with other defaults. -/
+  | compat16
 deriving DecidableEq, Repr, Inhabited
+
+/-- In the order of their encodings. -/
+inductive Segment where
+  | es | cs | ss | ds | fs | gs
+deriving DecidableEq, Repr, Inhabited
+
+def Segment.index : Segment → Fin 6
+  | .es => 0 | .cs => 1 | .ss => 2 | .ds => 3 | .fs => 4 | .gs => 5
 
 inductive Access where
   | read | write | fetch
@@ -51,7 +61,10 @@ class Memory (M : Type) where
 inductive Exception where
   | divide
   | breakpoint
+  | overflow
+  | bound
   | invalidOpcode
+  | segmentNotPresent (code : BitVec 32)
   | stack (code : BitVec 32)
   | protection (code : BitVec 32)
   | page (code : BitVec 32) (address : Address)
@@ -90,6 +103,47 @@ structure X87 where
   /-- Registers with a result that the manuals do not give to the last bit. -/
   openRegisters : BitVec 8 := 0
 
+/-! ### Segments (SDM vol. 3, 3.4 and 5.1) -/
+
+/-- What a segment may be used for. -/
+inductive SegmentKind where
+  /-- A null selector was loaded. -/
+  | null
+  | data (writable expandsDown : Bool)
+  | code (readable conforming : Bool)
+deriving DecidableEq, Repr
+
+/-- A segment register: the selector and what was read from its descriptor when it was loaded. -/
+structure SegmentRegister where
+  selector : BitVec 16
+  base : Address := 0
+  /-- `false` for a base that a recording does not have. -/
+  baseKnown : Bool := true
+  /-- The last offset, or before the first of a segment that expands down. -/
+  limit : BitVec 32 := 0
+  kind : SegmentKind := .null
+  /-- D or B: 32-bit code, a 32-bit stack pointer, or an expand-down segment that ends at 4 GiB. -/
+  big : Bool := false
+
+/-- Whether `count` bytes at `offset` are in the segment. -/
+def SegmentRegister.contains (r : SegmentRegister) (offset : Address) (count : Nat) : Bool :=
+  let first := offset.toNat
+  let last := first + count - 1
+  match r.kind with
+  | .data _ true => first > r.limit.toNat && last ≤ (if r.big then 0xffffffff else 0xffff)
+  | _ => last ≤ r.limit.toNat
+
+def SegmentRegister.allows (r : SegmentRegister) (access : Access) : Bool :=
+  match r.kind, access with
+  | .data _ _, .read | .data true _, .write | .code true _, .read | .code _ _, .fetch => true
+  | _, _ => false
+
+/-- The descriptor tables, by index. A program sees them only through the instructions that load or
+ask about a selector. -/
+structure DescriptorTables where
+  global : Array (BitVec 64) := #[]
+  localTable : Array (BitVec 64) := #[]
+
 /-- What the manuals leave to the processor and the model has to be told. These are the processors
 the corpus was recorded on. -/
 structure Processor where
@@ -108,6 +162,10 @@ structure Processor where
   mxcsrMask : BitVec 32 := 0xffff
   /-- The state components the operating system has enabled. -/
   xcr0 : BitVec 64 := 0x600e7
+  /-- Loading a null selector into fs or gs in 64-bit code makes the base zero. -/
+  nullClearsBase : Bool := true
+  /-- A push or pop of a segment register uses only the low word of a wider slot. -/
+  selectorsUseOneWord : Bool := true
 
 structure State (M : Type) where
   gpr : Vector (BitVec 64) 16
@@ -121,7 +179,10 @@ structure State (M : Type) where
   opmask : Vector (BitVec 64) 8
   x87 : X87
   mode : CodeMode
+  /-- es, cs, ss, ds, fs and gs. -/
+  segments : Vector SegmentRegister 6
   mem : M
+  tables : DescriptorTables := {}
   processor : Processor := {}
   /-- Between the iterations of a repeated cmps or scas, the flags from before it: a fault gives
   these back (SDM vol. 2, REP). -/
@@ -135,6 +196,15 @@ variable {M : Type}
 def raise {α} (e : Exception) : Exec M α := throw (.exception e)
 def notModelled {α} (what : String) : Exec M α := throw (.notModelled what)
 def unspecified {α} (what : String) : Exec M α := throw (.unspecified what)
+
+/-- A part of an instruction that comes after another one has taken effect. If it faults, what the
+first has done is there on some processors and is not on others. -/
+def afterEffect {α} (what : String) (x : Exec M α) : Exec M α := fun s =>
+  match x s with
+  | .error (.exception _) => .error (.unspecified what)
+  | r => r
+
+def State.segment (s : State M) (segment : Segment) : SegmentRegister := s.segments[segment.index]
 
 def State.reg (s : State M) (r : Reg) : BitVec 64 := s.gpr[r]
 
@@ -183,32 +253,54 @@ def pageFaultCode (access : Access) (present : Bool) : BitVec 32 :=
 
 def pageMask : BitVec 64 := 0xfff#64
 
-/-- Which segment an access goes through, as far as faults care: a non-canonical stack address
-is #SS, any other #GP. -/
-inductive Through where
-  | stack
-  | data
-deriving DecidableEq, Repr
+/-- The exception of an access outside its segment or the canonical addresses. -/
+def outsideSegment (segment : Segment) : Exception :=
+  if segment = .ss then .stack 0 else .protection 0
 
-/-- Checks `size` bytes (at least 1, at most a page) at `a` before any of them is touched. -/
-def checkAccess [Memory M] (through : Through) (access : Access) (a : Address) (size : Nat) :
-    Exec M Unit := do
+/-- Bits 31:0 of an address, which is all that is left of one outside 64-bit code. -/
+def lowHalf (a : Address) : Address := (a.setWidth 32).setWidth 64
+
+/-- The linear address of `size` bytes (at least 1) at `offset` in a segment, which has to allow the
+access. -/
+def linearAddress (segment : Segment) (access : Access) (offset : Address) (size : Nat) :
+    Exec M Address := do
   let s ← get
-  let last := a + BitVec.ofNat 64 (size - 1)
-  let outside : Exec M Unit :=
-    raise (match through with | .stack => .stack 0 | .data => .protection 0)
+  let r := s.segment segment
+  let outside : Exec M Unit := raise (outsideSegment segment)
   match s.mode with
-  | .long64 => if !canonical a || !canonical last then outside
-  -- flat segments: an operand may not run past 4 GiB
-  | .compat32 => if last.ult a || (0xffffffff#64).ult last then outside
+  | .long64 =>
+    -- only fs and gs have a base
+    let a ← if segment = .fs || segment = .gs then do
+        if !r.baseKnown then notModelled "fs base"
+        pure (r.base + offset)
+      else pure offset
+    if !canonical a || !canonical (a + BitVec.ofNat 64 (size - 1)) then outside
+    return a
+  | _ =>
+    if !r.allows access then raise (.protection 0)
+    if !r.contains offset size then outside
+    let a := lowHalf (r.base + offset)
+    if a.toNat + size > 2 ^ 32 then notModelled "an operand across the end of the linear addresses"
+    return a
+
+/-- Whether the page tables allow all of `size` bytes at `a`, at most a page. -/
+def checkPages [Memory M] (access : Access) (a : Address) (size : Nat) : Exec M Unit := do
+  let s ← get
   let check (at' : Address) : Exec M Unit :=
     match Memory.permission s.mem at' access with
     | .allowed => pure ()
     | .notPresent => raise (.page (pageFaultCode access false) at')
     | .protection => raise (.page (pageFaultCode access true) at')
   check a
-  let lastPage := last &&& ~~~pageMask
+  let lastPage := (a + BitVec.ofNat 64 (size - 1)) &&& ~~~pageMask
   if lastPage != a &&& ~~~pageMask then check lastPage
+
+/-- Checks an access before any of its bytes is touched, and gives its linear address. -/
+def checkAccess [Memory M] (segment : Segment) (access : Access) (offset : Address) (size : Nat) :
+    Exec M Address := do
+  let a ← linearAddress segment access offset size
+  checkPages access a size
+  return a
 
 /-- `count` bytes, little-endian. -/
 def readBytes [Memory M] (m : M) (a : Address) : (count : Nat) → BitVec 64
@@ -219,14 +311,14 @@ def writeBytes [Memory M] (m : M) (a : Address) (value : BitVec 64) : (count : N
   | 0 => m
   | n + 1 => writeBytes (Memory.write m a (value.setWidth 8)) (a + 1) (value >>> 8) n
 
-def load [Memory M] (through : Through) (width : Width) (a : Address) :
+def load [Memory M] (segment : Segment) (width : Width) (offset : Address) :
     Exec M (BitVec width.bits) := do
-  checkAccess through .read a width.bytes
+  let a ← checkAccess segment .read offset width.bytes
   return (readBytes (← get).mem a width.bytes).setWidth _
 
-def store [Memory M] (through : Through) (width : Width) (a : Address)
+def store [Memory M] (segment : Segment) (width : Width) (offset : Address)
     (value : BitVec width.bits) : Exec M Unit := do
-  checkAccess through .write a width.bytes
+  let a ← checkAccess segment .write offset width.bytes
   modify fun s => { s with mem := writeBytes s.mem a (value.setWidth 64) width.bytes }
 
 end X86

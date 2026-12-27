@@ -3,7 +3,7 @@
 Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 
 - `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed; `Tables` parses the operation tables and `TableReplay` runs the model over them; `Traces` and `TraceReplay` do the same for the single-step traces, `Vectors` and `VectorReplay` for the vector forms, `Approx` for the x87 transcendentals, and `OpcodeMap` for the opcode maps.
-- `X86` is a small executable model of the general-register instructions, the x87 and the vector instructions of MMX, SSE to AVX2, FMA3, F16C, AES, SHA, GFNI, pclmulqdq and AVX-512, floating point included, with the instructions that save and restore their state, in 64-bit and in 32-bit user code. `Alu`, `Vector` and `Float` have the arithmetic as functions of bit vectors, `FloatVector` the elements of a floating-point instruction, `Extended` the arithmetic of the 80-bit format, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Operands` reading and writing operands, `X87` and `SavedState` what an x87 or state-saving instruction does, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
+- `X86` is a small executable model of the general-register instructions, the x87 and the vector instructions of MMX, SSE to AVX2, FMA3, F16C, AES, SHA, GFNI, pclmulqdq and AVX-512, floating point included, with the instructions that save and restore their state, with segments and far transfers, in 64-bit, 32-bit and 16-bit user code. `Alu`, `Vector` and `Float` have the arithmetic as functions of bit vectors, `FloatVector` the elements of a floating-point instruction, `Extended` the arithmetic of the 80-bit format, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Operands` reading and writing operands, `Segments` descriptors, selectors and far transfers, `X87` and `SavedState` what an x87 or state-saving instruction does, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
 - `X86/Proofs` has theorems about the model, for all inputs.
 
 `hwcorpus`, the program, runs the model on every recorded case and compares everything the processor left behind.
@@ -37,7 +37,7 @@ Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 
 `opcodes` gives the decoder every encoding of the opcode maps: it must say #UD where the processor did and nowhere else.
 
-A case that starts with segments of its own (`segments`, `code16`) is read, checked against its seed and counted as not modelled.
+A case that starts with segments of its own (`segments`, `code16`) runs with those, and others with what Linux loads. A case whose source starts with `# not compared:` is recorded and has no expectation: it counts as passed if the model agrees and as unspecified, with the reason, if not.
 
 ## Undefined flags
 
@@ -61,6 +61,14 @@ What the manuals or the processor leave open is part of the state, and not a val
 
 `State.processor` is what differs between processors and can be asked with CPUID, or was measured: whether the images have FCS and FDS, whether FDP and FOP are updated only at an unmasked exception, whether undefined condition codes stay as they were, MXCSR_MASK, XCR0. Its defaults are those of the processors that recorded the corpus, and a model of another processor sets its own.
 
+## Segments
+
+`State.segments` holds the six registers with their hidden parts and `State.tables` the descriptors a program can load. An operand is an offset in a segment: `linearAddress` checks type and limit and adds the base, then `checkPages` asks the memory. rip is an offset in CS too, and `State.codeWindow` says where the next instruction is and how much of it the limit leaves. The mode follows from the code segment a far transfer goes to, and the width of the stack pointer from SS. Outside 64-bit code only the low 32 bits of a linear address are left.
+
+The rules are those of ring 3: no gates, no other ring, no accessed bit. Bases the model does not know, such as the thread pointer in fs, are marked (`baseKnown`), and using one stops the run. `Processor.nullClearsBase` and `Processor.selectorsUseOneWord` are choices the manuals leave to the processor. Where an instruction faults after a part of it has taken effect, as a far call whose second push does, the run stops as unspecified (`afterEffect`).
+
+`Insn.holdsTraps` names the loads of ss after which the trap of TF waits for one more instruction. A step of a trace can therefore be two of the model's.
+
 ## EVEX
 
 `VecForm` has what the prefix adds to an instruction: the write mask and whether it zeroes, the bits of an element it counts, whether an element left out cannot fault, embedded rounding and sae. `Decode` says which of them an encoding may have. The instructions themselves are those of the VEX forms: `setVec` masks the result and `readElements` reads only what the mask selects. A gather or scatter that faults leaves the elements it has done and a mask that says which are left; `perform` runs those two outside `Exec`, whose stops have no state.
@@ -73,7 +81,7 @@ They answer different questions. The corpus says that a formula is what a proces
 - `sub_is_add_complement` ties subtraction to it, and `add_adc_is_wide_add` proves that add and adc make a 128-bit addition;
 - `compare_decides_8` to `_64` prove that after `cmp a, b` the conditions b, be, l, le and the rest are the unsigned and signed comparisons their names say;
 - `step_length` proves that no instruction the model runs is longer than 15 bytes. That decoding has one answer needs no theorem: `decode` is a function;
-- `step_integer` proves that an instruction of the general registers, the flags and memory leaves the vector, mask and x87 registers, MXCSR and the code mode alone, whatever it is and its operands are;
+- `step_integer` proves that an instruction of the general registers, the flags and memory leaves the vector, mask and x87 registers, MXCSR, the segments and the code mode alone, whatever it is and its operands are;
 - `read_writeBytes_inside` and `_outside` prove that a store of up to 8 bytes puts those of its value in place and touches no other, in any `LawfulMemory`;
 - `Fp.add_comm` and `Fp.mul_comm` prove that sums and products do not depend on the order of their operands, value and exception flags, in every format and rounding mode, unless both are NaNs, where the first one's payload comes out;
 - `step_add_rax_rcx` is one whole instruction, from its bytes to the next state, for every state: the shape a proof about a program needs.
@@ -84,4 +92,4 @@ The theorems of `Carry` (`add_is_carry_chain_*`, `carry_chain_exists`, `sub_is_a
 
 `step` is generic in its memory (`class Memory`), so a proof can use a function from addresses to bytes where the program uses the recorder's process. An instruction is a constructor in `Insn`, a line in `Decode`, a function in `Alu` or `Vector` if it computes something new, and a case in `exec`; `check` then says at once what the silicon thinks of it. The next gaps in the corpus's own terms are in the "why cases were not checked" list it prints.
 
-What it does not have: segment state, far transfers, system instructions, I/O, alignment checks, debug traps, an FS base, more than one processor.
+What it does not have: gates and other rings, system instructions, I/O, alignment checks, TF and debug traps, more than one processor.
