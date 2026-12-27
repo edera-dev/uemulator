@@ -1163,6 +1163,14 @@ impl Cpu {
         self.mxcsr & MXCSR_MISALIGNED_MASK != 0
     }
 
+    /// maskmovq and maskmovdqu store bytes, but their alignment check is for 8 whichever of them
+    /// are selected.
+    fn check_masked_move_alignment(&self, i: &Insn) -> ExecResult<()> {
+        const CHECKED_ALIGNMENT: u64 = 8;
+        let linear = self.linear_address(i, self.gpr[GPR_RDI] & address_mask(i))?;
+        self.check_alignment(linear, CHECKED_ALIGNMENT)
+    }
+
     fn mmx_enter(&mut self) {
         self.fsw &= !FSW_TOP_MASK;
         self.ftw = ALL_X87_REGISTERS_VALID;
@@ -1180,8 +1188,7 @@ impl Cpu {
     }
 
     /// The MMX instructions (see `mmx_form`). Gating: CR0.EM is #UD and CR0.TS is #NM; CR4.OSFXSR
-    /// only matters for the forms that also touch an xmm register. A pending x87 exception is #MF. Any of
-    /// them except emms puts
+    /// only matters for the forms that also touch an xmm register. Any of them except emms puts
     /// the x87 stack in MMX state (TOP = 0, every tag valid; emms clears TOP too, but tags all
     /// empty) and a write to mmN also fills the register's sign/exponent field with ones. Memory
     /// operands are read before any state changes, so a fault leaves the machine as it was.
@@ -1194,7 +1201,9 @@ impl Cpu {
             }
             self.fpu_check()?;
         }
-        // cvtpi2ps and cvtpi2pd from memory leave the x87 alone.
+        // An x87 exception an earlier instruction left pending is reported here as by a waiting
+        // x87 one, before the operand is read. cvtpi2ps and cvtpi2pd from memory touch no mm
+        // register and are not MMX in that respect.
         if opcode != 0x2a || i.md == MODRM_MOD_REGISTER {
             self.x87_pending_check()?;
         }
@@ -1306,6 +1315,7 @@ impl Cpu {
             0xf7 => {
                 let data = self.mm_get(reg);
                 let selector = self.mm_get(rm);
+                self.check_masked_move_alignment(i)?;
                 // A byte that cannot be stored faults before any is.
                 for k in 0..MMX_QWORD_BYTES as u64 {
                     if (selector >> (8 * k + 7)) & 1 != 0 {
@@ -1895,6 +1905,7 @@ impl Cpu {
             0xf7 => {
                 let data = dst;
                 let selector = self.xmm[rm_reg];
+                self.check_masked_move_alignment(i)?;
                 // A byte that cannot be stored faults before any is.
                 for k in 0..16u64 {
                     if (selector >> (8 * k + 7)) & 1 != 0 {

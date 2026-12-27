@@ -1626,7 +1626,8 @@ impl<'a> Gen<'a> {
     /// checked it already.
     fn vector_gate(&mut self, gate: Option<VectorGate>) -> bool {
         if gate == Some(VectorGate::Mmx) {
-            // Not once a block: an x87 instruction in it can leave an exception pending (#MF).
+            // A pending x87 exception is #MF. Not once a block: x87 instructions of the same block
+            // can leave one.
             self.c
                 .local_get(CPU)
                 .mem(op::I64_LOAD16_U, FSW)
@@ -4182,6 +4183,13 @@ impl<'a> Gen<'a> {
             self.leave_through_interpreter(index, rip);
             self.end();
         }
+        // cmps reads [edi] before [esi], as the interpreter does; it waits in `VALUE`.
+        if compares.contains(&op) {
+            self.read_reg(GUEST_RDI, false, address_size);
+            self.c.local_set(ADDR);
+            self.mem_load(size, false, index, rip, false);
+            self.c.local_set(VALUE);
+        }
         if reads_source {
             self.read_reg(GUEST_RSI, false, address_size);
             self.c.local_set(ADDR);
@@ -4189,6 +4197,9 @@ impl<'a> Gen<'a> {
                 self.legacy_segment(insn);
             }
             self.mem_load(size, false, index, rip, false);
+            if compares.contains(&op) {
+                self.c.local_get(VALUE).local_set(RHS);
+            }
             self.c.local_set(VALUE);
         }
         let mut stored = false;
@@ -4208,11 +4219,11 @@ impl<'a> Gen<'a> {
             if !compares.contains(&op) {
                 self.read_reg(GUEST_RAX, false, size);
                 self.c.local_set(VALUE);
+                self.read_reg(GUEST_RDI, false, address_size);
+                self.c.local_set(ADDR);
+                self.mem_load(size, false, index, rip, false);
+                self.c.local_set(RHS);
             }
-            self.read_reg(GUEST_RDI, false, address_size);
-            self.c.local_set(ADDR);
-            self.mem_load(size, false, index, rip, false);
-            self.c.local_set(RHS);
             self.c
                 .local_get(VALUE)
                 .local_get(RHS)

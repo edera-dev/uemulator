@@ -26,7 +26,7 @@ from opcode_space import (LOCK, MAP_0F, MAP_0F38, MAP_0F3A, MAP_1BYTE, Disassemb
 import sweep
 import vector
 
-PROGRAMS = "programs"
+PROGRAMS = ("programs", "compiled64", "compiled32")
 FLAG_NAMES = [("CF", CF), ("PF", PF), ("AF", AF), ("ZF", ZF), ("SF", SF), ("OF", OF)]
 MODE_NAMES = {MODE_USER64: "64-bit", MODE_COMPAT32: "32-bit"}
 MAX_INSN_BYTES = 15
@@ -285,8 +285,8 @@ def corpus_forms():
             continue
         seen_programs = set()
         for r in read_corpus(data)[1]:
-            if category == PROGRAMS:
-                # three cases share each entry
+            if category in PROGRAMS:
+                # several cases share an entry
                 if (id(r.code), r.entry) in seen_programs:
                     continue
                 seen_programs.add((id(r.code), r.entry))
@@ -295,7 +295,7 @@ def corpus_forms():
             for form in reached:
                 covered = forms[r.mode][form]
                 covered.categories[category] += 1
-                if category != PROGRAMS:
+                if category not in PROGRAMS:
                     covered.compared |= r.flags_mask
     return forms
 
@@ -373,7 +373,7 @@ def main():
         sampled = {form[:5] for form, entry in covered[mode].items() if form[0] != "legacy"}
         for form, e in forms.items():
             entry = covered[mode].get(form)
-            tested = entry and sum(n for c, n in entry.categories.items() if c != PROGRAMS)
+            tested = entry and sum(n for c, n in entry.categories.items() if c not in PROGRAMS)
             if entry:
                 for category in entry.categories:
                     by_category[category][label, mode] += 1

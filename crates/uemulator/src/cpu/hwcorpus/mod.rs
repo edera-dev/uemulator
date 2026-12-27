@@ -33,6 +33,8 @@ mod avx512;
 mod bits;
 mod bmi;
 mod code16;
+mod compiled32;
+mod compiled64;
 mod crypto;
 mod decode_strings;
 mod decoding;
@@ -42,13 +44,16 @@ mod float_images;
 mod float_sequences;
 mod float_tables;
 mod flow;
+mod footprint;
 mod hunt;
+mod integer;
 mod lanes;
 mod litmus;
 mod mmx;
 mod moves;
 mod muldiv;
 mod opcode_map;
+mod priority;
 mod programs;
 mod programs32;
 mod segment_state;
@@ -127,6 +132,8 @@ pub(crate) static CORPORA: &[&Corpus] = &[
     &bits::CORPUS,
     &bmi::CORPUS,
     &code16::CORPUS,
+    &compiled32::CORPUS,
+    &compiled64::CORPUS,
     &crypto::CORPUS,
     &faults::CORPUS,
     &float_sequences::CORPUS,

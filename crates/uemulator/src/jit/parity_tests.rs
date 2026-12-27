@@ -93,6 +93,8 @@ census!(
     bits,
     bmi,
     code16,
+    compiled32,
+    compiled64,
     crypto,
     faults,
     float_sequences,

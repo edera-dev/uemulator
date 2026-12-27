@@ -8,6 +8,8 @@ use super::{CR4_OSFXSR, CR4_OSXMMEXCPT, CR4_OSXSAVE, Engine, FSW_TOP_SHIFT, Read
 use crate::testkit::{CODE_BASE, Harness, RDI, RDX, RSI, SCRATCH, Stop};
 
 static DATA: &[u8] = include_bytes!("data/float_images.bin");
+/// Results scaled for an unmasked overflow or underflow, in every precision and rounding mode.
+static WRAPPED: &[u8] = include_bytes!("data/float_wrapped.bin");
 
 const REGISTERS: usize = 8;
 const EXTENDED_BYTES: usize = 10;
@@ -239,9 +241,18 @@ fn replay(group: &Group) -> (usize, Vec<String>) {
 
 #[test]
 fn register_stacks_and_unmasked_exceptions() {
+    check(DATA);
+}
+
+#[test]
+fn unmasked_overflow_and_underflow_scale_a_register_and_leave_memory() {
+    check(WRAPPED);
+}
+
+fn check(data: &'static [u8]) {
     let mut shown = Vec::new();
     let mut failed = 0;
-    for group in parse(DATA) {
+    for group in parse(data) {
         let (_, failures) = replay(&group);
         failed += failures.len();
         shown.extend(failures.into_iter().take(1));

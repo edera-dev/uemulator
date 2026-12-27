@@ -1901,11 +1901,24 @@ impl Cpu {
         }
     }
 
+    /// The #GP(0) an access to `linear` would raise. An operand that reaches out of the lower half
+    /// raises it before the page fault of its first page, so whoever translates page by page asks
+    /// about the last one first.
+    fn check_canonical(&self, linear: u64) -> ExecResult<()> {
+        if self.efer & EFER_LMA == 0 || self.is_canonical_linear(linear) {
+            return Ok(());
+        }
+        Err(Exception::general_protection(0))
+    }
+
     /// Guest load of `size` bytes (1, 2, 4 or 8). The fast path needs the whole access inside
     /// the page the tag covers: the tag only describes one page, and the next page may map
     /// anywhere, so a straddling access translates and reads each page separately.
     fn mem_read(&mut self, linear: u64, size: u8, supervisor: bool) -> ExecResult<u64> {
         if self.debug.watch_accesses {
+            if !supervisor {
+                self.check_alignment(linear, size as u64)?;
+            }
             self.watch_access(linear, size as u64, false);
         }
         if self.checks_segment {
@@ -1940,12 +1953,10 @@ impl Cpu {
             return Ok(self.phys_read(pa, size));
         }
         let first_len = PAGE_SIZE as usize - offset;
+        let next_page = (linear & !PAGE_OFFSET_MASK).wrapping_add(PAGE_SIZE);
+        self.check_canonical(next_page)?;
         let first_pa = self.translate(linear, AccessKind::Read, supervisor)?;
-        let second_pa = self.translate(
-            (linear & !PAGE_OFFSET_MASK).wrapping_add(PAGE_SIZE),
-            AccessKind::Read,
-            supervisor,
-        )?;
+        let second_pa = self.translate(next_page, AccessKind::Read, supervisor)?;
         let low = self.phys_read(first_pa, first_len as u8);
         let high = self.phys_read(second_pa, size - first_len as u8);
         Ok(low | (high << (8 * first_len)))
@@ -1955,6 +1966,9 @@ impl Cpu {
     /// writing either, so a fault on the second page leaves memory untouched.
     fn mem_write(&mut self, linear: u64, size: u8, val: u64, supervisor: bool) -> ExecResult<()> {
         if self.debug.watch_accesses {
+            if !supervisor {
+                self.check_alignment(linear, size as u64)?;
+            }
             self.watch_access(linear, size as u64, true);
         }
         if self.checks_segment {
@@ -1991,12 +2005,10 @@ impl Cpu {
             return Ok(());
         }
         let first_len = PAGE_SIZE as usize - offset;
+        let next_page = (linear & !PAGE_OFFSET_MASK).wrapping_add(PAGE_SIZE);
+        self.check_canonical(next_page)?;
         let first_pa = self.translate(linear, AccessKind::Write, supervisor)?;
-        let second_pa = self.translate(
-            (linear & !PAGE_OFFSET_MASK).wrapping_add(PAGE_SIZE),
-            AccessKind::Write,
-            supervisor,
-        )?;
+        let second_pa = self.translate(next_page, AccessKind::Write, supervisor)?;
         self.phys_write(first_pa, first_len as u8, val);
         self.phys_write(second_pa, size - first_len as u8, val >> (8 * first_len));
         Ok(())
@@ -2190,9 +2202,11 @@ impl Cpu {
                 return Ok(unsafe { atomic::load_u128(source.as_ptr()) });
             }
         }
-        let low = self.read(linear, 8)?;
-        let high = self.read(linear.wrapping_add(8), 8)?;
-        Ok(low as u128 | ((high as u128) << 64))
+        self.unchecked_alignment(|cpu| {
+            let low = cpu.read(linear, 8)?;
+            let high = cpu.read(linear.wrapping_add(8), 8)?;
+            Ok(low as u128 | ((high as u128) << 64))
+        })
     }
 
     pub fn write128(&mut self, linear: u64, v: u128) -> ExecResult<()> {
@@ -2221,8 +2235,10 @@ impl Cpu {
         if last_page != linear & !PAGE_OFFSET_MASK {
             self.translate(last_page, AccessKind::Write, false)?;
         }
-        self.write(linear, 8, v as u64)?;
-        self.write(linear.wrapping_add(8), 8, (v >> 64) as u64)
+        self.unchecked_alignment(|cpu| {
+            cpu.write(linear, 8, v as u64)?;
+            cpu.write(linear.wrapping_add(8), 8, (v >> 64) as u64)
+        })
     }
 
     /// Decodes the instruction at `rip`, through the decode cache. Marks the page(s) it was

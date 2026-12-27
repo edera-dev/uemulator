@@ -1,6 +1,7 @@
 import X86.State
 import X86.Vector
 import X86.FloatVector
+import X86.Extended
 
 /-! Decoded instructions: what is left once prefixes, ModRM and SIB are read. -/
 
@@ -258,6 +259,93 @@ inductive MmxInsn where
   | empty
 deriving DecidableEq, Repr
 
+/-- The second operand of an x87 instruction. -/
+inductive X87Operand where
+  /-- ST(i), from the top of the stack. -/
+  | st (i : Fin 8)
+  | float (f : Fp.Format) (m : MemOperand)
+  | integer (w : Width) (m : MemOperand)
+  /-- The zero ftst compares with. -/
+  | zero
+deriving DecidableEq, Repr
+
+/-- x87 instructions whose results approximate a function that no format has exactly. -/
+inductive X87Function where
+  /-- 2^x - 1 of ST(0). -/
+  | f2xm1
+  | sin | cos
+  | sincos | tan
+  /-- On ST(1) and ST(0), and one register fewer. -/
+  | atan | yl2x | yl2xp1
+deriving DecidableEq, Repr
+
+inductive X87Insn where
+  /-- ST(dst) = ST(dst) op src, or src op ST(dst). -/
+  | arithmetic (op : Extended.ArithmeticOp) (reversed : Bool) (dst : Fin 8) (src : X87Operand)
+      (pop : Bool)
+  | compare (quiet : Bool) (src : X87Operand) (pops : Nat)
+  /-- fcomi and its like, whose result is in the status flags. -/
+  | compareFlags (quiet : Bool) (i : Fin 8) (pop : Bool)
+  | load (src : X87Operand)
+  | loadConstant (index : Nat)
+  /-- fld and fstp of 80 bits. -/
+  | loadExtended (m : MemOperand)
+  | storeExtended (m : MemOperand)
+  | loadDecimal (m : MemOperand)
+  | storeDecimal (m : MemOperand)
+  | storeFloat (f : Fp.Format) (m : MemOperand) (pop : Bool)
+  | storeInteger (w : Width) (truncating : Bool) (m : MemOperand) (pop : Bool)
+  | storeRegister (i : Fin 8) (pop : Bool)
+  /-- The d9 d8 alias of fstp, which moves an empty register without an exception. -/
+  | moveRegister (i : Fin 8)
+  | exchange (i : Fin 8)
+  | conditionalMove (c : Condition) (i : Fin 8)
+  | changeSign
+  | absolute
+  | sqrt
+  | roundToIntegral
+  | scale
+  | extract
+  /-- fprem, and fprem1 with a quotient rounded to nearest. -/
+  | remainder (nearest : Bool)
+  | examine
+  | approximate (f : X87Function)
+  /-- ffree, and ffreep. -/
+  | free (i : Fin 8) (pop : Bool)
+  /-- fincstp and fdecstp. -/
+  | moveTop (up : Bool)
+  | nop
+  /-- fwait. -/
+  | wait
+  | clearExceptions
+  | initialize
+  /-- fneni, fndisi and fnsetpm, which mattered to the 8087 and the 80287. -/
+  | obsolete
+  | loadControl (m : MemOperand)
+  | storeControl (m : MemOperand)
+  | storeStatus (dst : Operand)
+  /-- fnstenv, fldenv, fnsave and frstor, whose images have words of 16 or 32 bits. -/
+  | storeEnvironment (w : Width) (m : MemOperand)
+  | loadEnvironment (w : Width) (m : MemOperand)
+  | save (w : Width) (m : MemOperand)
+  | restore (w : Width) (m : MemOperand)
+deriving Repr
+
+/-- fxsave and the xsave family; `wide` has 64-bit pointers in the x87 part. -/
+inductive StateInsn where
+  | fxsave (wide : Bool) (m : MemOperand)
+  | fxrstor (wide : Bool) (m : MemOperand)
+  | xsave (wide : Bool) (m : MemOperand)
+  /-- It leaves out what is in its initial configuration. -/
+  | xsaveopt (wide : Bool) (m : MemOperand)
+  /-- And packs the rest. -/
+  | xsavec (wide : Bool) (m : MemOperand)
+  | xrstor (wide : Bool) (m : MemOperand)
+  | xgetbv
+  /-- clflush, clflushopt and clwb, of which a program sees the faults of a load. -/
+  | flushLine (m : MemOperand)
+deriving Repr
+
 inductive Insn where
   | alu (op : AluOp) (w : Width) (dst src : Operand)
   | test (w : Width) (a b : Operand)
@@ -316,6 +404,9 @@ inductive Insn where
   | vector (form : VecForm) (insn : VecInsn)
   | mask (insn : MaskInsn)
   | mmx (insn : MmxInsn)
+  /-- `opcode` is what the x87 records of itself: the low bits of the first byte, and ModRM. -/
+  | x87 (opcode : BitVec 11) (insn : X87Insn)
+  | state (insn : StateInsn)
   | nop
   | hlt
   | int3

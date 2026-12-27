@@ -248,6 +248,121 @@ def stringRepeat (c : Context) : Repeat :=
   | .rep => .whileEqual
   | .repne => .whileNotEqual
 
+/-- Opcodes d8 to df. -/
+def x87 (c : Context) (op : Nat) : Dec Insn := do
+  let modrmByte := match ← get with | b :: _ => b.toNat | [] => 0
+  let m ← c.modrm
+  let done (insn : X87Insn) : Dec Insn :=
+    return .x87 (BitVec.ofNat 11 ((op &&& 7) <<< 8 + modrmByte)) insn
+  let words := if c.p.operandSize then Width.b16 else .b32
+  /- /0 to /7 but for the comparisons: add, mul, sub, subr, div, divr. The opcodes whose destination
+  is not ST(0) have the last four the other way round. -/
+  let arithmetic (digit : Nat) (dst : Fin 8) (src : X87Operand) (pop swapped : Bool) : Dec Insn :=
+    let op : Extended.ArithmeticOp := match digit with
+      | 0 => .add | 1 => .mul | 4 | 5 => .sub | _ => .div
+    done (.arithmetic op (digit ≥ 4 && (digit % 2 = 1) != swapped) dst src pop)
+  match m.rm with
+  | .inr mem =>
+    let source : X87Operand := match op with
+      | 0xd8 | 0xd9 => .float Fp.single mem
+      | 0xdc | 0xdd => .float Fp.double mem
+      | 0xda | 0xdb => .integer .b32 mem
+      | _ => .integer .b16 mem
+    match op, m.digit with
+    | 0xd8, 2 | 0xda, 2 | 0xdc, 2 | 0xde, 2 => done (.compare false source 0)
+    | 0xd8, 3 | 0xda, 3 | 0xdc, 3 | 0xde, 3 => done (.compare false source 1)
+    | 0xd8, d | 0xda, d | 0xdc, d | 0xde, d => arithmetic d 0 source false false
+    | 0xd9, 0 | 0xdb, 0 | 0xdd, 0 | 0xdf, 0 => done (.load source)
+    | 0xd9, 2 => done (.storeFloat Fp.single mem false)
+    | 0xd9, 3 => done (.storeFloat Fp.single mem true)
+    | 0xd9, 4 => done (.loadEnvironment words mem)
+    | 0xd9, 5 => done (.loadControl mem)
+    | 0xd9, 6 => done (.storeEnvironment words mem)
+    | 0xd9, 7 => done (.storeControl mem)
+    | 0xdb, 1 => done (.storeInteger .b32 true mem true)
+    | 0xdb, 2 => done (.storeInteger .b32 false mem false)
+    | 0xdb, 3 => done (.storeInteger .b32 false mem true)
+    | 0xdb, 5 => done (.loadExtended mem)
+    | 0xdb, 7 => done (.storeExtended mem)
+    | 0xdd, 1 => done (.storeInteger .b64 true mem true)
+    | 0xdd, 2 => done (.storeFloat Fp.double mem false)
+    | 0xdd, 3 => done (.storeFloat Fp.double mem true)
+    | 0xdd, 4 => done (.restore words mem)
+    | 0xdd, 6 => done (.save words mem)
+    | 0xdd, 7 => done (.storeStatus (.mem mem))
+    | 0xdf, 1 => done (.storeInteger .b16 true mem true)
+    | 0xdf, 2 => done (.storeInteger .b16 false mem false)
+    | 0xdf, 3 => done (.storeInteger .b16 false mem true)
+    | 0xdf, 4 => done (.loadDecimal mem)
+    | 0xdf, 5 => done (.load (.integer .b64 mem))
+    | 0xdf, 6 => done (.storeDecimal mem)
+    | 0xdf, 7 => done (.storeInteger .b64 false mem true)
+    | _, _ => undefined
+  | .inl _ =>
+    let i : Fin 8 := Fin.ofNat 8 modrmByte
+    let st := X87Operand.st i
+    -- dc /2 and /3, de /2, dd and df /1, and df /2 and /3 are aliases that no manual lists
+    match op, m.digit with
+    | 0xd8, 2 | 0xdc, 2 => done (.compare false st 0)
+    | 0xd8, 3 | 0xdc, 3 | 0xde, 2 => done (.compare false st 1)
+    | 0xd8, d => arithmetic d 0 st false false
+    | 0xdc, d => arithmetic d i (.st 0) false true
+    | 0xde, 3 => if i = 1 then done (.compare false st 2) else undefined
+    | 0xde, d => arithmetic d i (.st 0) true true
+    | 0xd9, 0 => done (.load st)
+    | 0xd9, 1 | 0xdd, 1 | 0xdf, 1 => done (.exchange i)
+    | 0xd9, 2 => if i = 0 then done .nop else undefined
+    | 0xd9, 3 => done (.moveRegister i)
+    | 0xd9, _ =>
+      match modrmByte with
+      | 0xe0 => done .changeSign
+      | 0xe1 => done .absolute
+      | 0xe4 => done (.compare false .zero 0)
+      | 0xe5 => done .examine
+      | 0xe8 | 0xe9 | 0xea | 0xeb | 0xec | 0xed | 0xee => done (.loadConstant i.val)
+      | 0xf0 => done (.approximate .f2xm1)
+      | 0xf1 => done (.approximate .yl2x)
+      | 0xf2 => done (.approximate .tan)
+      | 0xf3 => done (.approximate .atan)
+      | 0xf4 => done .extract
+      | 0xf5 => done (.remainder true)
+      | 0xf6 => done (.moveTop false)
+      | 0xf7 => done (.moveTop true)
+      | 0xf8 => done (.remainder false)
+      | 0xf9 => done (.approximate .yl2xp1)
+      | 0xfa => done .sqrt
+      | 0xfb => done (.approximate .sincos)
+      | 0xfc => done .roundToIntegral
+      | 0xfd => done .scale
+      | 0xfe => done (.approximate .sin)
+      | 0xff => done (.approximate .cos)
+      | _ => undefined
+    | 0xda, 5 => if i = 1 then done (.compare true st 2) else undefined
+    | 0xda, d | 0xdb, d =>
+      if d < 4 then
+        let holds := match d with | 0 => Condition.b | 1 => .e | 2 => .be | _ => .p
+        let fails := match d with | 0 => Condition.ae | 1 => .ne | 2 => .a | _ => .np
+        done (.conditionalMove (if op = 0xda then holds else fails) i)
+      else if op = 0xda then undefined
+      else match modrmByte with
+        | 0xe0 | 0xe1 | 0xe4 => done .obsolete
+        | 0xe2 => done .clearExceptions
+        | 0xe3 => done .initialize
+        | _ => match d with
+          | 5 => done (.compareFlags true i false)
+          | 6 => done (.compareFlags false i false)
+          | _ => undefined
+    | 0xdd, 0 => done (.free i false)
+    | 0xdd, 2 => done (.storeRegister i false)
+    | 0xdd, 3 | 0xdf, 2 | 0xdf, 3 => done (.storeRegister i true)
+    | 0xdd, 4 => done (.compare true st 0)
+    | 0xdd, 5 => done (.compare true st 1)
+    | 0xdf, 0 => done (.free i true)
+    | 0xdf, 4 => if i = 0 then done (.storeStatus (.reg .rax)) else undefined
+    | 0xdf, 5 => done (.compareFlags true i true)
+    | 0xdf, 6 => done (.compareFlags false i true)
+    | _, _ => undefined
+
 /-- The one-byte map. -/
 def oneByte (c : Context) (op : Nat) : Dec Insn := do
   let long := c.mode = .long64
@@ -284,6 +399,7 @@ def oneByte (c : Context) (op : Nat) : Dec Insn := do
     -- the only instruction with an immediate of 8 bytes
     let w := c.operandWidth
     return .mov w (.reg (reg4 (c.opcodeReg op))) (.imm (← signed w.bytes))
+  else if 0xd8 ≤ op ∧ op < 0xe0 then x87 c op
   else match op with
   | 0x62 => if long then unmodelled "evex" else
     let m ← c.modrm
@@ -326,6 +442,7 @@ def oneByte (c : Context) (op : Nat) : Dec Insn := do
     return .nop
   | 0x98 => return .signExtendAcc c.operandWidth
   | 0x99 => return .signIntoDx c.operandWidth
+  | 0x9b => return .x87 0 .wait
   | 0x9c => return .pushf c.stackWidth
   | 0x9d => return .popf c.stackWidth
   | 0x9e => return .sahf
@@ -852,6 +969,17 @@ def vector (v : VecContext) (map op : Nat) : Dec Insn := do
       done (if m.digit = 2 then .loadMxcsr (.mem mem) else .storeMxcsr (.mem mem))
     -- lfence, mfence and sfence, which one processor cannot see
     | .inl _, 5 | .inl _, 6 | .inl _, 7 => if v.vex then undefined else return .nop
+    | .inr mem, 0 => if v.vex then undefined else return .state (.fxsave v.wide mem)
+    | .inr mem, 1 => if v.vex then undefined else return .state (.fxrstor v.wide mem)
+    | .inr mem, 4 => if v.vex then undefined else return .state (.xsave v.wide mem)
+    | .inr mem, 5 => if v.vex then undefined else return .state (.xrstor v.wide mem)
+    | .inr mem, 6 => if v.vex then undefined else return .state (.xsaveopt v.wide mem)
+    | .inr mem, 7 => if v.vex then undefined else return .state (.flushLine mem)
+    | _, _ => unmodelled name
+  | 1, 1, 0xae =>
+    let m ← v.modrm
+    match m.rm, m.digit with
+    | .inr mem, 6 | .inr mem, 7 => if v.vex then undefined else return .state (.flushLine mem)
     | _, _ => unmodelled name
   | 3, 1, 0x42 =>
     let m ← v.modrm
@@ -1098,6 +1226,17 @@ def twoByte (c : Context) (op : Nat) : Dec Insn := do
   | 0x0b => return .ud2
   -- prefetches, the reserved NOPs, endbr, and rdssp without a shadow stack
   | 0x0d | 0x18 | 0x19 | 0x1a | 0x1b | 0x1c | 0x1d | 0x1e | 0x1f => let _ ← c.modrm; return .nop
+  | 0x01 =>
+    if c.p.operandSize ∨ c.p.rep ≠ .none then unmodelled "opcode 0f01"
+    let b ← byte
+    if b = 0xd0 then return .state .xgetbv
+    unmodelled "opcode 0f01"
+  | 0xc7 =>
+    if c.p.operandSize ∨ c.p.rep ≠ .none then unmodelled "opcode 0fc7"
+    let m ← c.modrm
+    match m.digit, m.rm with
+    | 4, .inr mem => return .state (.xsavec c.p.wide mem)
+    | _, _ => unmodelled "opcode 0fc7"
   | 0xa3 => let m ← c.modrm; return .bit .bt w (c.rm w m) (c.reg w m)
   | 0xab => let m ← c.modrm; return .bit .bts w (c.rm w m) (c.reg w m)
   | 0xb3 => let m ← c.modrm; return .bit .btr w (c.rm w m) (c.reg w m)

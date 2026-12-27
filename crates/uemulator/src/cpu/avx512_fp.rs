@@ -710,7 +710,10 @@ impl Cpu {
                 let scalar = opcode == 0x67;
                 self.classify_to_mask(i, next, format, scalar, selector)?;
             }
-            (OPCODE_MAP_0F38, 0x13, P66) if !wide => self.convert_half_to_single(i, next)?,
+            (OPCODE_MAP_0F38, 0x13, P66) if !wide => {
+                // Exempt from alignment checks even when it reads 8 bytes (class E11).
+                self.unchecked_alignment(|cpu| cpu.convert_half_to_single(i, next))?
+            }
             (OPCODE_MAP_0F3A, 0x1d, P66) if !wide => self.convert_single_to_half(i, next)?,
             _ => return self.exec_evex_bfloat16(i, next, map, opcode, prefix, wide),
         }
@@ -785,7 +788,7 @@ impl Cpu {
             bytes: source_element,
             element: source_element,
             broadcast: false,
-            suppress: None,
+            suppress: self.fault_suppression(i),
         };
         let b = self.fetch_rm(i, next, shape)?[0] as u64 & size_mask(source_element);
         let first = self.zmm(i.vex_v as usize)[0];
@@ -825,7 +828,7 @@ impl Cpu {
                 bytes: element,
                 element,
                 broadcast: false,
-                suppress: None,
+                suppress: self.fault_suppression(i),
             }
         } else {
             RmShape {
@@ -925,7 +928,7 @@ impl Cpu {
                 bytes: element,
                 element,
                 broadcast: false,
-                suppress: None,
+                suppress: self.fault_suppression(i),
             };
             let op3 = self.fetch_rm(i, next, shape)?[0] as u64 & size_mask(element);
             let op2 = self.zmm(i.vex_v as usize)[0] as u64 & size_mask(element);

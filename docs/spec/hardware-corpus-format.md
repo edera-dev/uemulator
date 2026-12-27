@@ -1,6 +1,6 @@
 # Hardware corpus file formats
 
-**Status:** implemented (HWC1, the opcode maps and the tables); readers in Rust (`crates/uemulator/src/cpu/hwcorpus/mod.rs`), Python (`hack/hwcorpus/coverage.py`) and Lean (`lean/HwCorpus/`).
+**Status:** implemented (HWC1, the opcode maps, the traces and the tables); readers in Rust (`crates/uemulator/src/cpu/hwcorpus/mod.rs`), Python (`hack/hwcorpus/coverage.py`) and Lean (`lean/HwCorpus/`).
 
 The hardware corpus is what a real x86-64 processor did with some tens of thousands of short programs, one starting state each. This page is enough to read and use the files without the emulator or the recorder. What the categories contain and how they are made is in [plan 37](../plans/37-hardware-corpus.md); what a formal model needs from them, in [plan 52](../plans/52-formal-corpus.md).
 
@@ -220,7 +220,60 @@ The operand is register 2 (or the rm above), or `[r15 + 0x40]`, which is `[edi +
 
 ## Single-step traces
 
-To be written with the format (plan 52, "Transitions").
+`traces.bin` has what each instruction of a case changed, recorded with the trap flag. [Plan 52](../plans/52-formal-corpus.md), "Transitions", says how, and which steps are kept.
+
+A *varint* has seven bits in each byte, lowest first, and bit 7 set in all but the last; it holds at most 64 bits. A *signed* varint is `2n` for n and `2n - 1` for -n: undone, `v >> 1` if `v` is even and the complement of `v >> 1` if it is odd.
+
+| Field | Type | |
+|---|---|---|
+| magic | 4 bytes | `HWT1` |
+| categories | u8 | |
+| each | u8 length, bytes | the name of an HWC1 file |
+| traces | u32 | |
+
+and then each trace:
+
+| Field | Type | |
+|---|---|---|
+| category | u8 | an index into the names |
+| case | u32 | an index into that file's cases |
+| fingerprint | u64 | the first eight bytes of the SHA-256 of what the case starts from: its blob, u32 entry, u64 seed, u8 number of overrides, and those as in the case (u8 register, u64 value) |
+| end | u8 | 0: the case goes on after the last record. 1: the next instruction is the case's final `hlt`. 2: the last record is a fault |
+| records | u32 | |
+| length | u32 | bytes of the records, which follow |
+
+### The state a trace starts in
+
+The case's ([The starting state](#the-starting-state)), with what a process always has: TF and IF set, a mode override left out meaning 64-bit code. The selectors are 0x33 for cs (0x23 in 32-bit code), 0x2b for ss, and 0 for the rest (0x2b for ds and es in 32-bit code). A reader has the code mode from cs: a far transfer changes it.
+
+### Records
+
+A record changes the state. Its first byte says which of these parts follow, in this order; bit 7 is zero.
+
+| Part | Bit | Content |
+|---|---|---|
+| | 0 | none: this is a *skip*, the sum of several steps, and says nothing about one instruction |
+| rip | always | signed varint, added to rip |
+| general registers | 1 | varint mask of the changed ones, then per register a signed varint, added to it |
+| RFLAGS | 2 | varint, exclusive-ored |
+| memory | 3 | varint number of runs, each a varint address, varint length and the new bytes |
+| extended state | 4 | u8 of parts, then those present (below) |
+| undefined | 5 | varint: bits 0 to 15 are RFLAGS bits and bits 16 to 30 FSW bits 0 to 14 that the manuals leave undefined after this step; bit 31 says that the whole result is, and only rip and the fault are to be compared |
+| fault | 6 | u8 vector, varint error code (0 for an exception that has none), and for a page fault varint CR2 |
+
+| Extended part | Bit | Content |
+|---|---|---|
+| MXCSR | 0 | varint, exclusive-ored |
+| opmasks | 1 | u8 mask of the changed ones, a varint value each |
+| vectors | 2 | varint mask of zmm0 to 31, then for each a u8 mask of its 8-byte lanes and the new value of those |
+| x87 | 3 | u16 control word, u16 status word, u8 abridged tag word, u8 mask of the changed registers and their 10 bytes. The registers are the physical ones, R0 to R7, not ST(0) to ST(7) |
+| selectors | 4 | u8 mask in the order es, cs, ss, ds, fs, gs, and a u16 each |
+
+Additions wrap at 64 bits. An address is one the program used, so with a code alias two of them can be the same byte. No run crosses a page.
+
+After a record TF is set again, whatever the record says of it: the recorder sets it before every step. So `pushf` stores it, and a `popf` or `iret` that clears it does so only in its own record. RF is in the image of a fault and of the trap after an iteration of a repeated string instruction. Where the undefined flags are marked, the recorded value is what this processor gave, and the next step starts from it.
+
+A step is one instruction, whose bytes are in memory at rip, with these exceptions: a repeated string instruction makes a step of each iteration, and rip stays on it until the last; a load of ss puts the trap off, so its step has the next instruction in it too; a scatter that was interrupted by a page the recorder had closed is one step.
 
 ## Tables
 
@@ -276,6 +329,81 @@ To be written with the format (plan 52, "Footprints, alignment checks and fault 
 
 To be written with the format (plan 52, "Memory ordering and self-modifying code").
 
+## Integer forms (`integer.bin`)
+
+One instruction with many inputs, a few hundred thousand of them. The file starts with `HWI1` and is written by `hack/hwcorpus/integer.py`; `integer.rs` reads it. An input costs about ten bytes: the starting state is computed, and only what changed is stored. As above, all numbers are little-endian and nothing is padded.
+
+| field | type | |
+|---|---|---|
+| magic | 4 bytes | `HWI1` |
+| vendor | 12 bytes | of the processor that recorded the file, from CPUID leaf 0 |
+| signature | u32 | its EAX of CPUID leaf 1: family, model, stepping |
+| memory seed | u32 | |
+| table count | u32 | |
+| tables | | each: u8 width `w`, u16 count, then that many numbers of `w` bytes |
+| group count | u32 | |
+| groups | | each: u8 length, the name |
+| form count | u32 | |
+| forms | | back to back, to the end of the file |
+
+A form:
+
+| field | type | |
+|---|---|---|
+| group | u16 | index of the name; for people |
+| mode | u8 | 1 is 64-bit code, 2 is 32-bit code |
+| code | u8 length, bytes | one instruction (several in the group `chain`) |
+| seed | u32 | |
+| first row | u32 | the number of the first row |
+| row count | u16 | |
+| mask | u16 | what is defined, for the rows that do not have their own |
+| cells | u8 count | each: u32 address, u8 size (1 to 8) |
+| columns | u8 count | each: u8 target, u16 table, u16 stride |
+| record length | u32 | bytes in the rows |
+| rows | | |
+
+### An input
+
+Row numbers count up from the first row. For row `r` every target `t` has a value: general register `t` for 0 to 15, RFLAGS for 16, and cell `t - 17` from there on. It is found so:
+
+1. Start the generator of HWC1 (`draw()`) with the state `seed * 2^32 + r * 2^8 + t`. The value is `integer()`, or `draw() & 0x8d5` for RFLAGS. Unlike in HWC1, every value has a generator of its own, so one can be computed without the others.
+2. rsp is 0x800000 instead.
+3. For each column with that target, in order: the value is `table[(r / stride) mod count]`, rounding down. The last one counts.
+4. In 32-bit code, registers are cut to 32 bits (r8 to r15 too).
+
+RFLAGS then has bit 1 and IF set besides. Vector and x87 state are not part of these cases.
+
+Memory below 4 GiB is less than HWC1's:
+
+| linear address | | at the start |
+|---|---|---|
+| 0x400000 to 0x40ffff | read, write, no execute | the first 0xf000 bytes drawn, then zeros |
+| 0x7ff000 to 0x800fff | read, write, no execute | drawn |
+| 0x1000000 to 0x1003fff | read, write, execute | 0xF4 (`hlt`) but for the code, at 0x1000200 |
+
+The drawn bytes are the same for the whole file: one generator, started with `memory seed * 2^32 + 0xff`, gives an `integer()` for each 8 bytes, the first range and then the second. The cells of a row are written over them in order, the low bytes of each value.
+
+Everything else is as for HWC1: ring 3, the segments, the control registers, how a fault in the upper half is reported (Linux does it from 0x7ffffffff000 on, a page before the end of the lower half).
+
+### A row
+
+The instruction runs once. It ends at a `hlt` (wherever a jump went: the code pages are full of them) or at an exception. The row holds, in this order:
+
+| field | type | present if the header has |
+|---|---|---|
+| header | u8 | |
+| mask | u16 | 0x80 |
+| vector, error code, CR2 | u8, LEB128, LEB128 | 0x20: it ended in an exception. CR2 only for vector 14 |
+| rip | LEB128 | 0x10 |
+| RFLAGS | LEB128 | 0x08 |
+| register count | u8 | the low three bits are 7; otherwise they are the count |
+| registers | | each: u8 number, u8 byte mask, and the new value of each byte in the mask, lowest first |
+| memory | u8 count | 0x40. Each: LEB128 address minus 0x400000, LEB128 length, the bytes at the end |
+
+rip is stored as its exclusive or with where it would be anyway: the end of the instruction, or for an exception its start. **At a `hlt` it is the address of the `hlt`**, not one past it as in HWC1. RFLAGS is stored as its exclusive or with the starting value, without RF. Bytes and registers that are not listed are unchanged. Every byte that is listed changed.
+
+The mask has the arithmetic flags that both manuals define after this instruction with this input, and in bit 1 whether they define its registers and memory: that is clear for `bsf` and `bsr` of zero, `shld` and `shrd` of 16 bits by more than 16, `bswap` of 16 bits, and a `popa` that faults half way. Bit 5 says the same of bits 63:32 of rcx, rsi and rdi: clear for a repeated string instruction with a 67 prefix in 64-bit code that has no element to do or faults on the first. Intel's processors clear the upper halves even then; AMD's leave them. The bits of RFLAGS outside 0x8d5 are always defined. After an exception all flags are, whatever the mask says of them; bits 1 and 5 still count. What is not defined is recorded all the same: it is what this processor did.
+
 ## Floating point
 
 `varint` is LEB128 as above, `string` is a u8 length and UTF-8. A number of the 80-bit format is 10 bytes.
@@ -322,7 +450,9 @@ A form handles `lanes` cases at a time, and the status word it leaves is the OR 
 
 An unmasked group is u16 form, u8 sink, u8 preloaded, u16 length and code (the same without the loop and the stores), u16 count, and the cases: u16 start, u16 stride, u8 mode, u8 masks, u8 status. The lanes hold the cases `start + n×stride` modulo the number of cases. `masks` replaces the six mask bits of the mode's MXCSR. `status` has the flags afterwards, and 0x40 if the instruction raised #XM. The destination is then as it was: `sink` 0 zmm0, 1 k1, 2 rax, 3 RFLAGS; before the instruction every byte of the first three is 0xa5 and RFLAGS has ZF and PF, except that zmm0 holds the operand `preloaded` (0xff none) with zeros above. Without #XM it holds the table's result.
 
-### HWI1: x87 register stacks (`float_images`)
+### HWI1: x87 register stacks (`float_images`, `float_wrapped`)
+
+Not the format of `integer.bin`, which has the same magic: go by the name of the file.
 
 `HWI1`; a u16 count of values and the values, 10 bytes each; a u16 count of memory operands and those, 10 bytes each; a u16 count of groups. A group is a string name, what to compare, u16 code length, u16 case count, the code, and the cases. What to compare is three pairs of u16 FSW bits and u8 bits of the byte `lahf` stores: the third is for a case whose FSW afterwards has IE, DE or ZE raised and not masked, else the second for one with IE raised or a quiet NaN in ST(0), else the first. The bits left out are undefined, or the recording host does not do what the manuals say.
 

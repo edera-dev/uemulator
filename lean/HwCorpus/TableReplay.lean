@@ -14,23 +14,26 @@ open X86
 def inputBuffer : Nat := scratchBase
 def outputBuffer : Nat := scratchBase + 0x1000
 
-/-- The state every execution starts from, but for its inputs. The status flags are unknown to the
-model unless the table has them as an input: the recorder's loop leaves its own in them, which show
-where an instruction does not write them, as on a fault. -/
-def tableState (t : Table) : State ProcessMemory :=
-  let buffer (n : Nat) : BitVec 64 := BitVec.ofNat 64 n
-  let gpr := Vector.replicate 16 0#64
-  { gpr := match t.mode with
-      | .long64 => (gpr.set 14 (buffer inputBuffer)).set 15 (buffer outputBuffer)
-      | .compat32 => (gpr.set 6 (buffer inputBuffer)).set 7 (buffer outputBuffer)
-    vec := Vector.replicate 32 0
-    rip := BitVec.ofNat 64 codeBase
+/-- A state with nothing in it: the status flags are unknown to the model. -/
+def blankState : State ProcessMemory :=
+  { gpr := .replicate 16 0, vec := .replicate 32 0, rip := BitVec.ofNat 64 codeBase
     flags := { cf := none, pf := none, af := none, zf := none, sf := none, of := none, df := false }
-    mxcsr := 0x1f80
-    opmask := Vector.replicate 8 0
-    x87 := freshX87 0x37f
-    mode := match t.mode with | .long64 => .long64 | .compat32 => .compat32
+    mxcsr := 0x1f80, opmask := .replicate 8 0, x87 := freshX87 0x37f, mode := .long64
     mem := { scratch := .empty, code := .empty } }
+
+/-- The state every execution starts from, but for its inputs. The status flags are only known if the
+table has them as an input: the recorder's loop leaves its own in them, which show where an
+instruction does not write them, as on a fault. -/
+def tableState (t : Table) : State ProcessMemory :=
+  let input := BitVec.ofNat 64 inputBuffer
+  let output := BitVec.ofNat 64 outputBuffer
+  { blankState with
+    gpr := match t.mode with
+      | .long64 => (blankState.gpr.set 14 input).set 15 output
+      | .compat32 => (blankState.gpr.set 6 input).set 7 output
+    -- every operand has been pushed
+    x87 := blankState.x87.setTop (8 - (t.inputs.filter (·.place matches .stack _)).size)
+    mode := match t.mode with | .long64 => .long64 | .compat32 => .compat32 }
 
 /-- An input's value put where it goes, or the place if the model has no such state. -/
 def placeInput (s : State ProcessMemory) (place : Place) (value : Nat) (bytes : Nat) :
@@ -48,7 +51,9 @@ def placeInput (s : State ProcessMemory) (place : Place) (value : Nat) (bytes : 
     let a := BitVec.ofNat 64 ((if output then outputBuffer else inputBuffer) + offset)
     return { s with mem := writeVector s.mem a (BitVec.ofNat 512 value) bytes }
   | .mask n => return { s with opmask := s.opmask.set! n (BitVec.ofNat 64 value) }
-  | .stack _ | .fcw | .fsw => throw "x87"
+  | .stack n => return { s with x87 := s.x87.set n (some (BitVec.ofNat 80 value)) }
+  | .fcw => return { s with x87 := { s.x87 with control := controlWord value } }
+  | .fsw => throw "an input that is a status word"
   | .fault => throw "an input that is a fault"
 
 /-- The flags as RFLAGS bits, and the bits the manuals leave undefined. -/
@@ -75,7 +80,13 @@ def readOutput (s : State ProcessMemory) (fault : Nat) (place : Place) (bytes : 
     return ((readVector s.mem a bytes).toNat, 0)
   | .fault => return (fault, 0)
   | .mask n => return ((s.opmask[n]!).toNat, 0)
-  | .stack _ | .fcw | .fsw => throw "x87"
+  -- fstp of an empty register
+  | .stack n =>
+    if s.x87.isEmpty n then return (Extended.indefinite.toNat, 0)
+    return ((s.x87.get n).toNat,
+      if s.x87.openRegisters.getLsbD (s.x87.number n) then 2 ^ 80 - 1 else 0)
+  | .fsw => return (s.x87.status.toNat, s.x87.openStatus.toNat)
+  | .fcw => return (s.x87.control.toNat, 0)
 
 /-- What came of a run of executions. -/
 structure TableOutcome where

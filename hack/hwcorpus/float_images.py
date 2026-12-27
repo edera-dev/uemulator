@@ -2,8 +2,11 @@
 """x87 instructions on whole register stacks, with exceptions unmasked: what is written, what is
 popped or pushed, and what is pending afterwards. Each case is an fnsave image before and after.
 
-    python3 hack/hwcorpus/float_images.py record|check
+    python3 hack/hwcorpus/float_images.py record|check [--file float_images|float_wrapped]
     python3 hack/hwcorpus/float_images.py hunt --seed N [--count CASES] [--test BINARY]
+
+float_wrapped has the arithmetic and stores whose overflow or underflow is unmasked: the result scaled
+by 2^24576 in a register, nothing in memory.
 
 The file format (HWI1) is in docs/spec/hardware-corpus-format.md; float_images.rs replays it.
 """
@@ -174,6 +177,17 @@ def generate(seed, count):
     for kind, operands in kinds.items():
         first[kind] = len(memory), len(operands)
         memory += operands
+    listed = operations()
+
+    def rows_for(name, kind):
+        start, length = first[kind]
+        return [(*initial(rng, name, len(values), classes), start + rng.below(length)) for _ in range(count)]
+    return encode(listed, values, memory, rows_for, lambda _name, rows, _after: rows)
+
+
+def encode(listed, values, memory, rows_for, keep):
+    """Runs the rows of each operation and returns the file's bytes and the number of cases. `keep`
+    picks from them, given the images afterwards."""
     index = {value: n for n, value in reversed(list(enumerate(values)))}
 
     def reference(raw):
@@ -182,29 +196,136 @@ def generate(seed, count):
 
     host = Host()
     groups = bytearray()
-    listed = operations()
+    total = 0
     codes = [Case(name, stub(text), 0) for name, text, _, _ in listed]
     assemble(codes)
     assert len(codes) == len(listed), "the assembler refused a form"
     for case, (name, _, kind, usual) in zip(codes, listed):
-        start, length = first[kind]
-        rows = [(*initial(rng, name, len(values), classes), start + rng.below(length)) for _ in range(count)]
-        body = bytearray()
-        for at in range(0, count, AREA_BYTES // SLOT):
+        rows = rows_for(name, kind)
+        after = {}
+        for at in range(0, len(rows), AREA_BYTES // SLOT):
             part = rows[at:at + AREA_BYTES // SLOT]
             images = [image(values, *row[:4]) for row in part]
             operands = [memory[row[4]].to_bytes(10, "little") for row in part]
             data = host.request(BATCH, case.code, len(part), MASKED,
                                 [b"".join(i.ljust(SLOT, b"\0") for i in images),
                                  b"".join(o.ljust(16, b"\0") for o in operands)], SLOT * len(part), 0)
-            for n, (row, operand) in enumerate(zip(part, operands)):
-                body += outcome(row, values, operand, data[SLOT * n:SLOT * (n + 1)], reference)
+            for n, row in enumerate(part):
+                after[row_key(row)] = data[SLOT * n:SLOT * (n + 1)]
+        rows = keep(name, rows, after)
+        body = b"".join(outcome(row, values, memory[row[4]].to_bytes(10, "little"), after[row_key(row)], reference)
+                        for row in rows)
         masks = [mask for pair in compared(name, usual) for mask in pair]
-        groups += short(name) + struct.pack("<HBHBHBHH", *masks, len(case.code), count) + case.code + body
+        groups += short(name) + struct.pack("<HBHBHBHH", *masks, len(case.code), len(rows)) + case.code + body
+        total += len(rows)
     out = bytearray(b"HWI1")
     for table in (values, memory):
         out += struct.pack("<H", len(table)) + b"".join(v.to_bytes(10, "little") for v in table)
-    return bytes(out + struct.pack("<H", len(listed)) + groups), len(listed) * count
+    return bytes(out + struct.pack("<H", len(listed)) + groups), total
+
+
+def row_key(row):
+    """What the outcome depends on."""
+    return (*row[:3], *row[3], row[4])
+
+
+OVERFLOW, UNDERFLOW = 8, 16
+PRECISIONS = (0, 2, 3)
+# Of each precision, rounding, exception and value of C1.
+CASES_PER_CELL = 2
+CASES_PER_STORE_CELL = 12
+CANDIDATES = 150
+
+
+def wrapped():
+    """The bytes of float_wrapped.bin."""
+    chooser = Chooser(7)
+    rng = chooser.rng
+    f = FORMATS[10]
+    limit = (1 << 63) - 1
+    huge = [f.make(0, f.top - 1, limit), f.make(1, f.top - 1, limit - 1), f.make(0, f.top - 1, 0)]
+    huge += [chooser.normal(f, f.top - 1 - rng.below(4)) for _ in range(27)]
+    tiny = [f.make(0, 1, 0), f.make(1, 1, 1), f.make(0, 1, limit), f.make(1, 0, 1), f.make(0, 0, limit)]
+    tiny += [chooser.normal(f, rng.below(4)) for _ in range(28)]
+    ordinary = [f.number(1), f.make(0, f.bias, 1), f.make(1, f.bias - 1, limit), f.number(2)]
+    ordinary += [chooser.normal(f, f.bias + rng.below(5) - 2) for _ in range(20)]
+    # fscale's: up to one wrap, just past it and far past it.
+    counts = [f.number(sign * n) for sign in (1, -1)
+              for n in (1, 2, 3, 63, 64, 65, 8192, 16383, 24575, 24576, 24577, 32767, 49152, 1 << 20)]
+    narrow = {}
+    for size in (4, 8):
+        n = FORMATS[size]
+        low = 1 - n.bias
+        dropped = (1 << 63 - n.fraction_bits) - 1
+        # The largest number and half a unit more, and what rounds up to the smallest normal one.
+        edges = [f.make(rng.below(2), f.bias + e, fraction) for e, fraction in (
+            (n.bias, limit), (n.bias, limit & ~dropped | dropped + 1 >> 1), (n.bias, limit & ~dropped | 1),
+            (n.bias + 1, 0), (low - 1, limit), (low - 1, limit & ~dropped), (low - 1, 0),
+            (low - n.fraction_bits, 0), (low - n.fraction_bits - 1, 0), (low - n.fraction_bits - 1, 1))]
+        edges += [chooser.normal(f, f.bias + n.bias + 1 + rng.below(40)) for _ in range(10)]
+        edges += [chooser.normal(f, f.bias + low - 1 - rng.below(n.fraction_bits + 4)) for _ in range(12)]
+        narrow[8 * size] = edges
+    sets = {"huge": huge, "tiny": tiny, "ordinary": ordinary, "counts": counts, **narrow}
+    values = list(dict.fromkeys(value for part in sets.values() for value in part))
+    assert len(values) <= KNOWN_LIMIT
+    # ST(0) and ST(1) for the overflows, then for the underflows.
+    sources = {
+        "fadd": [("huge", "huge"), ("tiny", "tiny")],
+        "fmul": [("huge", "huge ordinary"), ("tiny", "tiny ordinary")],
+        "fdiv": [("huge", "tiny ordinary"), ("tiny", "huge ordinary")],
+        "fdivr": [("tiny ordinary", "huge"), ("huge ordinary", "tiny")],
+        "fscale": [("huge ordinary", "counts"), ("tiny ordinary", "counts")],
+        # Neither can happen: the root of the largest and of the smallest number is a normal one.
+        "fsqrt": [("huge", "ordinary"), ("tiny", "ordinary")],
+    }
+    sources["fsub"] = sources["fadd"]
+    listed = [(name, text, memory, usual) for name, text, memory, usual in operations()
+              if name in ("fscale", "fsqrt", "fst_m32", "fst_m64", "fstp_m32", "fstp_m64")
+              or name.split("_")[0].rstrip("p") in sources and name.endswith(("_st0", "_st3", "p"))
+              and not name.endswith("p_st0")]
+    listed = [(name, text, "none", usual) for name, text, _memory, usual in listed]
+    index = {value: n for n, value in enumerate(values)}
+
+    def rows_for(name, _kind):
+        base = name.split("_")[0]
+        base = base if base in sources else base[:-1]
+        rows = {}
+        for precision in PRECISIONS:
+            for rounding in range(4):
+                for direction, exception in enumerate((OVERFLOW, UNDERFLOW)):
+                    pair = (int(name[-2:]), "ordinary") if name.startswith("fst") else sources[base][direction]
+                    from_sets = [[value for part in str(names).split()
+                                  for value in sets.get(part) or sets[int(part)]] for names in pair]
+                    for n in range(CANDIDATES):
+                        operands = [rng.choice(chosen) for chosen in from_sets]
+                        if name.endswith("_st3"):
+                            operands = [operands[0], rng.choice(ordinary), rng.choice(ordinary), operands[1]]
+                        top = rng.below(8)
+                        registers = [index[rng.choice(ordinary)] for _ in range(8)]
+                        used = 0
+                        for position in range(4):
+                            used |= 1 << (top + position & 7)
+                        for position, value in enumerate(operands):
+                            registers[top + position & 7] = index[value]
+                        unmasked = exception if n % 3 else OVERFLOW | UNDERFLOW
+                        fcw = 0x40 | 0x3F & ~unmasked | precision << 8 | rounding << 10
+                        row = (fcw, top << 11 | rng.next() & 0x4700, used, registers, 0)
+                        rows.setdefault(row_key(row), row)
+        return list(rows.values())
+
+    def keep(name, rows, after):
+        """A few of each cell, and of each operation two that raised neither."""
+        cells = {}
+        for row in rows:
+            status, = struct.unpack_from("<H", after[row_key(row)], STATUS_AT)
+            raised = status & (OVERFLOW | UNDERFLOW) & ~row[0]
+            precision = 0 if name.startswith("fst") else row[0] >> 8 & 3
+            cell = (precision, row[0] >> 10 & 3, raised, status & C1) if raised or name == "fsqrt" else None
+            cells.setdefault(cell, []).append(row)
+        # A store that raises one clears C1, and there are fewer cells, but more edges.
+        per_cell = CASES_PER_STORE_CELL if name.startswith("fst") else CASES_PER_CELL
+        return [row for part in cells.values() for row in part[:per_cell]]
+    return encode(listed, values, [0xA5A5A5A5A5A5A5A5A5A5], rows_for, keep)
 
 
 def outcome(row, values, operand, after, reference):
@@ -234,8 +355,10 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--count", type=int, default=5000, help="cases per instruction, in a hunt")
     parser.add_argument("--test", help="a test binary to run instead of cargo test")
+    parser.add_argument("--file", choices=["float_images", "float_wrapped"], default="float_images",
+                        help="for record and check")
     options = parser.parse_args()
-    committed = os.path.join(OUT, "data", "float_images.bin")
+    committed = os.path.join(OUT, "data", f"{options.file}.bin")
     if options.command == "hunt":
         data, cases = generate(options.seed + 1000, options.count)
         path = os.path.join(BUILD, "hunt", f"float_images-{options.seed}.bin")
@@ -250,16 +373,16 @@ def main():
                        env={**os.environ, "UEMULATOR_HWCORPUS_HUNT": path})
         os.unlink(path)
         return
-    data, cases = generate(0, CASES)
+    data, cases = wrapped() if options.file == "float_wrapped" else generate(0, CASES)
     if options.command == "check":
         with open(committed, "rb") as f:
             same = f.read() == data
-        print(f"float_images: {'the same' if same else 'DIFFERENT'}")
+        print(f"{options.file}: {'the same' if same else 'DIFFERENT'}")
         sys.exit(not same)
-    provenance.claim(["float_images.bin"])
+    provenance.claim([f"{options.file}.bin"])
     with open(committed, "wb") as f:
         f.write(data)
-    print(f"float_images: {cases} cases, {len(data)} bytes")
+    print(f"{options.file}: {cases} cases, {len(data)} bytes")
 
 
 if __name__ == "__main__":

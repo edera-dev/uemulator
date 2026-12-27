@@ -131,6 +131,7 @@ def vectorOf : Exception → Nat × BitVec 32
   | .protection code => (13, code)
   | .page code _ => (14, code)
   | .floatingPoint _ => (19, 0)
+  | .x87 => (16, 0)
 
 def hltOpcode : UInt8 := 0xf4
 
@@ -163,6 +164,7 @@ def memoryDifferences (m : ProcessMemory) (regions : Array Region) : Array Strin
               found := found.push s!"memory {hex a}: unchanged on hardware, model {hex value.toNat}"
   return found
 
+/-- Everything but what the model says the manuals leave open, whatever the case's own mask. -/
 def x87Differences (start : X86.X87) (expected : Option X87) (s : X86.X87) : Array String := Id.run do
   let top := s.status.toNat >>> 11 % 8
   -- the corpus has the registers from the top of the stack
@@ -171,10 +173,12 @@ def x87Differences (start : X86.X87) (expected : Option X87) (s : X86.X87) : Arr
     | some x => (x.fcw.toNat, x.fsw.toNat, x.ftw.toNat, fun i =>
       Nat.fold 10 (fun j _ n => n * 256 + (x.st.get! (10 * i + 9 - j)).toNat) 0)
     | none => (start.control.toNat, start.status.toNat, start.valid.toNat, fun _ => 0)
+  let known (status : Nat) : Nat := (BitVec.ofNat 16 status &&& ~~~s.openStatus).toNat
   let mut found := #[]
-  for (name, want, have') in [("fcw", control, s.control.toNat), ("fsw", status, s.status.toNat),
-      ("x87 tags", valid, s.valid.toNat)]
-      ++ (List.range 8).map fun i => (s!"st{i}", st i, register i) do
+  for (name, want, have') in [("fcw", control, s.control.toNat),
+      ("fsw", known status, known s.status.toNat), ("x87 tags", valid, s.valid.toNat)]
+      ++ ((List.range 8).filter fun (i : Nat) => !s.openRegisters.getLsbD (s.number i)).map
+        fun i => (s!"st{i}", st i, register i) do
     if want ≠ have' then found := found.push s!"{name}: hardware {hex want}, model {hex have'}"
   return found
 
@@ -236,6 +240,7 @@ def compare (case : Case) (initial : Initial) (e : Exception) (s : State Process
   return (found, disputed, extra)
 
 def Case.check (case : Case) (initial : Initial) (blob : ByteArray) (fuel : Nat) : Outcome :=
+  if !initial.segments.isEmpty then { verdict := .notModelled "segments of its own", steps := 0 } else
   match run fuel (initialState initial blob case.entry) with
   | .stopped verdict steps => { verdict, steps }
   | .exception e s steps =>

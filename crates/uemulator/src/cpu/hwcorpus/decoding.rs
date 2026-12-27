@@ -26,8 +26,6 @@ use crate::cpu::test_support::{
 };
 use crate::cpu::{SEG_CS, SEG_DEFAULT_BIG, SEG_FS, SEG_GRANULARITY, SEG_GS, SEG_SS, Seg};
 
-const PREFIX_CS: u8 = 0x2e;
-
 static RANDOM: &[u8] = include_bytes!("data/decode_random.bin");
 static FORMS: &[u8] = include_bytes!("data/decode_forms.bin");
 
@@ -244,9 +242,6 @@ struct Prober {
     code_page: u64,
     fetch_error: u32,
     jit: bool,
-    mode: Mode,
-    /// Whether to report what `is_known` knows too.
-    strict: bool,
 }
 
 /// What one instruction did: `None` for the fetch fault a string that is too short ends in.
@@ -297,8 +292,6 @@ impl Prober {
             code_page,
             fetch_error: PF_USER_FETCH | if no_execute { PF_PRESENT } else { 0 },
             jit,
-            mode,
-            strict: false,
         }
     }
 
@@ -453,14 +446,6 @@ impl Prober {
             return None;
         }
         let seen = self.run(&string[..length]);
-        if let Ok(Some((got, _))) = seen
-            && !self.strict
-            && is_known(&string[..length], self.mode, expected, got)
-        {
-            // What it should not have written through CS is this page.
-            self.harness.write(CODE_PHYS, &[HLT; PAGE as usize]);
-            return None;
-        }
         match &seen {
             Ok(Some((got, value)))
                 if *got == expected
@@ -484,32 +469,6 @@ fn without_prefixes(string: &[u8], mode: Mode) -> &[u8] {
     &string[string.iter().take_while(prefix).count()..]
 }
 
-/// Bugs known and not fixed, told from others by what they look like. The ignored test below
-/// says when one is gone and can be deleted.
-fn is_known(string: &[u8], mode: Mode, outcome: Outcome, seen: Outcome) -> bool {
-    let code = without_prefixes(string, mode);
-    let prefixes = &string[..string.len() - code.len()];
-    match code[0] {
-        // cmps reads [rdi] first on hardware, and CR2 is its address when neither is there.
-        0xa6 | 0xa7 => {
-            outcome == Outcome::PageFault
-                && matches!(seen, Outcome::PageFault | Outcome::Protection)
-        }
-        // The x87, vector and system stores do not ask whether the segment is writable: through
-        // CS they get as far as the page.
-        0x0f | 0x62 | 0xc4 | 0xc5 | 0xd8..=0xdf => {
-            let segment = prefixes
-                .iter()
-                .rfind(|b| matches!(b, 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65));
-            mode != Mode::Bits64
-                && segment == Some(&PREFIX_CS)
-                && outcome == Outcome::Protection
-                && matches!(seen, Outcome::PageFault | Outcome::Completed)
-        }
-        _ => false,
-    }
-}
-
 /// The opcode a string comes down to, to list like failures together.
 fn opcode_of(string: &[u8], mode: Mode) -> String {
     let code = without_prefixes(string, mode);
@@ -528,7 +487,6 @@ fn replay(
     data: &[u8],
     jit: bool,
     stride: usize,
-    strict: bool,
     wanted: impl Fn(&Section) -> bool,
 ) -> (usize, String) {
     let listed: usize =
@@ -540,7 +498,6 @@ fn replay(
         if jit && !prober.jit {
             return (1, String::new());
         }
-        prober.strict = strict;
         let mut details = section.details.iter();
         for (index, (&packed, &mark)) in section.outcomes.iter().zip(&section.marks).enumerate() {
             let outcome = OUTCOMES[(packed >> 4) as usize];
@@ -590,7 +547,7 @@ fn replay(
 
 #[track_caller]
 fn check(data: &[u8], jit: bool, stride: usize, wanted: impl Fn(&Section) -> bool) {
-    let (replayed, report) = replay(data, jit, stride, false, wanted);
+    let (replayed, report) = replay(data, jit, stride, wanted);
     assert!(replayed > 0, "nothing to replay");
     assert!(report.is_empty(), "{report}");
 }
@@ -647,16 +604,6 @@ fn the_jit_agrees() {
     check(FORMS, true, STRIDE, |_| true);
 }
 
-/// Fails while `is_known` still has something to excuse.
-#[test]
-#[ignore = "cmps reads its operands the other way around; x87 and vector stores through CS"]
-fn known_differences_are_gone() {
-    for data in [RANDOM, FORMS] {
-        let (_, report) = replay(data, false, 1, true, |_| true);
-        assert!(report.is_empty(), "{report}");
-    }
-}
-
 /// `decode.py --hunt`: replays the file `UEMULATOR_HWCORPUS_HUNT` names on both engines.
 #[test]
 #[ignore = "needs a file recorded by hack/hwcorpus/decode.py"]
@@ -665,7 +612,7 @@ fn replay_file() {
     let data = std::fs::read(&path).unwrap();
     let mut failed = false;
     for jit in [false, true] {
-        let (replayed, report) = replay(&data, jit, 1, false, |_| true);
+        let (replayed, report) = replay(&data, jit, 1, |_| true);
         let engine = if jit { "JIT" } else { "interpreter" };
         println!("{engine}: {replayed} strings replayed\n{report}");
         failed |= !report.is_empty();

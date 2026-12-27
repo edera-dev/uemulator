@@ -207,7 +207,8 @@ def main():
         if name not in known["hosts"]:
             sys.exit(f"{name} is not in {OUTPUT}")
         recorded = known["hosts"][name]
-        differences = [key for key in here if here[key] != recorded.get(key)]
+        # The kernel changes under the same processor and no result depends on it.
+        differences = [key for key in here if key != "kernel" and here[key] != recorded.get(key)]
         print(name, f"now differs in {', '.join(differences)}" if differences else "as described")
         print("recorded", *(file for file, host in known["files"].items() if host == name))
         sys.exit(bool(differences))

@@ -16,6 +16,7 @@ pub(crate) const VECTOR_SEGMENT_NOT_PRESENT: u8 = 11;
 pub(crate) const VECTOR_STACK_FAULT: u8 = 12;
 pub(crate) const VECTOR_GENERAL_PROTECTION: u8 = 13;
 pub(crate) const VECTOR_PAGE_FAULT: u8 = 14;
+pub(crate) const VECTOR_ALIGNMENT_CHECK: u8 = 17;
 pub(crate) const VECTOR_MACHINE_CHECK: u8 = 18;
 
 /// An instruction that raises its own vector (`Cpu::software_interrupt`).
@@ -109,6 +110,9 @@ impl Exception {
     }
     pub fn general_protection(code: u32) -> Exception {
         Exception::fault(VECTOR_GENERAL_PROTECTION, Some(code))
+    }
+    pub fn alignment_check() -> Exception {
+        Exception::fault(VECTOR_ALIGNMENT_CHECK, Some(0))
     }
     pub fn invalid_opcode() -> Exception {
         Exception::fault(VECTOR_INVALID_OPCODE, None)

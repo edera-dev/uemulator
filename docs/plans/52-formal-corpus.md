@@ -48,22 +48,11 @@ Two categories were made for this, and also run at full speed like every other: 
 
 **Not recorded.** `syscall`: what follows it is the kernel's. Two loads of ss in a row, where only the first is sure to hold off the trap. The transcendentals and approximations the other categories leave out. A step's order of accesses, and stores that change nothing.
 
-**The format.** Little-endian. A *varint* has seven bits in each byte, lowest first, and bit 7 set in all but the last. A *signed* varint is `2n` for n and `2n - 1` for -n. The file is `HWT1`; u8 and that many category names (u8 length, bytes); u32 number of traces; then per trace: u8 category, u32 case number in `data/<category>.bin`, u64 the first eight bytes of the SHA-256 of what the case starts from (its blob, u32 entry, u64 seed, u8 number of overrides, and those), u8 how it ended (0 not at an end, 1 before the final `hlt`, 2 with a fault), u32 number of records, u32 their length in bytes, and the records. The state before the first record is the case's (`derive_state` in `runner.c`), with TF and IF set, rip at `0x1000200` + entry, selectors 0x33 for cs (0x23 in 32-bit code), 0x2b for ss, and 0 for the rest (0x2b for ds and es in 32-bit code). A record changes that state:
-
-| part | present if bit of the first byte | content |
-|---|---|---|
-| | 0 (0x01) | no content: this is a *skip* of several steps, not a transition |
-| rip | always | signed varint, added to rip |
-| general registers | 1 (0x02) | varint mask of the changed ones, then per register a signed varint, added to it |
-| RFLAGS | 2 (0x04) | varint, exclusive-ored |
-| memory | 3 (0x08) | varint number of runs, each a varint address, varint length and the bytes |
-| extended state | 4 (0x10) | u8 of parts, then those present, in this order: MXCSR (bit 0: varint, exclusive-ored); k registers (bit 1: u8 mask, a varint value each); zmm (bit 2: varint mask, then for each a u8 mask of its 8-byte lanes and those); x87 (bit 3: u16 control word, u16 status word, u8 abridged tag word, u8 mask of physical registers and 10 bytes each); selectors (bit 4: u8 mask in the order es, cs, ss, ds, fs, gs and a u16 each) |
-| undefined | 5 (0x20) | varint: RFLAGS bits 0-15, FSW bits from bit 16, bit 31 for the whole result |
-| fault | 6 (0x40) | u8 vector, varint error code, and for a page fault varint CR2 |
-
-After applying a record, set TF. The instruction's bytes are in memory at rip.
+**The format** is in the [spec](../spec/hardware-corpus-format.md), under "Single-step traces".
 
 **The replay** (`cpu/hwcorpus/trace.rs`) runs each step on the interpreter with TF set, where the emulator's #DB has to come when the hardware's did, and on the JIT with TF clear in blocks of one instruction (`Cpu::test_block_insns`). Not on the JIT: `pushf`, `popf`, `iret`, loads of ss and repeated string instructions, which TF changes. A whole trace also has to end in the state its case ended in at full speed, a check of the recorder alone.
+
+The Lean model runs them too (`lean/HwCorpus/TraceReplay.lean`, below).
 
     python3 hack/hwcorpus/traces.py                          # record the committed file
     python3 hack/hwcorpus/traces.py --check                  # and compare instead of writing
@@ -88,6 +77,34 @@ The format is in `docs/spec/hardware-corpus-format.md`, "Tables"; `tables.rs` an
 **What is left out.** Approximations (`rcp`, `rsqrt`, transcendentals). `fprem` and `fprem1` whose exponents differ by 64 or more are recorded (`x87/fprem_partial`) and not compared: each processor chooses how far a partial reduction goes. 16-bit `shld` and `shrd` by more than 16, whose result is undefined. AVX512-FP16, which the modelled processor does not have.
 
 **Commands.** `tables.py` records everything (the 2^32 tables take about half an hour, and are cached under `target/`); `--check` records again without the cache and compares with the committed files, table by table, skipping the instructions this host does not have; `--print TABLE --at N --count K` prints rows from the host, which is how to chase a hash mismatch from another model; `--diff TABLE --block B` prints the rows where the emulator differs; `--hunt SEED --scale K` adds random values to every list and replays the result. `tables_spec.py` says what is recorded. The tests in `hwcorpus/tables.rs` replay all of a table up to 2^18 inputs and a sample of the blocks of a larger one, on both engines; `UEMULATOR_TABLES_INPUTS=N` replays up to N per table instead.
+
+### Compiled programs
+
+`compiled64` (618 cases) and `compiled32` (382) are programs as compilers make them, in ring 3: the 64-bit ones include x32 code, the 32-bit ones code for processors from the i386 to AVX-512. They are HWC1 files like every other category, recorded on the second host (intel-6-85-7).
+
+- *The kernels* are in `hack/hwcorpus/programs/compiled/`, 187 in C and 9 in Rust, all written for this: integer and 128-bit arithmetic, big numbers, hashes, ciphers, compression, parsing and formatting, strings, sorting and searching, state machines, calls of every shape, atomics, floating point with the x87 and SSE, half precision, loops over every element type for the vectorizers, and intrinsics up to AVX-512. `runtime.c` is the library part the compilers call.
+- *The random programs* come from `compiled_random.py`, in the manner of Csmith: typed expressions over scalars, arrays, structures, bit-fields and vectors, with loops, switches and calls, and without undefined behaviour. A seed is a program.
+- *The builds* are the 102 and 64 lines of `compiled_builds.py`: gcc 13, clang 18 and rustc, -O0 to -O3, -Os and -Oz, processors, vector widths, features on and off, code models, string and thunk strategies, sanitizers that trap, `-ftrapv`, register clearing, calling conventions.
+
+A program returns a hash and leaves results in memory that may not depend on the build, so all builds of one must agree on the hardware. That is the check that the programs are defined: `compiled.py agree` compares all builds of every kernel (55,466 runs) and finds none that differs. Floating point is held to it only where the build computes in the precision of the type; an x87 build is not. What did differ was a compiler's: clang 18 vectorizes `k_aes_soft` wrongly under `-fsanitize=undefined`, and `-mspeculative-load-hardening` breaks a kernel that switches stacks (both listed in `compiled.py`), and gcc 13 `-O3` changes a random program (seed 5000136) that is clean under its own sanitizers.
+
+`compiled.py select` chooses what is committed. It builds everything, runs every candidate with a breakpoint on each block (`compiled_trace.c`) to see which code executes, and takes the cases with the most that is new per byte: instruction forms first, then ways to address memory, pairs of consecutive instructions, kernels by compiler and builds. `programs/compiled/selection.txt` has the choice, and `gen.py compiled64 compiled32` records it, the same bytes each time given the same compilers. The code of another compiler version is other code.
+
+| | candidates | chosen | forms | consecutive pairs |
+|---|---|---|---|---|
+| 64-bit | 42,884 in 219 images | 618, 2.5 MB | 3066 of 3127 | 25,800 of 57,040 |
+| 32-bit | 31,640 in 181 images | 382, 1.6 MB | 2510 of 2616 | 21,313 of 58,679 |
+
+Two later hosts, one with fewer features and one with more, were used for hunting, and the last (intel-6-167-1) gave all 1000 committed records again to the bit.
+
+A build that needs what the processor lacks is left out after trying one of its instructions, not by CPUID. That is AVX-VNNI, BF16 and FP16 here; the kernels for them are ready.
+
+    python3 hack/hwcorpus/compiled.py hunt --seed N --programs 40 --batches 10 --test BINARY
+    python3 hack/hwcorpus/compiled.py hunt --kernels --seed N --batches 10 --test BINARY
+
+make and check fresh ones. So far 246,491 such cases, 110,863 of them runs of random programs, went through the interpreter and the x86-64 JIT without a difference but C1, below. One disagreement between builds was undefined behaviour in the generator, since fixed; the others all had one or a few unusual builds against the rest (a scheduler, unrolling or hardening option), which points at the compiler, and the emulator did what the processor did with each.
+
+**Left out.** Results that approximate (`rcpps`, `rsqrtps`, x87 transcendentals), so no `-mrecip`. C1 of the x87 status word is not compared in these two categories: the manuals say `fcomi`, `fcomip`, `fucomi` and `fucomip` clear it, and this processor leaves it as it was, which the emulator does not follow. System calls, threads and self-modifying code, which other parts have.
 
 ### Decoding
 
@@ -127,7 +144,7 @@ Both files are from one host, family 6 model 207, and which bytes are #UD is tha
 
 One difference the outcomes do not show: model 85 fetches the sixteenth byte of an instruction that is too long, so that a page fault there comes before the #GP(0), and model 207 does not. The emulator does as model 207.
 
-Two bugs are known and not fixed here, and `is_known` in `decoding.rs` excuses them: `cmps` reads [rdi] first on hardware, so that CR2 is its address when neither operand is there, and x87, vector and system stores through CS in 16- and 32-bit code do not ask whether the segment is writable. `cargo test --release -p uemulator --lib -- --ignored known_differences_are_gone` passes once both are, and then `is_known` goes.
+It also found the order of `cmps` (below, with the footprints): the page fault of [rdi] comes before even the segment limit of [rsi].
 
 Left out: the length of a #UD is what this CPU fetched, and no manual says when an unassigned opcode's bytes end, so a model may stop earlier. The strings run at CPL 3 with memory unmapped, so an instruction's effect is not here, only that it exists. Real mode and virtual-8086 mode cannot be entered. 16-bit code runs from an LDT segment.
 
@@ -163,6 +180,38 @@ Left out: the length of a #UD is what this CPU fetched, and no manual says when 
 
 ### Footprints, alignment checks and fault priority
 
+`hack/hwcorpus/footprint.py` finds what each instruction form touches, and `priority.py` which of several faults it reports. Both run one instruction at a time through `footprint.c`, a ring-3 recorder whose window of eight pages can each be made absent, read-only or read-write with `mprotect`, and write the format documented at `write_file` in `footprint_host.py`: a **form** (code bytes and starting state) has results, each a **sweep** (page layout, state, the positions tried) and the outcomes at its positions, run-length encoded. An outcome is the vector, error code, where RIP and CR2 point, and everything that had changed when the fault was taken; identical sweeps, outcomes and whole profiles are stored once. `read_file` reads it back, and
+
+```
+python3 hack/hwcorpus/footprint.py                      # records data/footprint.bin
+python3 hack/hwcorpus/priority.py                       # records data/priority.bin
+python3 hack/hwcorpus/footprint.py --only REGEX --print --out F
+python3 hack/hwcorpus/footprint.py --table crates/uemulator/src/cpu/hwcorpus/data/footprint.bin
+```
+
+The last prints the table a model wants, one line per form: bytes accessed, bytes written (both relative to the operand's address), the alignment it needs with RFLAGS.AC clear and set, how many mask bits select an element, and whether it faults with none selected.
+
+**Footprints** (`footprint.bin`, 15,567 forms): every legacy, VEX and EVEX form with a memory operand from the surveyed opcode space, in 64-bit code and a 32-bit subset, plus what addresses memory implicitly: pushes, pops, near and far calls and returns, `enter`, string instructions with and without `rep`, forwards and backwards, with a zero count, bit strings, shifts by zero, failing `cmpxchg`, `cmov` with a false condition, `xsave` images. The operand slides across a page boundary with the page above or below absent, then read-only, so the first and last byte read and written show as the positions that fault; it slides through 64 misalignments with AC clear and set; and a masked form runs with every single mask bit and with none.
+
+What a model should know that the operand size does not say:
+
+- A read-modify-write form needs write permission even when it changes nothing: a failing `cmpxchg`, `bts` of a set bit, a shift or rotate by 0. `cmov` reads its operand whatever the condition. `rep` with a zero count and an EVEX or `vmaskmov` form with no element selected touch nothing.
+- Fault suppression is per element for EVEX forms whose element *k* feeds result element *k*, scalars and broadcasts included. Permutes, shuffles, packs, `vpmaddwd`, `vpmaddubsw`, `vmovddup` and the `vextract*` stores access the whole operand whatever the mask.
+- `enter` probes the new top of the stack for writing although it stores nothing there. `movsxd r16, m` reads two bytes. `vmovddup ymm` reads all 32.
+- `cmps` with both operands absent reports the one at `rdi`.
+
+**Alignment checks**: Linux sets CR0.AM, so ring 3 gets #AC by setting RFLAGS.AC. Measured on this processor: a general-purpose, x87 or scalar operand is checked at its size; a ten-byte real or BCD at 8; `fnstenv`, `fldenv`, `fnsave` and `frstor` at 4 (2 with a 66 prefix); `maskmovq` and `maskmovdqu` at 8; packed operands of 16 bytes and more, masked EVEX scalars, `vmaskmov`, compress, expand, gathers, scatters and the 8-byte forms of `vcvtph2ps` and `vcvtps2ph` never. Operands that must be aligned raise #GP, not #AC. A non-canonical address comes before #AC, and #AC before a page fault. The emulator implements this in the interpreter alone: with AC set, at CPL 3 and with CR0.AM, every instruction goes through `step_debug`, as under a debugger, so generated code tests nothing it did not test before.
+
+**Fault priority** (`priority.bin`, 655 forms): each instruction with its operand at 19 addresses (writable, read-only, absent, straddling either way, non-canonical, at the end of the lower half, each aligned and not), under every combination of AC and TF, in groups: `accesses` (loads, stores, read-modify-writes, locked, aligned vectors, divides by zero, images with reserved bits, through DS and SS), `undefined` (#UD forms at bad addresses), `pairs` (both operands of `movs`, `cmps`, `push m`, `pop m`, `call m` at every pair of addresses), `floating_point` (an unmasked SIMD exception against a faulting operand, and exceptions of several elements under all 64 sets of masks) and `x87_pending` (a pending #MF against #UD, #PF, #GP, #AC).
+
+**Hosts**: both files were recorded on intel-6-207-2 (`provenance.json`), and no emulator change rests on anything else. A second recording on intel-6-85-7, compared outcome by outcome and not kept, gave the same answer at every position of every form that processor has: all of `priority.bin` but the two `movdir64b` forms, and all of `footprint.bin` but the 60 forms of BF16, AVX-VNNI, `movdiri` and `movdir64b` it lacks. So what is measured here and not in a manual (the order of `cmps`, the alignment exemptions, CR2 of a masked store) is common to two Intel generations; AMD has not been asked.
+
+**Replay**: `cpu/hwcorpus/footprint.rs` and `priority.rs` run every form on the interpreter and the JIT in ring 3 with the same page protections and compare vector, error code, RIP, CR2 and all state. The footprint tests take the first and last position of every run, plus the powers of two with AC set; the ignored test `hwcorpus::footprint::every_position` takes all of them, or those of `UEMULATOR_FOOTPRINT_FILE`.
+
+**Recorded but not compared**, each with its reason in the file: CR2 within the long x87, `fxsave` and `xsave` images; misaligned `fxsave` and `xsave` images with AC set (#AC or #GP is up to the processor); which init-state components `xrstor` reads; FOP, FIP and FDP in images (AMD stores them only with a pending exception); #AC exemption of packed operands (AMD's manual lists #AC for them; not measured on AMD); CR2 of a masked store with an element across the boundary (Intel reports the last byte of the operand); faults and order of `maskmovq` and `maskmovdqu`; the read order of `iret` and `retf` frames; registers `popa` had loaded; condition codes after an unmasked #IA from `fcom`; #SS against #GP when an address is non-canonical through SS and misaligned besides.
+
+**Left out**: privileged instructions and #AC outside ring 3; 16-bit code; segment-limit faults (the segmentation part has those); alignment checks of masked narrowing stores with no element selected; and the half-precision and Intel-only forms the emulated processor does not have.
+
 ### Memory ordering and self-modifying code
 
 **Litmus tests** (`hack/hwcorpus/litmus*`, `data/litmus.txt`, `hwcorpus/litmus.rs`): 487 programs of two to four processors, each with every outcome the manuals allow, whether the host showed it, and the outcomes that are ruled out.
@@ -191,6 +240,42 @@ The file lists 654 outcomes beyond sequential consistency with whole accesses (4
 
 Left out: code whose result rests on an undefined flag (one patch of `hidden_patched` made a `rol` by 20, whose OF is undefined, and got another byte); a string instruction that overwrites itself while it runs, whose outcome depends on when the processor fetches it again; stores through an alias without a serializing instruction, for the same reason; cross-modifying code, whose protocol `smp_tests.rs` checks on the emulator; persistence (what clwb and sfence are for), which no program can observe; memory types other than write-back.
 
+### Integer forms
+
+`data/integer.bin`, replayed by `hwcorpus/integer.rs`: the general-register instruction set, a form at a time, in ring 3, 64-bit and 32-bit code. 28,100 forms and 285,529 rows in 3,992,841 bytes, in a format of its own (`docs/spec/hardware-corpus-format.md`, "Integer forms"): the starting state is computed, and a row holds what changed. That is what makes it dense where HWC1 has a program per case.
+
+| Groups | |
+|---|---|
+| `alu`, `alu_boundaries`, `unary`, `register_numbers` | the eight arithmetic instructions, test, inc, dec, neg and not in every encoding and operand size; all pairs of the boundary values; every pair of registers, ah to bh beside spl to dil among them |
+| `shifts`, `double_shifts` | every count from 0 past the width, by 1, by cl and by an immediate |
+| `bit_tests`, `bit_scans`, `checksum`, `bmi` | bit offsets that reach far outside a memory operand on both sides; zero sources; bextr and bzhi controls past the width |
+| `multiply`, `divide`, `decimal`, `carries`, `chain` | quotients on both sides of the largest that fits, and zero divisors; daa, das, aaa and aas over al, CF and AF, aam and aad with every base, salc; adcx and adox apart, and with mulx in chains |
+| `conditions`, `flags` | cmov, setcc and jcc for every condition with all 32 values of the five flags they read; pushf, popf, sahf, lahf |
+| `addresses`, `lea`, `loads`, `translate` | every base, index, scale and displacement size, the encodings without a base or index, rip-relative, 16-bit addresses. All of them in 64-bit code with 64-bit addresses, every second with 32-bit ones; a load through every second and fourth |
+| `moves`, `absolute_moves`, `exchange`, `exchange_wide` | movzx, movsx, movsxd, movbe, bswap; cmpxchg to cmpxchg16b both ways, misaligned too |
+| `stack` | push rsp, pop rsp, pop to an address that uses rsp, enter with nesting levels from 0 to past 31, and stacks at the edge of what is mapped |
+| `strings` | with and without rep, repe and repne, both directions, overlaps by less than an element, a count of 0, a 67 prefix, faults part of the way through |
+| `lock`, `lock_refused`, `traps`, `no_operation` | LOCK on what takes it and on what does not; the instructions whose result is an exception, privileged ones included |
+| `control_flow` | near jumps, calls and returns of every form, loops and jcxz with a 67 prefix, targets that cannot be executed |
+
+`python3 hack/hwcorpus/integer.py record` makes the file, `check` records it again and compares the bytes, `compare` runs the committed forms on another host, `hunt --seed N --scale N --test BINARY` records fresh inputs and replays them, `show` counts. The second host in `provenance.json` recorded it; the other three gave the same 285,529 rows, undefined flags and results included.
+
+Hunted with it: 40 seeds at twice the size, 23.7 million rows, each on the interpreter and the x86-64 JIT. A first round of them found `movsxd` and `bound` (below), which random operands reached and the committed seed did not; instructions with a ModRM memory operand, but for the divisions and bit scans, now have a row where it ends with the last mapped byte. Not caught here, but by `jit/diff_fuzz.rs`: the order of the inline `cmps`, because the two operands of the 64-bit rows that fault are at the same address.
+
+Recorded, but not compared, because the manuals leave it open or the vendors differ (the mask in each row says so):
+
+- the undefined flags and results of the shifts, bit scans, multiplications, divisions and decimal instructions;
+- the upper halves of rcx, rsi and rdi after a repeated string instruction with a 67 prefix in 64-bit code that has nothing to do or faults on its first element: this processor clears them, the emulator leaves them alone;
+- which registers a `popa` has loaded when a later one faults.
+
+Left out:
+
+- near jumps, calls and returns to non-canonical addresses: this processor faults at the instruction, AMD's and the emulator at the target;
+- near branches with a 66 prefix in 64-bit code, which the vendors decode differently;
+- 32-bit stack accesses across the end of 4 GiB, where a fault is the processor's choice (SDM vol. 3 6.3);
+- movdiri: the generator has it, the recording host does not (the hunt had it, on the first). Recorded on one that does, it needs a file of its own;
+- far transfers and segment loads, which are another part's.
+
 ### Undefined, vendor-specific and host-only behaviour
 
 All of this part comes from one Intel processor, family 6 model 207 ("Which processor" below). Nothing here was measured on an AMD processor. What the manuals say is written down from memory, in `undefined_table.py`, which marks the rows it is not sure of.
@@ -204,6 +289,8 @@ All of this part comes from one Intel processor, family 6 model 207 ("Which proc
 `check` lists every place where a mask differs from the table, and fails on one that `undefined.py` does not explain. The other categories did not compare the CF of `sar` with a count of the size or more, which both manuals define; the `undefined` category does. The other way round, they compare the ZF of `bt` and its family, which the APM may call undefined, and a few flags of `shld` and `shrd` with a 16-bit operand and a count above 16.
 
 The `undefined` category (1,145 cases) runs each row through the emulator and compares what is defined under exactly that condition. What is not compared is labelled in the case: the flags mask, override 40 (a general register) with 41 (its undefined bits), or 42 (a bit per general register that another processor may answer differently). The recorded state is always the host's.
+
+**`fcomi` and C1.** `fcomi`, `fcomip`, `fucomi` and `fucomip` leave C1 of the x87 status word as it was, on `intel-6-207-2` and `intel-6-85-7` alike, where `fcom`, `fucom` and `ftst` clear it. The manuals, as remembered in `undefined_table.py`, have it cleared, and the emulator clears it. It models an AMD processor and none was measured, so it stays as it is, and `compiled64` and `compiled32` do not compare C1.
 
 **Approximations.** `approx.py` measures `rcpps`, `rsqrtps`, `vrcp14`, `vrsqrt14` and the eight x87 transcendental instructions against exact integer arithmetic (`approx_exact.py`). `approx.json` has the result: all 2^32 single precision inputs of the first four, 2^26 doubles of `vrcp14pd` and `vrsqrt14pd`, and random and edge operands of the x87 ones in every rounding mode. On this host `rcpps` is a function of the top 11 fraction bits and `rsqrtps` of the top 10 and the exponent's parity, the exponent only scales the result, the scalar forms agree, no flag is raised, and all four are monotonic; so the two 12-bit ones are tables a model can hold.
 
@@ -241,7 +328,9 @@ Recorded on the second host (`intel-6-85-7` in `provenance.json`).
 - *Modes.* The four roundings with DAZ and FTZ each off and on, or for the x87 the four roundings in three precisions. An operation that does not round has fewer.
 - *Unmasked.* Vectors whose lanes are cases of the table, with some of the exceptions unmasked: whether it faulted, and which flags are set. The recorder checked that the destination is untouched after every fault and holds the table's results otherwise.
 
-**Register stacks** (`float_images.py`, format HWI1, 15,480 cases, 401,706 bytes). 129 x87 instructions on random stacks with random masks: an `fnsave` image before and after, and the memory operand. This has the unmasked responses (what is written, popped and pending), stack overflow and underflow, the tag word, and the transcendental instructions on an empty ST(0), whose answer is exact.
+**Register stacks** (`float_images.py`, format HWI1, 15,480 cases, 402,609 bytes). 129 x87 instructions on random stacks with random masks: an `fnsave` image before and after, and the memory operand. This has the unmasked responses (what is written, popped and pending), stack overflow and underflow, the tag word, and the transcendental instructions on an empty ST(0), whose answer is exact.
+
+**Scaled results** (`float_wrapped.bin`, same script and format, 1,790 cases, 57,872 bytes). What `fadd`, `fsub`, `fmul`, `fdiv`, `fdivr` (to ST(0), to ST(3) and popping) and `fscale` leave when an overflow or underflow is unmasked: the result times 2^∓24576, its rounding and C1, in each of the 12 precision and rounding modes for both exceptions, and past the reach of one scaling (infinity or zero, `fscale` only). `fst` and `fstp` to m32 and m64 in each rounding mode, where memory, the register and TOP stay as they were. `fsqrt` can raise neither; its rows say so. `float_x87` has every exception masked, and `float_images` meets these by chance only. Recorded on another processor than the other float files (`intel-6-207-2`), which gives `float_images.bin` again byte for byte.
 
 **Sequences** (`float_sequences.py`, HWC1, 620 cases). Chains of up to 15 SSE, AVX and AVX-512 or 23 x87 instructions, whose flags pile up and are stored on the way, and eight ways to leave an unmasked x87 exception pending, each followed by 41 instructions that wait for it or do not.
 
@@ -249,6 +338,7 @@ The tests replay all of it on the interpreter and the JIT. The first two forms o
 
     python3 hack/hwcorpus/float_tables.py check        # record again and compare
     python3 hack/hwcorpus/float_images.py check
+    python3 hack/hwcorpus/float_images.py check --file float_wrapped
     python3 hack/hwcorpus/float_tables.py hunt --seed 7 --scale 4 [--only 'fmadd|div'] [--file float_x87]
     python3 hack/hwcorpus/float_images.py hunt --seed 7 --count 20000
     python3 hack/hwcorpus/hunt.py float_sequences --seed 7 --repeats 5
@@ -267,42 +357,61 @@ The tests replay all of it on the interpreter and the JIT. The first two forms o
 
 **The format** is [spec/hardware-corpus-format.md](../spec/hardware-corpus-format.md): HWC1 and the opcode maps, the starting state from the seed draw by draw, and the environment a case ran in. The other parts' formats have a section each there.
 
-**The reader and the model** are the Lean package in `lean/` (its README has the details). `hack/hwcorpus/lean.sh` builds it, compares its counts with Python's and runs the model on every case and on a sample of each table, in five to eight minutes on four busy cores. The reader checks each record against its own seed: the scratch it derives, with the recorded changes laid over it, must have the hash the recorder took of the real memory. All 48,152 cases do, so the derivation, the runs and the hashes are right for a reader written from the spec alone.
+**The reader and the model** are the Lean package in `lean/` (its README has the details). `hack/hwcorpus/lean.sh` builds it, compares its counts with Python's and runs the model on every case and on a sample of each table, in five to eight minutes on four busy cores. The reader checks each record against its own seed: the scratch it derives, with the recorded changes laid over it, must have the hash the recorder took of the real memory. All 54,786 cases do, so the derivation, the runs and the hashes are right for a reader written from the spec alone.
 
-The model covers the general-register instructions in 64-bit and 32-bit user code: the ALU group, shifts and rotates, multiplies and divides, bit tests and scans, BMI and ADX, moves, extensions and exchanges, the stack, branches, string instructions, all addressing forms, the BCD adjustments, and page, protection, stack, divide and invalid-opcode faults with their error codes and CR2. It also has the integer, logic, shuffle, blend and move instructions on xmm and ymm registers, SSE2 to SSE4.2 and AVX2, in both encodings, with what each does to the bits above its result and which operands must be aligned. Floating point is IEEE 754 on bit patterns, written from the standard and the SDM and not on Lean's `Float`: binary16, 32 and 64, every rounding mode, DAZ and FTZ, the NaN rules, the MXCSR flags and #XM, for the scalar and packed arithmetic, compares and conversions of SSE to AVX2, FMA3 and F16C. It has the EVEX forms of all of these: write masks, zeroing, broadcasts, embedded rounding and sae, compressed displacements, the 32 registers and the opmask instructions, with gathers and scatters that fault half-way; and MMX, AES, SHA, GFNI, carry-less multiplication and the string compares of SSE4.2. The approximations (`rcp`, `rsqrt`, `vrcp14` and the like) are left out, as they are the processor's own. It writes and runs code through the second mapping of the `smc` cases. It stops a case at the first instruction it does not have.
+The model covers the general-register instructions in 64-bit and 32-bit user code: the ALU group, shifts and rotates, multiplies and divides, bit tests and scans, BMI and ADX, moves, extensions and exchanges, the stack, branches, string instructions, all addressing forms, the BCD adjustments, and page, protection, stack, divide and invalid-opcode faults with their error codes and CR2. It also has the integer, logic, shuffle, blend and move instructions on xmm and ymm registers, SSE2 to SSE4.2 and AVX2, in both encodings, with what each does to the bits above its result and which operands must be aligned. Floating point is IEEE 754 on bit patterns, written from the standard and the SDM and not on Lean's `Float`: binary16, 32 and 64, every rounding mode, DAZ and FTZ, the NaN rules, the MXCSR flags and #XM, for the scalar and packed arithmetic, compares and conversions of SSE to AVX2, FMA3 and F16C. It has the EVEX forms of all of these: write masks, zeroing, broadcasts, embedded rounding and sae, compressed displacements, the 32 registers and the opmask instructions, with gathers and scatters that fault half-way; and MMX, AES, SHA, GFNI, carry-less multiplication and the string compares of SSE4.2. The approximations (`rcp`, `rsqrt`, `vrcp14` and the like) are left out, as they are the processor's own. The x87 has its 80-bit format with the encodings only the 8087 made, rounding and precision control, the stack with its tags, overflow and underflow, pending exceptions and #MF, every load, store, comparison and operation, the environment and register images, and `fxsave`, `xsave`, `xsavec`, `xsaveopt` and their restores. Of the transcendentals it has the stack, the exceptions and the results the manuals give, and leaves the others open. It writes and runs code through the second mapping of the `smc` cases. It stops a case at the first instruction it does not have.
 
 | category | cases | passed | failed | unspecified | not modelled | too long |
 |---|---|---|---|---|---|---|
 | alu, shifts, muldiv, bmi, flow, strings, addressing | 4946 | 4946 | 0 | 0 | 0 | 0 |
 | bits | 564 | 552 | 0 | 12 | 0 | 0 |
 | moves | 829 | 809 | 0 | 0 | 20 | 0 |
-| faults | 1193 | 1057 | 0 | 1 | 131 | 4 |
+| faults | 1193 | 1133 | 0 | 1 | 55 | 4 |
 | system | 1069 | 157 | 0 | 0 | 912 | 0 |
 | sse_int, sse_fp, avx, lanes, crypto | 3011 | 3011 | 0 | 0 | 0 | 0 |
 | avx512 | 1390 | 1378 | 0 | 0 | 12 | 0 |
-| mmx | 302 | 282 | 0 | 0 | 20 | 0 |
-| smc | 1114 | 903 | 0 | 0 | 211 | 0 |
+| mmx | 302 | 302 | 0 | 0 | 0 | 0 |
+| smc | 1114 | 917 | 0 | 0 | 197 | 0 |
 | stepping | 195 | 143 | 0 | 0 | 52 | 0 |
-| undefined | 1145 | 914 | 0 | 15 | 216 | 0 |
-| sweep64 | 13256 | 10567 | 0 | 3 | 2686 | 0 |
-| sweep32 | 7017 | 5546 | 0 | 2 | 1469 | 0 |
+| undefined | 1145 | 1127 | 0 | 18 | 0 | 0 |
+| sweep64 | 13256 | 12144 | 0 | 15 | 1097 | 0 |
+| sweep32 | 7017 | 6335 | 0 | 8 | 674 | 0 |
 | sweep_vex, sweep_vex32 | 3104 | 3084 | 0 | 0 | 20 | 0 |
 | sweep_evex, sweep_evex32 | 5556 | 5526 | 0 | 0 | 30 | 0 |
-| programs, programs32 (10,000 instructions at most) | 1540 | 713 | 0 | 1 | 69 | 757 |
-| state, x87, undefined_state, approx_forms | 1921 | 10 | 0 | 0 | 1911 | 0 |
-| all | 48152 | 39598 | 0 | 34 | 7759 | 761 |
+| programs, programs32 (10,000 instructions at most) | 1540 | 770 | 0 | 1 | 0 | 769 |
+| compiled64, compiled32 (the same) | 1000 | 919 | 0 | 8 | 2 | 71 |
+| x87 | 882 | 825 | 0 | 57 | 0 | 0 |
+| state | 424 | 417 | 0 | 7 | 0 | 0 |
+| undefined_state | 371 | 146 | 0 | 3 | 222 | 0 |
+| approx_forms | 244 | 0 | 0 | 0 | 244 | 0 |
+| segments, code16 | 5634 | 0 | 0 | 0 | 5634 | 0 |
+| all | 54786 | 44641 | 0 | 130 | 9171 | 844 |
 
-With `--fuel 300000`, in a run from before the model had floating point, 942 of the compiled programs run to their end and match, 379 reach an instruction the model does not have (mostly floating point and EVEX), and 74 are longer still.
+With `--fuel 300000` 2399 of the 2540 compiled programs run to their end and match, 130 are longer still, nine scan a zero and two use `cmpxchg8b` or `cmpxchg16b`; that run takes twenty minutes.
 
-**The tables** are the stronger evidence for each operation. The model reproduces 864 of the 903, 812 of them over every input: 104.2 million executions with no difference but for 168 the model leaves open, scans of zero, in ten minutes (`lean.sh --full`). The other 52, of 2^32 inputs and more, were replayed on some blocks each. Not run are the 37 of x87 and two of `bf16` conversions, which the model does not have. In the default mode `lean.sh` takes a sample of each table and leaves out 139 whose results were not kept and whose blocks are large.
+**The tables** are the stronger evidence for each operation. The model reproduces 901 of the 903, 849 of them over every input: 105 million executions with no difference but for 168 the model leaves open, scans of zero, in ten minutes (`lean.sh --full`). The other 52, of 2^32 inputs and more, were replayed on some blocks each. Not run are two of `bf16` conversions, which the model does not have. In the default mode `lean.sh` takes a sample of each table and leaves out 139 whose results were not kept and whose blocks are large.
 
-A flag the manuals leave undefined is `none` in the model, not a value. Of the 34 unspecified cases 24 are scans of zero, whose destination the SDM long left undefined, 8 double shifts past the width and one a `bswap` of 16 bits; the last is a call to a non-canonical address. Corrupting one byte of a record (a register, RFLAGS, MXCSR, rip, a memory run, a hash, the seed) made exactly that case fail or contradict its seed, each time. So did breaking the model: with masked elements zeroed instead of kept 208 of the 1390 `avx512` cases fail, with zeroing taken for merging 207, and without embedded rounding 47; an MMX model that leaves the tags alone fails 196 of the 302 `mmx` cases.
+**The traces** say where an instruction of a longer case goes wrong, which its end does not. `hwcorpus traces` runs the model on each of the 22,487 steps, from the processor's state before it, and compares the whole state after it: 22,373 pass, none fail, 18 are scans of zero and `fbld` of bytes that are no digits, and 96 are instructions the model does not have, most of them moves of segment registers. For the 167 traces that reach the end of a `stepping` case without `pushf`, adding up the records gives the state the case ended in at full speed. Changing one field of a record (a register, rip, a flag, MXCSR, an opmask, a vector, a byte of memory, a vector or error code, CR2, the x87 words, tags and a register, the fingerprint) made the run fail each time. It does not notice a change to a step the model does not run, nor to RFLAGS bit 1, which is always set.
+
+**The vector forms**: 113,164 pass and none fail; the 2,944 of `vector_added.bin` are read, and are instructions the model does not have. They found one error in a model that passed everything else: `emms` also moves the top of the x87 stack to register 0, which no ordinary case shows, as each starts with the top there. Flipping the low bit of each byte of `vector_found.bin` in turn made the run fail for every byte of a result.
+
+**The opcode maps**: the decoder says #UD exactly where the processor did, in all six, for the 453,112 encodings it decides. The others are opcodes it does not know, defined or not, which it calls not modelled and never #UD; 2,444 encodings the maps do not compare.
+
+**The x87.** What the manuals leave open is marked in the state: bits of the status word (C1 after `fcomi`, the exceptions a transcendental may find), registers with a transcendental's result, and the pointers where a recording has none. The replay compares every other bit, also where a case's mask ignores C0, C2 and C3: these processors leave them as they were, a measured choice that the model names (`State.processor`), as it names the CPUID bits that say what FCS, FDS, FOP and FDP are. An instruction that shows an open bit ends the case as unspecified; so do `fbld` of bytes that are no digits and an `xrstor` of the x87 that faults on MXCSR. `hwcorpus transcendentals` compares what is certain of the 6,947 x87 records of `approx.bin`: 6,601 agree, with the whole result in 2,438 of them, none disagrees, and 346 have an exception that is not masked and may or may not be found.
+
+It took the compiled programs to find one error: a significand that rounding carries to 2^64 lost its integer bit. All 882 `x87` cases passed with it, and the full tables of the x87 were not run until later. With the error put back the `x87` cases still pass and 5 of the 37 full tables fail.
+
+Other deliberate breaks, and what fails of the 882 `x87` cases, 424 `state` cases and the 37 tables (some blocks of the large ones): precision control ignored, 108 cases and 9 tables; a pop that leaves its register in use, 236 and 17 cases; C1 clear after a stack overflow, 8 and 2 cases; the state image without its SSE bit, 40 `state` cases; the smaller significand of two NaNs, tininess before rounding and pseudo-denormals taken for normal numbers, no case but 7, 6 and 13 tables.
+
+**What no record shows of the x87.** Two breaks went unnoticed, so these rules rest on the manuals alone. A register result that overflows or underflows with the exception unmasked is wrapped by 2^24576: no case, table or trace step has one with a value that is compared, and it would take tables with other control words. And that FOP and FDP change only at an unmasked exception was measured, but the cases compare them only where every processor agrees.
+
+A flag the manuals leave undefined is `none` in the model, not a value. Of the 130 unspecified cases 88 are the x87's; 32 are scans of zero, whose destination the SDM long left undefined, 8 double shifts past the width and one a `bswap` of 16 bits; another is a call to a non-canonical address. Corrupting one byte of a record (a register, RFLAGS, MXCSR, rip, a memory run, a hash, the seed) made exactly that case fail or contradict its seed, each time. So did breaking the model: with masked elements zeroed instead of kept 208 of the 1390 `avx512` cases fail, with zeroing taken for merging 207, and without embedded rounding 47; an MMX model that leaves the tags alone fails 196 of the 302 `mmx` cases.
 
 What the EVEX cases and the tables corrected in the model: a gather or scatter that faults keeps the elements it has done and their cleared mask bits, and clears the upper mask bits even if it did none; an aligned move whose mask is empty does not check its alignment; `vreduce` reports only that its difference is inexact; `vscalef` reports a denormal first operand also when the second is infinite; `vrange` applies its sign control to a NaN result too; `cvtpi2ps` with a memory operand leaves the x87 tags alone.
 
 The first complete run had 19 failures, none of them a wrong expectation. Two were bugs of the model: a page fault in a repeated `cmps` or `scas` gives back the flags from before the instruction, and `int3` is a trap. The third is the processor's: **`call rax` to a non-canonical address raises #GP with rsp unchanged and the return address already written below it**, though the SDM's pseudocode has the check before the push (`faults/canonical_target_1`). AMD's processors complete the call and fault on the fetch. The model calls the case unspecified. The BCD and vector instructions had one: 32-bit `vzeroupper` and `vzeroall` leave registers 8 to 15 alone.
 
-The theorems (`lean/X86/Proofs`) say what the formulas the corpus confirmed mean at every input: the flags of an addition are those of a ripple-carry adder, subtraction is addition of the complement, add and adc make a wide addition, and after a compare each condition is the signed or unsigned comparison it is named for, at every width. `step_add_rax_rcx` takes one instruction from its bytes to the next state, for every state. No `sorry`; the bit-vector ones rest on `Lean.ofReduceBool` through `bv_decide`.
+The theorems (`lean/X86/Proofs`) say what the formulas the corpus confirmed mean at every input: the flags of an addition are those of a ripple-carry adder, subtraction is addition of the complement, add and adc make a wide addition, and after a compare each condition is the signed or unsigned comparison it is named for, at every width. `step_add_rax_rcx` takes one instruction from its bytes to the next state, for every state. No instruction it runs is longer than 15 bytes; one of the general registers, flags and memory leaves the vector, mask and x87 state alone; a store writes the bytes of its value and no others; floating-point sums and products commute unless both operands are NaNs. No `sorry`; the README lists the theorems that rest on `Lean.ofReduceBool`, all of them through `bv_decide`.
 
 **What using the corpus found wrong with it**, and is now fixed. Of the 44,360 cases 1,168 in the sweeps and 20 in `bmi` changed their mask and nothing else, 120 in the sweeps that recorded the wrong thing were dropped, the rest are byte for byte the same, and 698 new ones bring them to 44,938. The replacements come from a second pass of the sweep with a seed of its own, so that the first pass draws what it always did.
 
@@ -376,7 +485,7 @@ Most are undefined by the manuals, or are for the counts the form's few cases ha
 
 ### Vector forms
 
-Integer, logic, permute, shuffle, mask, crypto and memory-moving instructions of MMX, SSE, VEX and EVEX, in 64-bit and 32-bit code: every encoding the survey finds on the host and a Zen 5 has too, with many operands each instead of one. Floating-point arithmetic, conversions and comparisons are not here; what only moves, selects or combines the bits of floating-point numbers is.
+Integer, logic, permute, shuffle, mask, crypto and memory-moving instructions of MMX, SSE, VEX and EVEX, in 64-bit and 32-bit code: every encoding the survey finds on the host and a Zen 5 has too, with many operands each instead of one. Floating-point arithmetic, conversions and comparisons are not here, BF16 excepted; what only moves, selects or combines the bits of floating-point numbers is.
 
 A case is one instruction and one starting state. The files are in a format of their own ([spec](../spec/hardware-corpus-format.md#vector-forms-vector_bin)): a row has the instruction, a seed and the results of consecutive seeds, only what changed, which comes to 35 bytes a case. The replay compares everything: all 32 vector registers (so zeroed upper parts in VEX and EVEX, and kept ones in legacy SSE), masks, general registers, the six flags, MXCSR, the x87 state and two pages of memory.
 
@@ -387,6 +496,7 @@ A case is one instruction and one starting state. The files are in a format of t
 | `vector_evex.bin` | 22,347 | 44,694 | 313 | 1,596,799 |
 | `vector_immediates.bin` | 24,064 | 24,064 | 130 | 948,368 |
 | `vector_hidden.bin` | 5,609 | 8,658 | 45 | 384,336 |
+| `vector_added.bin` | 1,472 | 2,944 | 8 | 108,462 |
 | `vector_found.bin` | 2 | 4 | 2 | 125 |
 
 - *Operands.* Registers are random, 8 to 31 included, with each pair of operands equal in some rows; every vector length; masks k1 to k7 merging and zeroing, with sparse, single-bit, full and empty contents; broadcasts; memory through every ModRM and SIB shape, aligned, misaligned and across a page boundary, with 8-bit (compressed) and 32-bit displacements. A misaligned legacy operand is recorded as its #GP.
@@ -395,17 +505,19 @@ A case is one instruction and one starting state. The files are in a format of t
 - *Gathers and scatters* have signed indices, a quarter of them repeated, so elements overlap and scatters write the same bytes twice; in 32-bit code quadword indices also have random upper halves.
 - *MXCSR* is random in half of the cases, since none of these instructions may look at it.
 
-All of it was recorded on `intel-6-85-7`. That processor's CPUID does not report SHA, GFNI, VAES, VPCLMULQDQ, VBMI, VBMI2, IFMA, BITALG or VPOPCNTDQ, but it executes them; their forms are chosen by running them, like all others, and are apart in `vector_hidden.bin`. A later host with the same model number (`intel-6-85-7-number2`) raises #UD for them, so that file cannot be made again there.
+All of it but `vector_added.bin` was recorded on `intel-6-85-7`. That processor's CPUID does not report SHA, GFNI, VAES, VPCLMULQDQ, VBMI, VBMI2, IFMA, BITALG or VPOPCNTDQ, but it executes them; their forms are chosen by running them, like all others, and are apart in `vector_hidden.bin`. A later host with the same model number (`intel-6-85-7-number2`) raises #UD for them, so that file cannot be made again there.
 
-    python3 hack/hwcorpus/vector.py record [--hidden]
-    python3 hack/hwcorpus/vector.py check [--hidden]    # record again and compare
-    python3 hack/hwcorpus/vector.py hunt --seeds 1-20 [--rows N] [--states N] [--immediates] [--hidden] [--only REGEX]
+`vector_added.bin` was recorded on `intel-6-167-1` and has what `intel-6-85-7` lacks: AVX-VNNI (the VEX forms of `vpdpbusd` and its kin), BF16 (`vdpbf16ps`, `vcvtneps2bf16`, `vcvtne2ps2bf16`) and `movdir64b`, with four times the rows per form.
 
-Besides the committed cases, 11.4 million fresh ones (all six spaces, all 256 immediates of every form, and the hidden features) were recorded and replayed on the interpreter and the x86-64 JIT. They found one bug, the W bit of `vpcmpestri` and `vpcmpestrm` below. Recording the files again gave the same bytes, on `intel-6-85-7-number2` too for all but the hidden one, and 200 changed bytes in the expectations of `vector_evex.bin` gave 200 failed cases. The aarch64 and WebAssembly JITs were not run on this host.
+    python3 hack/hwcorpus/vector.py record [--hidden | --added]
+    python3 hack/hwcorpus/vector.py check [--hidden | --added]    # record again and compare
+    python3 hack/hwcorpus/vector.py hunt --seeds 1-20 [--rows N] [--states N] [--immediates] [--hidden | --added] [--only REGEX]
+
+Besides the committed cases, 11.4 million fresh ones (all six spaces, all 256 immediates of every form, and the hidden features) were recorded and replayed on the interpreter and the x86-64 JIT. They found one bug, the W bit of `vpcmpestri` and `vpcmpestrm` below. Another 341,760 of the forms in `vector_added.bin`, on `intel-6-207-2`, found none. Recording the files again gave the same bytes, on `intel-6-85-7-number2` too for all but the hidden one and on `intel-6-167-1` for all of them (`vector_added.bin` came out the same on `intel-6-207-2`), and 200 changed bytes in the expectations of `vector_evex.bin` gave 200 failed cases. The aarch64 and WebAssembly JITs were not run on this host.
 
 By `coverage.py`, 2,774 of the 4,938 EVEX forms in 64-bit code now have 10 cases or more, and in 32-bit code 2,754 have 2 to 9; most of the rest is floating-point arithmetic. The tables under "Coverage" are from before.
 
-**Not recorded.** AVX-VNNI (the VEX forms of `vpdpbusd` and its kin) and `vp2intersect`, which the host lacks: the first joins `vector_hidden.bin` by itself on a host that has it. Page faults in the middle of a gather or scatter, rip-relative operands, and segment and address-size prefixes, which belong to other parts. Encodings LLVM does not name.
+**Not recorded.** `vp2intersect`, which neither of the two hosts has: it joins `vector_added.bin` by itself if that is recorded on one that has it. Page faults in the middle of a gather or scatter, rip-relative operands, and segment and address-size prefixes, which belong to other parts. Encodings LLVM does not name.
 
 ## Which processor
 
@@ -434,7 +546,6 @@ The recorder is a user process, so ring 0 (paging structures, control registers,
 - The x87 transcendental instructions were computed in the host's double precision: up to 11 bits short, no flags, no C2 for operands of 2^63 and more, wrong results for some infinities, zeros and denormals, and a result that depended on the host's libm. They are now in software (`cpu/x87_float/transcendental.rs`), within the documented bounds in every rounding mode.
 - `fnstenv`, `fnsave`, `fxsave` and the xsave family did not hold the last x87 instruction's pointers and opcode, and gdb showed zeros. The emulator now keeps them the way AMD's processors do.
 - `vrcp14` and `vrsqrt14` took denormal operands for zeros and flushed denormal results whatever MXCSR said; only DAZ and FTZ make them do that.
-- MMX instructions, `emms` among them, ran with an unmasked x87 exception pending, in the interpreter and all three JITs; they are #MF. `cvtpi2ps` and `cvtpi2pd` from memory are the two that are not (the pending exceptions).
 - After an unmasked denormal operand the x87 also raised what its computation would have: precision, overflow, underflow, C1. After an unmasked overflow or underflow in `fst` and `fstp` to memory it raised precision and set C1, though nothing was rounded (the register stacks).
 - `fprem` and `fprem1` never raised an unmasked underflow, and gave back a pseudo-denormal dividend instead of the normal number it is. `fscale` that overflows or underflows by more than the wrapped exponent can hold followed the rounding mode instead of giving infinity or zero, and by a zero raised an unmasked underflow for a denormal.
 - `fld`, `fxtract`, `fsincos` and `fptan` with ST(0) empty and the stack full set C1 for the overflow; the underflow wins.
@@ -443,6 +554,7 @@ The recorder is a user process, so ring 0 (paging structures, control registers,
 - `emms` left TOP where it was; it clears it, like the other MMX instructions.
 - A load of a denormal single or double with the denormal exception unmasked did not push the value. The recording host pushes it and then has the exception pending.
 - An aligned 16-byte EVEX store (`vmovdqa64 [m], xmm`) was made an element at a time in the interpreter, which the JIT falls back to for forms it does not compile, so another vCPU could see half of it; both manuals promise one access (SDM vol. 3, 9.1.1; APM vol. 2, 7.3.2) and the host never tore it. A long litmus run found it (3 times in 60000), `smp_litmus.rs` shows it every time. `Cpu::store_vector` now writes a whole lane at once.
+- Compiled programs: none found, in the 1000 cases and 246,491 fresh ones, on both engines.
 - Self-modifying code: none found, in the 1114 cases and 8 `hunt.py smc` runs with other seeds, on both engines.
 - `vpcmpestri` and `vpcmpestrm` with VEX.W set took the string lengths from rax and rdx in 32-bit code too, so a negative length in eax counted as a long one. W has no meaning there.
 
@@ -456,3 +568,19 @@ From the decoding part (`cpu/hwcorpus/decoding.rs`):
 - In 64-bit code an ES, CS, SS or DS prefix after an FS or GS one cancelled it. The four are ignored there.
 - An opmask register above k7 in ModRM.reg (VEX.R, EVEX.R and R') or in vvvv ran as another register, and so did EVEX.R' with a general register. All are #UD.
 - `blsr`'s group with an undefined digit, groups 4, 5, 6 and 7, `rstorssp`, `clrssbsy`, `wrss` and the undefined x87 memory forms looked at the operand's segment or memory before the #UD.
+
+From the integer forms (`hwcorpus/integer.rs`):
+
+- A 66-prefixed `enter` in 64-bit code wrote all of rbp; like `leave`, it writes bp.
+- An operand that begins in the last page of the lower half and ends past it raised the page fault of its first byte. Leaving the canonical range comes first: #GP(0), or #SS(0) through the stack.
+
+From the footprints, alignment checks and fault priority:
+
+- #AC did not exist.
+- A masked EVEX scalar or broadcast faulted on an element its mask had switched off; mask bits past the vector length counted as selecting a broadcast.
+- `vpermilps`/`vpermilpd` with a variable control, `vpmaddwd` and `vpmaddubsw` skipped masked elements of their memory operand, and `vextract*` those of its destination: none suppresses faults. `vmovddup ymm` did not read the upper half of its lanes.
+- `vmaskmov` stores wrote the elements before the one that faulted.
+- CR2 of an EVEX store or of `cmps` was not the hardware's.
+- `enter` did not check that the new top of the stack is writable; `movsxd r16, m16` read four bytes; `bound` read the upper bound of an index already below the lower one; `movdir64b` checked the destination before reading the source; `xsave` probed the whole image rather than the requested components; `fxrstor` could commit part of one.
+- `fld`/`fstp` of an 80-bit real and `fbld`/`fbstp` had the wrong partial store and CR2 across a page boundary.
+- A pending x87 exception was not raised by MMX instructions, on either engine, and won over #UD for undefined x87 encodings. `cvtpi2ps` and `cvtpi2pd` from memory are the two MMX forms that rightly do not raise it.
