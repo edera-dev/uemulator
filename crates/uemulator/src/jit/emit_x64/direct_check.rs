@@ -1125,6 +1125,8 @@ fn is_load(insn: &Insn) -> bool {
             true
         }
         0x1d0..=0x1d5 | 0x1d8..=0x1e6 | 0x1e8..=0x1ff | 0x200..=0x2ef => true,
+        // andn, the blsr group, bzhi, pext and pdep, mulx, and the shifts with the count in vvvv
+        0x2f2 | 0x2f3 | 0x2f5..=0x2f7 => insn.vex,
         0x300..=0x313 | 0x318..=0x3ff => insn.op & 0xff != 0x19 && insn.op & 0xff != 0x39,
         0x17e => insn.rep == REPE,
         _ => false,
@@ -1296,7 +1298,7 @@ mod tests {
             cpu.cr4 |= CR4_OSXSAVE | CR4_OSFXSR;
             cpu.xcr0 = XCR0_SUPPORTED;
             for (register, value) in cpu.gpr.iter_mut().enumerate() {
-                *value = SCRATCH + 0x1_0101 * (register as u64 + 1) & !0x3f;
+                *value = (SCRATCH + 0x1_0101 * (register as u64 + 1)) & !0x3f;
             }
             cpu.gpr[RCX as usize] = 3;
             let before = cpu.gpr;
