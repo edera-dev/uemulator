@@ -103,6 +103,10 @@ def stackOperand (i : Nat) : Exec M (Option Extended) := do
 def checkPending : Exec M Unit := do
   if (← get).x87.status &&& Status.errorSummary ≠ 0 then raise .x87
 
+/-- Bits of the status word that the manuals leave undefined and that no rule was found for. -/
+def openStatusBits (mask : BitVec 16) : Exec M Unit :=
+  modifyX87 fun x => { x with openStatus := x.openStatus ||| mask }
+
 /-- C0, C2 and C3 (those in `mask`) after an instruction that leaves them undefined. -/
 def forgetCodes (mask : BitVec 16 := Status.c0 ||| Status.c2 ||| Status.c3) : Exec M Unit :=
   modify fun s =>
@@ -140,6 +144,13 @@ def X87Report.proceeds (r : X87Report) (c : Extended.Control) : Bool :=
 /-- A store does not happen after an unmasked overflow or underflow either. -/
 def X87Report.stores (r : X87Report) (c : Extended.Control) : Bool :=
   r.unmasked c &&& (beforeResult ||| overflow ||| underflow) = 0
+
+/-- What is left of a report if an exception stops the instruction: it has not rounded, and C1 only
+says which stack fault there was. -/
+def X87Report.beforeRounding (r : X87Report) (c : Extended.Control) : X87Report :=
+  if r.proceeds c then r
+  else { r with exceptions := r.exceptions &&& beforeResult
+                c1 := if r.stackFault then r.c1 else r.c1.map fun _ => false }
 
 def report (r : X87Report) : Exec M Unit := modifyX87 fun x =>
   let flags := r.exceptions.setWidth 16 ||| if r.stackFault then Status.stackFault else 0
@@ -188,7 +199,8 @@ def writeX87 (m : MemOperand) {w : Nat} (value : BitVec w) : Exec M Unit := do
 mask. -/
 def pushResult (value : Extended) (r : X87Report) : Exec M X87Report := do
   let full := !(← get).x87.isEmpty (-1)
-  let (value, r) := if full then (Extended.indefinite, stackOverflow) else (value, r)
+  -- an empty source is reported before the full stack
+  let (value, r) := if full && !r.stackFault then (Extended.indefinite, stackOverflow) else (value, r)
   if r.unmasked (← x87Control) &&& invalid = 0 then modifyX87 (·.push (some value))
   forgetCodes
   return r
@@ -265,8 +277,8 @@ def execApproximation (f : X87Function) : Exec M X87Report := do
     | _, _ => .known { value := Extended.indefinite } Extended.indefinite
   match result with
   | .known o second =>
-    let r := if full then stackOverflow
-      else if x.isNone || y.isNone then stackUnderflow else .ofOutcome o
+    let r := if x.isNone || y.isNone then stackUnderflow
+      else if full then stackOverflow else .ofOutcome o
     if r.proceeds c then
       finish (some o.value) (some second)
       codes false
@@ -311,6 +323,8 @@ def execX87Operation (insn : X87Insn) : Exec M (X87Report × Option Address) := 
       modifyX87 fun x =>
         let x := x.setStatus (Status.c0 ||| Status.c2 ||| Status.c3) (orderCodes order)
         pops.repeat X87.pop x
+    -- the processors measured set them after some of the exceptions that stop it
+    else openStatusBits (Status.c0 ||| Status.c2 ||| Status.c3)
     return (r, address)
   | .compareFlags quiet i pop =>
     let (order, r) ← compareWith quiet ((← stackOperand i).map (·, false))
@@ -407,7 +421,7 @@ def execX87Operation (insn : X87Insn) : Exec M (X87Report × Option Address) := 
         let (o, significand) := Extended.extract a
         (o.value, significand, X87Report.ofOutcome o)
       | _, _ => (Extended.indefinite, Extended.indefinite,
-          if full then stackOverflow else stackUnderflow)
+          if a.isNone then stackUnderflow else stackOverflow)
     if r.proceeds c then
       modifyX87 fun x => (x.set 0 (some exponent)).push (some significand)
     forgetCodes
@@ -419,6 +433,11 @@ def execX87Operation (insn : X87Insn) : Exec M (X87Report × Option Address) := 
       | some (o, quotient) =>
         let r := X87Report.ofOutcome o
         if !r.proceeds c then return noAddress r
+        if Extended.valueOf o.value matches .nan _ then
+          -- there is no quotient to have bits
+          modifyX87 fun x => (x.set 0 (some o.value)).setStatus Status.c2 0
+          openStatusBits (Status.c0 ||| Status.c3)
+          return noAddress r
         let bit (i : Nat) (code : BitVec 16) := if quotient.testBit i then code else 0
         modifyX87 fun x => (x.set 0 (some o.value)).setStatus
           (Status.c0 ||| Status.c2 ||| Status.c3) (bit 2 Status.c0 ||| bit 1 Status.c3)
@@ -434,8 +453,8 @@ def execX87Operation (insn : X87Insn) : Exec M (X87Report × Option Address) := 
         return noAddress r
     | _, _ =>
       if stackUnderflow.proceeds c then
-        modifyX87 fun x => (x.set 0 (some Extended.indefinite)).setStatus
-          (Status.c0 ||| Status.c2 ||| Status.c3) 0
+        modifyX87 fun x => (x.set 0 (some Extended.indefinite)).setStatus Status.c2 0
+        openStatusBits (Status.c0 ||| Status.c3)
       return noAddress stackUnderflow
   | .examine =>
     let x := (← get).x87
@@ -455,6 +474,7 @@ def execX87Operation (insn : X87Insn) : Exec M (X87Report × Option Address) := 
   | .free i pop =>
     modifyX87 fun x => let x := x.free i.val; if pop then x.pop else x
     forgetCodes
+    openStatusBits Status.c1
     return noAddress { c1 := none }
   | .moveTop up =>
     modifyX87 fun x => x.setTop (x.top + if up then 1 else 7)
@@ -583,7 +603,7 @@ def execX87 (start : Address) (opcode : BitVec 11) (insn : X87Insn) : Exec M Uni
   if insn.waits then checkPending
   if insn.isControl then return ← execX87Control insn
   let (r, address) ← execX87Operation insn
-  report r
+  report (r.beforeRounding (← x87Control))
   recordPointers start opcode address (r.unmasked (← x87Control) ≠ 0)
 
 end X86
