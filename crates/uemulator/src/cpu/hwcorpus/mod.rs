@@ -35,6 +35,7 @@ mod environment;
 mod faults;
 mod flow;
 mod hunt;
+mod integer;
 mod lanes;
 mod litmus;
 mod mmx;

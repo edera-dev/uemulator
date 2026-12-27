@@ -163,6 +163,40 @@ The file lists 654 outcomes beyond sequential consistency with whole accesses (4
 
 Left out: code whose result rests on an undefined flag (one patch of `hidden_patched` made a `rol` by 20, whose OF is undefined, and got another byte); a string instruction that overwrites itself while it runs, whose outcome depends on when the processor fetches it again; stores through an alias without a serializing instruction, for the same reason; cross-modifying code, whose protocol `smp_tests.rs` checks on the emulator; persistence (what clwb and sfence are for), which no program can observe; memory types other than write-back.
 
+### Integer forms
+
+`data/integer.bin`, replayed by `hwcorpus/integer.rs`: the general-register instruction set, a form at a time, in ring 3, 64-bit and 32-bit code. 28,100 forms and 285,529 rows in 3,992,841 bytes, in a format of its own (`docs/spec/hardware-corpus-format.md`, "Integer forms"): the starting state is computed, and a row holds what changed. That is what makes it dense where HWC1 has a program per case.
+
+| Groups | |
+|---|---|
+| `alu`, `alu_boundaries`, `unary`, `register_numbers` | the eight arithmetic instructions, test, inc, dec, neg and not in every encoding and operand size; all pairs of the boundary values; every pair of registers, ah to bh beside spl to dil among them |
+| `shifts`, `double_shifts` | every count from 0 past the width, by 1, by cl and by an immediate |
+| `bit_tests`, `bit_scans`, `checksum`, `bmi` | bit offsets that reach far outside a memory operand on both sides; zero sources; bextr and bzhi controls past the width |
+| `multiply`, `divide`, `decimal`, `carries`, `chain` | quotients on both sides of the largest that fits, and zero divisors; daa, das, aaa and aas over al, CF and AF, aam and aad with every base, salc; adcx and adox apart, and with mulx in chains |
+| `conditions`, `flags` | cmov, setcc and jcc for every condition with all 32 values of the five flags they read; pushf, popf, sahf, lahf |
+| `addresses`, `lea`, `loads`, `translate` | every base, index, scale and displacement size, the encodings without a base or index, rip-relative, 16-bit addresses. All of them in 64-bit code with 64-bit addresses, every second with 32-bit ones; a load through every second and fourth |
+| `moves`, `absolute_moves`, `exchange`, `exchange_wide` | movzx, movsx, movsxd, movbe, bswap; cmpxchg to cmpxchg16b both ways, misaligned too |
+| `stack` | push rsp, pop rsp, pop to an address that uses rsp, enter with nesting levels from 0 to past 31, and stacks at the edge of what is mapped |
+| `strings` | with and without rep, repe and repne, both directions, overlaps by less than an element, a count of 0, a 67 prefix, faults part of the way through |
+| `lock`, `lock_refused`, `traps`, `no_operation` | LOCK on what takes it and on what does not; the instructions whose result is an exception, privileged ones included |
+| `control_flow` | near jumps, calls and returns of every form, loops and jcxz with a 67 prefix, targets that cannot be executed |
+
+`python3 hack/hwcorpus/integer.py record` makes the file, `check` records it again and compares the bytes, `compare` runs the committed forms on another host, `hunt --seed N --scale N --test BINARY` records fresh inputs and replays them, `show` counts. The second host in `provenance.json` recorded it.
+
+Recorded, but not compared, because the manuals leave it open or the vendors differ (the mask in each row says so):
+
+- the undefined flags and results of the shifts, bit scans, multiplications, divisions and decimal instructions;
+- the upper halves of rcx, rsi and rdi after a repeated string instruction with a 67 prefix in 64-bit code that has nothing to do or faults on its first element: this processor clears them, the emulator leaves them alone;
+- which registers a `popa` has loaded when a later one faults.
+
+Left out:
+
+- near jumps, calls and returns to non-canonical addresses: this processor faults at the instruction, AMD's and the emulator at the target;
+- near branches with a 66 prefix in 64-bit code, which the vendors decode differently;
+- 32-bit stack accesses across the end of 4 GiB, where a fault is the processor's choice (SDM vol. 3 6.3);
+- movdiri: the generator has it, this host does not. Recorded on one that does, it needs a file of its own;
+- far transfers and segment loads, which are another part's.
+
 ### Undefined, vendor-specific and host-only behaviour
 
 All of this part comes from one Intel processor, family 6 model 207 ("Which processor" below). Nothing here was measured on an AMD processor. What the manuals say is written down from memory, in `undefined_table.py`, which marks the rows it is not sure of.
@@ -374,3 +408,9 @@ From the decoding part (`cpu/hwcorpus/decoding.rs`):
 - In 64-bit code an ES, CS, SS or DS prefix after an FS or GS one cancelled it. The four are ignored there.
 - An opmask register above k7 in ModRM.reg (VEX.R, EVEX.R and R') or in vvvv ran as another register, and so did EVEX.R' with a general register. All are #UD.
 - `blsr`'s group with an undefined digit, groups 4, 5, 6 and 7, `rstorssp`, `clrssbsy`, `wrss` and the undefined x87 memory forms looked at the operand's segment or memory before the #UD.
+
+From the integer forms (`hwcorpus/integer.rs`):
+
+- A 66-prefixed `enter` in 64-bit code wrote all of rbp; like `leave`, it writes bp.
+- An operand that begins in the last page of the lower half and ends past it raised the page fault of its first byte. Leaving the canonical range comes first: #GP(0), or #SS(0) through the stack.
+- `enter` did not check that the new top of the stack is writable, and `cmps` read rsi's operand before rdi's, which shows in CR2 when both fault. `movsxd` to a 16-bit register read four bytes for two, and `bound` its upper limit for an index already below the lower one. (Found by the footprints part too.)

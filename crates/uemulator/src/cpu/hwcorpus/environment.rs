@@ -43,18 +43,28 @@ const USER_DATA: u8 = 0xf3;
 const PAGE_GRANULAR_LONG: u8 = 0xa;
 const PAGE_GRANULAR_32: u8 = 0xc;
 
-/// The page tables of the process, as they lie from `TABLE_POOL` on; the root is first.
-fn page_tables() -> Vec<u8> {
-    const TABLES: u64 = 16;
+const TABLES: u64 = 16;
+
+/// The page tables of `runner.c`'s process.
+fn runner_page_tables() -> Vec<u8> {
+    page_tables(&[
+        (CODE_MAP, CODE_MAP_BYTES),
+        (SCRATCH, SCRATCH_BYTES),
+        (STACK_MAP, STACK_MAP_END - STACK_MAP),
+    ])
+}
+
+/// The page tables of a process with `regions` (start and length) mapped, as they lie from
+/// `TABLE_POOL` on; the root is first. Only the region at `CODE_MAP` is executable.
+fn page_tables(regions: &[(u64, u64)]) -> Vec<u8> {
     let mut h = Harness::new(&[]);
     let mut tables = PageTables::new(&mut h.cpu);
     assert_eq!(tables.pml4, TABLE_POOL);
-    for (start, bytes, protection) in [
-        // First: `map_4k` gives the upper levels, which they share, the flags of the first page.
-        (CODE_MAP, CODE_MAP_BYTES, 0),
-        (SCRATCH, SCRATCH_BYTES, PTE_NX),
-        (STACK_MAP, STACK_MAP_END - STACK_MAP, PTE_NX),
-    ] {
+    let mut regions = regions.to_vec();
+    // Code first: `map_4k` gives the upper levels, which they share, the flags of the first page.
+    regions.sort_by_key(|&(start, _)| start != CODE_MAP);
+    for (start, bytes) in regions {
+        let protection = if start == CODE_MAP { 0 } else { PTE_NX };
         for page in (start..start + bytes).step_by(PAGE as usize) {
             tables.map_4k(
                 &mut h.cpu,
@@ -73,7 +83,15 @@ fn page_tables() -> Vec<u8> {
 pub(super) fn enter_user_process(h: &mut Harness, compat32: bool) {
     // The tables are the same for every case, and building them takes longer than most cases run.
     static TABLES: OnceLock<Vec<u8>> = OnceLock::new();
-    let tables = TABLES.get_or_init(page_tables);
+    enter_process(h, compat32, TABLES.get_or_init(runner_page_tables));
+}
+
+/// `enter_user_process` for a process with other memory: `regions`, by start and length.
+pub(super) fn enter_integer_process(h: &mut Harness, compat32: bool, regions: &[(u64, u64)]) {
+    enter_process(h, compat32, &page_tables(regions));
+}
+
+fn enter_process(h: &mut Harness, compat32: bool, tables: &[u8]) {
     h.write(TABLE_POOL, tables);
     h.cpu.cr3 = TABLE_POOL;
     let entries = [
