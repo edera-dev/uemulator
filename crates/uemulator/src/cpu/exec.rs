@@ -2034,6 +2034,7 @@ impl Cpu {
                 // vol. 2, ENTER: #PF).
                 let top = sp.wrapping_sub(i.imm as u64);
                 self.check_stack_store(top, size)?;
+                // With a 66 prefix only BP is written, like what `leave` pops.
                 self.write_gpr(GPR_RBP as u8, size, true, frame_pointer);
                 self.gpr[GPR_RSP] = top;
             }

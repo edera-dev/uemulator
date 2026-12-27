@@ -43,6 +43,7 @@ mod faults;
 mod flow;
 mod footprint;
 mod hunt;
+mod integer;
 mod lanes;
 mod litmus;
 mod mmx;

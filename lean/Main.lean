@@ -12,6 +12,7 @@ look runs only with `--full`.
 `hwcorpus opcodes DIR [--show N]`: the model's decoder on every encoding of the opcode maps.
 `hwcorpus traces DIR [--show N] [CATEGORY...]`: the model on every recorded transition.
 `hwcorpus vectors DIR [--show N] [FILE...]`: the model on the vector forms.
+`hwcorpus transcendentals DIR [--show N]`: what the model has of fsin and the others.
 -/
 
 open HwCorpus
@@ -21,7 +22,8 @@ def usage : String :=
        hwcorpus tables DIR [--full] [--executions N] [--show N] [PREFIX...]
        hwcorpus opcodes DIR [--show N]
        hwcorpus traces DIR [--show N] [CATEGORY...]
-       hwcorpus vectors DIR [--show N] [FILE...]"
+       hwcorpus vectors DIR [--show N] [FILE...]
+       hwcorpus transcendentals DIR [--show N]"
 
 def corpusFiles (dir : System.FilePath) : IO (Array (String × ByteArray)) := do
   let entries := (← dir.readDir).filter (·.path.extension == some "bin")
@@ -379,6 +381,33 @@ def opcodes (dir : System.FilePath) (o : Options) : IO UInt32 := do
   for message in messages.toList.take o.show' do IO.println message
   return if messages.isEmpty then 0 else 1
 
+/-- The x87 functions no format has exactly: whatever the model gives of a result has to be the
+processor's. -/
+def transcendentals (dir : System.FilePath) (o : Options) : IO UInt32 := do
+  match ApproximationGroup.parse (← IO.FS.readBinFile (dir / "approx.bin")) with
+  | .error message => IO.eprintln message; return 1
+  | .ok groups =>
+    let mut messages := #[]
+    IO.println (row "function" ["records", "passed", "failed", "unspecified", "all known"])
+    for (name, f, _) in ApproximationGroup.x87Functions do
+      let mut (records, unspecified, failed, whole) := (0, 0, 0, 0)
+      for g in groups do
+        if g.name = name then
+          for (x, y, status, results) in g.records do
+            records := records + 1
+            match ApproximationGroup.difference g.control f x y status results with
+            | .error _ => unspecified := unspecified + 1
+            | .ok (all, found) =>
+              if all then whole := whole + 1
+              unless found.isEmpty do
+                failed := failed + 1
+                messages := messages.push
+                  s!"{name} fcw {hex g.control.toNat} {hex x.toNat} {hex y.toNat}: {", ".intercalate found.toList}"
+      let passed := records - failed - unspecified
+      IO.println (row name ([records, passed, failed, unspecified, whole].map toString))
+    for message in messages.toList.take o.show' do IO.println message
+    return if messages.isEmpty then 0 else 1
+
 def main : List String → IO UInt32
   | ["counts", dir] => counts dir
   | "check" :: dir :: options => match parseOptions options {} with
@@ -395,5 +424,8 @@ def main : List String → IO UInt32
     | .error message => do IO.eprintln message; return 2
   | "vectors" :: dir :: options => match parseOptions options {} with
     | .ok o => vectors dir o
+    | .error message => do IO.eprintln message; return 2
+  | "transcendentals" :: dir :: options => match parseOptions options {} with
+    | .ok o => transcendentals dir o
     | .error message => do IO.eprintln message; return 2
   | _ => do IO.eprintln usage; return 2

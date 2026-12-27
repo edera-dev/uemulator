@@ -799,6 +799,7 @@
   "faults.bin": "intel-6-207-2",
   "flow.bin": "intel-6-207-2",
   "footprint.bin": "intel-6-207-2",
+  "integer.bin": "intel-6-85-7",
   "lanes.bin": "intel-6-207-2",
   "litmus.txt": "intel-6-207-2",
   "mmx.bin": "intel-6-207-2",

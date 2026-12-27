@@ -245,7 +245,7 @@ macro_rules | `(tactic| keeps_step) => `(tactic| with_reducible exact keeps_exec
 
 /-- Whether an instruction is one of the general registers, the flags and memory. -/
 def Insn.isInteger : Insn → Bool
-  | .vector .. | .mask _ | .mmx _ => false
+  | .vector .. | .mask _ | .mmx _ | .x87 .. | .state _ => false
   | _ => true
 
 set_option maxHeartbeats 4000000 in
