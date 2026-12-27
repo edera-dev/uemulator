@@ -1,0 +1,44 @@
+# The hardware corpus in Lean
+
+Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
+
+- `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed.
+- `X86` is a small executable model of the general-register instructions and the vector integer, logic and shuffle instructions of SSE2 to AVX2, in 64-bit and in 32-bit user code. `Alu` and `Vector` have the arithmetic as functions of bit vectors, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
+- `X86/Proofs` has theorems about the model, for all inputs.
+
+`hwcorpus`, the program, runs the model on every recorded case and compares everything the processor left behind.
+
+    hack/hwcorpus/lean.sh                       # from the repository: build, compare the readers, check
+    lake build                                  # here: the libraries, with their proofs, and the program
+    .lake/build/bin/hwcorpus counts ../crates/uemulator/src/cpu/hwcorpus/data
+    .lake/build/bin/hwcorpus check ../crates/uemulator/src/cpu/hwcorpus/data [--fuel N] [--show N] [CATEGORY...]
+
+`check` exits with 1 if a case fails or a record contradicts its seed. A case is one of:
+
+- **passed**: the same end (exception, error code, CR2, rip), general and vector registers, flags and memory, and no change to state the model does not have.
+- **failed**: some difference, listed.
+- **unspecified**: the run came to something the manuals leave open, such as an undefined flag read by a conditional jump. Nothing is compared.
+- **not modelled**: an instruction outside the subset. The run stops there and nothing is compared.
+- **too long**: more than `--fuel` instructions (10000 unless given), which only the compiled programs need.
+- **inconsistent** counts records whose memory hash does not follow from the seed and the recorded changes, whatever the model says of the case.
+
+## Undefined flags
+
+A status flag is an `Option Bool`: `none` is a flag the manuals leave undefined, not a guess and not the value one processor happens to give. An instruction that reads one stops the run as unspecified. At the end every flag the model defines is compared with the processor, also where the corpus masks it out, and the reports list the disagreements with the corpus's masks: flags it compares that the manuals leave undefined, and flags it masks that they define.
+
+## Evidence and proof
+
+They answer different questions. The corpus says that a formula is what a processor computed, at the inputs it was given. A theorem says what the formula means at every input, and nothing about processors. `Alu.add` is one definition for every width, so each add, adc, inc, xadd and adcx in the corpus is evidence for the same few lines, and
+
+- `add_is_carry_chain_8` to `_64` prove that its result, CF, AF and OF are those of a ripple-carry adder;
+- `sub_is_add_complement` ties subtraction to it, and `add_adc_is_wide_add` proves that add and adc make a 128-bit addition;
+- `compare_decides_8` to `_64` prove that after `cmp a, b` the conditions b, be, l, le and the rest are the unsigned and signed comparisons their names say;
+- `step_add_rax_rcx` is one whole instruction, from its bytes to the next state, for every state: the shape a proof about a program needs.
+
+The theorems over bit vectors are proved by `bv_decide`: a SAT solver whose certificate a verified checker accepts. They rest on the axiom `Lean.ofReduceBool`, which trusts Lean's compiler to have run that checker. There is no `sorry`.
+
+## Growing it
+
+`step` is generic in its memory (`class Memory`), so a proof can use a function from addresses to bytes where the program uses the recorder's process. An instruction is a constructor in `Insn`, a line in `Decode`, a function in `Alu` or `Vector` if it computes something new, and a case in `exec`; `check` then says at once what the silicon thinks of it. The next gaps in the corpus's own terms are in the "why cases were not checked" list it prints.
+
+What it does not have: floating-point arithmetic and MXCSR, EVEX and the opmasks, gathers, MMX, x87 and segment state, far transfers, system instructions, I/O, alignment checks, debug traps, an FS base, more than one processor.

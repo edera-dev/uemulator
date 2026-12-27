@@ -27,6 +27,12 @@ OVERRIDE_RFLAGS = 16
 OVERRIDE_MXCSR = 17
 OVERRIDE_FCW = 18
 OVERRIDE_MODE = 19
+# Labels only the replay reads: a general register whose value is undefined, and which of its bits.
+OVERRIDE_UNDEFINED_REGISTER = 40
+OVERRIDE_UNDEFINED_BITS = 41
+# And the registers, a bit each, that another processor may leave differently.
+OVERRIDE_PROCESSOR_REGISTERS = 42
+OVERRIDE_CODE_ALIAS = 60
 MODE_USER64 = 1
 MODE_COMPAT32 = 2
 
@@ -229,6 +235,9 @@ def corpus_bytes(cases, blobs):
 
 def write_corpus(category, cases, blobs, doc, grouped=False):
     """Writes data/<category>.bin and the module of tests over it."""
+    import provenance  # which imports this module
+
+    provenance.claim([f"{category}.bin"])
     os.makedirs(os.path.join(OUT, "data"), exist_ok=True)
     with open(os.path.join(OUT, "data", f"{category}.bin"), "wb") as f:
         f.write(corpus_bytes(cases, blobs))
@@ -324,12 +333,13 @@ def write_tests(category, names, doc, grouped=False):
 RUST_KEYWORDS = ("in", "loop")
 
 
-def unique_names(cases):
+def unique_names(cases, grouped=True):
+    """Numbers the cases of each name. `grouped`: the bare name will be a test's too."""
     seen = {}
     for case in cases:
         base = re.sub(r"[^a-z0-9_]", "_", case.name.lower())
         base = re.sub(r"_+", "_", base).strip("_")
-        if base in RUST_KEYWORDS:
+        if grouped and base in RUST_KEYWORDS:
             base += "_instruction"
         count = seen.get(base, 0)
         seen[base] = count + 1

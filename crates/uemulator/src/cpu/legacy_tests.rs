@@ -1067,6 +1067,30 @@ fn fnstenv_with_a_sixteen_bit_operand_size_writes_a_14_byte_image() {
     assert_eq!(h.read(0x30e, 2), [0, 0], "nothing past the 14-byte image");
 }
 
+/// The real-address formats hold linear addresses, their upper bits next to the opcode.
+#[test]
+fn x87_pointers_in_the_real_address_formats() {
+    const IMAGE: u64 = 0x3000;
+    // mov ax, 1234h; mov ds, ax; fld dword ptr [0056h]; then with CS for its segment and a 16-bit
+    // or 32-bit operand size, fnstenv [3000h]; hlt
+    const FLD: usize = 5;
+    for prefix in [&[0x2e][..], &[0x2e, 0x66]] {
+        let mut code = vec![0xb8, 0x34, 0x12, 0x8e, 0xd8, 0xd9, 0x06, 0x56, 0x00];
+        code.extend(prefix);
+        code.extend([0xd9, 0x36, 0x00, 0x30, 0xf4]);
+        let h = real(&code);
+        let instruction = crate::testkit::REAL_CODE + FLD as u64;
+        let word = |at| u16::from_le_bytes(h.read(IMAGE + at, 2).try_into().unwrap());
+        if prefix.len() == 1 {
+            let words = [6, 8, 10, 12].map(word);
+            assert_eq!(words, [instruction as u16, 0x106, 0x2396, 0x1000]);
+        } else {
+            let words = [12, 16, 18, 20, 24, 26].map(word);
+            assert_eq!(words, [instruction as u16, 0x106, 0, 0x2396, 0x1000, 0]);
+        }
+    }
+}
+
 #[test]
 fn mov_to_and_from_control_registers_are_thirty_two_bits_wide_outside_long_mode() {
     let code = [0x0f, 0x20, 0xc0, 0x89, 0xc3, 0x0f, 0x20, 0xe0, 0xf4];

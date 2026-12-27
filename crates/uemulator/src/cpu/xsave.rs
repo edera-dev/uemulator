@@ -283,11 +283,11 @@ impl Cpu {
         Ok(mask & self.xcr0)
     }
 
-    /// xsave and xsaveopt (REX.W forms are identical here: the x87 pointers are not stored).
+    /// xsave and xsaveopt (`wide` is REX.W: 64-bit x87 pointers).
     /// Components in the bitmap are always written and always marked in use in XSTATE_BV; xsaveopt's
     /// "skip components in their initial state" is an optimization software cannot observe except
     /// through XSTATE_BV, which saying "in use" keeps correct.
-    pub(super) fn xsave(&mut self, address: u64) -> ExecResult<()> {
+    pub(super) fn xsave(&mut self, address: u64, wide: bool) -> ExecResult<()> {
         let requested = self.xsave_prologue(address)?;
         let size = enabled_area_size(self.xcr0) as u64;
         self.translate(address + size - 1, mem::AccessKind::Write, false)?;
@@ -295,6 +295,7 @@ impl Cpu {
             address,
             requested & XCR0_X87 != 0,
             requested & XCR0_SSE != 0,
+            wide,
         )?;
         // MXCSR and its mask go with either of SSE and AVX (SDM vol. 1 13.7), in this format only.
         if requested & (XCR0_SSE | XCR0_AVX) == XCR0_AVX {
@@ -313,16 +314,16 @@ impl Cpu {
     /// header is validated and every byte of the components read before any register changes; a
     /// component the bitmap names but XSTATE_BV does not is reset to its initial state instead of
     /// loaded.
-    pub(super) fn xrstor(&mut self, address: u64) -> ExecResult<()> {
-        self.xrstor_area(address, false)
+    pub(super) fn xrstor(&mut self, address: u64, wide: bool) -> ExecResult<()> {
+        self.xrstor_area(address, false, wide)
     }
 
     /// xrstors: CPL 0 only, and it insists on the compacted format.
-    pub(super) fn xrstors(&mut self, address: u64) -> ExecResult<()> {
-        self.xrstor_area(address, true)
+    pub(super) fn xrstors(&mut self, address: u64, wide: bool) -> ExecResult<()> {
+        self.xrstor_area(address, true, wide)
     }
 
-    fn xrstor_area(&mut self, address: u64, supervisor: bool) -> ExecResult<()> {
+    fn xrstor_area(&mut self, address: u64, supervisor: bool, wide: bool) -> ExecResult<()> {
         let requested = self.xsave_prologue(address)? | self.supervisor_requested(supervisor);
         if supervisor {
             self.need_cpl0()?;
@@ -387,7 +388,13 @@ impl Cpu {
         } else {
             LegacyRestore::Skip
         };
-        self.restore_legacy_region(address, component(XCR0_X87), component(XCR0_SSE), mxcsr)?;
+        self.restore_legacy_region(
+            address,
+            component(XCR0_X87),
+            component(XCR0_SSE),
+            mxcsr,
+            wide,
+        )?;
         self.ymm_hi = pending.ymm_hi;
         self.opmask = pending.opmask;
         self.zmm_hi = pending.zmm_hi;
@@ -470,16 +477,16 @@ impl Cpu {
     /// ones are present, and the header's other bytes are cleared. Every requested component is
     /// stored and marked in use; real hardware leaves out those in their initial state, which
     /// software cannot tell from here.
-    pub(super) fn xsavec(&mut self, address: u64) -> ExecResult<()> {
-        self.xsave_compacted(address, false)
+    pub(super) fn xsavec(&mut self, address: u64, wide: bool) -> ExecResult<()> {
+        self.xsave_compacted(address, false, wide)
     }
 
     /// xsaves: xsavec at CPL 0, which could also save supervisor state if any were enabled.
-    pub(super) fn xsaves(&mut self, address: u64) -> ExecResult<()> {
-        self.xsave_compacted(address, true)
+    pub(super) fn xsaves(&mut self, address: u64, wide: bool) -> ExecResult<()> {
+        self.xsave_compacted(address, true, wide)
     }
 
-    fn xsave_compacted(&mut self, address: u64, supervisor: bool) -> ExecResult<()> {
+    fn xsave_compacted(&mut self, address: u64, supervisor: bool, wide: bool) -> ExecResult<()> {
         let requested = self.xsave_prologue(address)? | self.supervisor_requested(supervisor);
         if supervisor {
             self.need_cpl0()?;
@@ -493,6 +500,7 @@ impl Cpu {
             address,
             requested & XCR0_X87 != 0,
             requested & XCR0_SSE != 0,
+            wide,
         )?;
         // XSAVEC and XSAVES use the init optimization (SDM 13.10, 13.11): XSTATE_BV[i] is
         // RFBM[i] AND XINUSE[i], and a component in its initial configuration is not written,
@@ -1150,10 +1158,10 @@ mod tests {
         h.write_u64(AREA + XCOMP_BV_OFFSET, XCOMP_BV_COMPACTED);
         h.cpu.gpr[RAX] = 3;
         h.cpu.gpr[RDX] = 0;
-        assert!(h.cpu.xrstors(AREA).is_ok());
-        assert!(h.cpu.xsaves(AREA).is_ok());
+        assert!(h.cpu.xrstors(AREA, false).is_ok());
+        assert!(h.cpu.xsaves(AREA, false).is_ok());
         h.cpu.cpl = 3;
-        for result in [h.cpu.xrstors(AREA), h.cpu.xsaves(AREA)] {
+        for result in [h.cpu.xrstors(AREA, false), h.cpu.xsaves(AREA, false)] {
             assert!(matches!(
                 result,
                 Err(Exception::Fault {

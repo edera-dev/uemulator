@@ -1,0 +1,8 @@
+{
+ "vendor": "GenuineIntel",
+ "brand": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+ "family": 6,
+ "model": 207,
+ "stepping": 2,
+ "microcode": "0x1"
+}

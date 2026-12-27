@@ -405,19 +405,24 @@ impl Cpu {
         a
     }
 
+    /// The segment of the memory operand, as an index into `Cpu::seg`.
+    pub fn operand_segment(i: &Insn) -> usize {
+        if i.seg != NO_SEG {
+            i.seg as usize
+        } else if i.ss_default {
+            SEG_SS
+        } else {
+            SEG_DS
+        }
+    }
+
     /// Segment-relative offset `a` to a linear address: the base and limit of the segment the
     /// instruction names (override prefix, else SS for `bp`/`esp`-based operands, else DS). In
     /// 64-bit mode only FS and GS have a base; ES/CS/SS/DS overrides are ignored. The limit is
     /// checked for the first byte only, so an access that starts inside the limit and ends past
     /// it is not caught.
     pub fn linear_address(&self, i: &Insn, a: u64) -> ExecResult<u64> {
-        let seg = if i.seg != NO_SEG {
-            i.seg as usize
-        } else if i.ss_default {
-            SEG_SS
-        } else {
-            SEG_DS
-        };
+        let seg = Self::operand_segment(i);
         if !self.is_long64() {
             self.pending_operand.set(Some((seg as u8, a)));
         }
@@ -2581,10 +2586,11 @@ impl Cpu {
                 // xrstors /3, xsavec /4, xsaves /5
                 if i.md != 3 && matches!(i.reg & 7, 3..=5) && i.rep == 0 {
                     let a = self.linear_address(i, self.effective_address(i, next))?;
+                    let wide = i.opsize == 8;
                     match i.reg & 7 {
-                        3 => self.xrstors(a)?,
-                        4 => self.xsavec(a)?,
-                        _ => self.xsaves(a)?,
+                        3 => self.xrstors(a, wide)?,
+                        4 => self.xsavec(a, wide)?,
+                        _ => self.xsaves(a, wide)?,
                     }
                     self.rip = next;
                     return Ok(());
