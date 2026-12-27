@@ -394,8 +394,10 @@ mod in_the_vm {
     }
 
     /// User code goes in steps from an address it may use to that of `field`, the emulator's
-    /// memory as the VM has it. It must get the #PF that the guest's page tables have for it.
+    /// memory as the VM has it. It must get the #PF that the guest's page tables have for it,
+    /// or the #GP of an address that is not canonical.
     fn assert_user_code_faults_at(mode: HostMmuMode, access: [u8; 4], field: fn(&Cpu) -> u64) {
+        const GENERAL_PROTECTION: u8 = 13;
         const PAGE_FAULT: u8 = 14;
         const ERROR_USER: u32 = 1 << 2;
         const ERROR_WRITE: u32 = 1 << 1;
@@ -428,13 +430,19 @@ mod in_the_vm {
             "the guest has a host pointer"
         );
         assert_eq!(h.cpu.dr, before, "the guest wrote to `Cpu`");
+        // The host's addresses differ in bit 47, so the biased one may be no address to the guest.
+        let is_canonical = ((target << 16) as i64 >> 16) as u64 == target;
         let write = if access == STORE { ERROR_WRITE } else { 0 };
+        let (vector, error_code, cr2) = match is_canonical {
+            true => (PAGE_FAULT, ERROR_USER | write, target),
+            false => (GENERAL_PROTECTION, 0, 0),
+        };
         let fault = Stop::Fault {
-            vector: PAGE_FAULT,
-            error_code: Some(ERROR_USER | write),
+            vector,
+            error_code: Some(error_code),
             software: false,
         };
-        assert_eq!((stop, h.cpu.cr2), (fault, target));
+        assert_eq!((stop, h.cpu.cr2), (fault, cr2), "{target:#x}");
         assert_eq!(h.cpu.gpr[R9], 0);
         assert!(status.runs() > 0, "{}", status.report(mode));
     }
@@ -470,8 +478,11 @@ mod in_the_vm {
         h.cpu.next_event = 0;
         let mut most = 0;
         for _ in 0..20 {
+            // A loop without a call leaves before the round that would pass its deadline, which
+            // is then still to come.
+            let is_due = h.cpu.icount >= h.cpu.next_event;
             assert!(matches!(h.cpu.before_step(), BeforeStep::Execute));
-            assert!(h.cpu.next_event >= h.cpu.icount + DIRECT_EVENT_INTERVAL);
+            assert!(!is_due || h.cpu.next_event >= h.cpu.icount + DIRECT_EVENT_INTERVAL);
             let before = status.exits();
             h.cpu.icount += 1;
             let result = h.cpu.dispatch_step();
