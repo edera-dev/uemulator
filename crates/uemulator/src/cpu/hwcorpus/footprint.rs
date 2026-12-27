@@ -462,6 +462,8 @@ impl Machine {
         cpu.fcw = start.x87.fcw;
         cpu.fsw = start.x87.fsw;
         cpu.ftw = start.x87.ftw as _;
+        // The recorder loads them as zeros each time, and fnstenv shows what the last form left.
+        cpu.x87_pointers = Default::default();
         cpu.st = start.x87.st;
         self.h.run(STEP_LIMIT)
     }
