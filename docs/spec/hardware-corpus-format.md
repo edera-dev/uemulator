@@ -1,6 +1,6 @@
 # Hardware corpus file formats
 
-**Status:** implemented (HWC1, the opcode maps and the tables); readers in Rust (`crates/uemulator/src/cpu/hwcorpus/mod.rs`), Python (`hack/hwcorpus/coverage.py`) and Lean (`lean/HwCorpus/`).
+**Status:** implemented (HWC1, the opcode maps, the traces and the tables); readers in Rust (`crates/uemulator/src/cpu/hwcorpus/mod.rs`), Python (`hack/hwcorpus/coverage.py`) and Lean (`lean/HwCorpus/`).
 
 The hardware corpus is what a real x86-64 processor did with some tens of thousands of short programs, one starting state each. This page is enough to read and use the files without the emulator or the recorder. What the categories contain and how they are made is in [plan 37](../plans/37-hardware-corpus.md); what a formal model needs from them, in [plan 52](../plans/52-formal-corpus.md).
 
@@ -220,7 +220,60 @@ The operand is register 2 (or the rm above), or `[r15 + 0x40]`, which is `[edi +
 
 ## Single-step traces
 
-To be written with the format (plan 52, "Transitions").
+`traces.bin` has what each instruction of a case changed, recorded with the trap flag. [Plan 52](../plans/52-formal-corpus.md), "Transitions", says how, and which steps are kept.
+
+A *varint* has seven bits in each byte, lowest first, and bit 7 set in all but the last; it holds at most 64 bits. A *signed* varint is `2n` for n and `2n - 1` for -n: undone, `v >> 1` if `v` is even and the complement of `v >> 1` if it is odd.
+
+| Field | Type | |
+|---|---|---|
+| magic | 4 bytes | `HWT1` |
+| categories | u8 | |
+| each | u8 length, bytes | the name of an HWC1 file |
+| traces | u32 | |
+
+and then each trace:
+
+| Field | Type | |
+|---|---|---|
+| category | u8 | an index into the names |
+| case | u32 | an index into that file's cases |
+| fingerprint | u64 | the first eight bytes of the SHA-256 of what the case starts from: its blob, u32 entry, u64 seed, u8 number of overrides, and those as in the case (u8 register, u64 value) |
+| end | u8 | 0: the case goes on after the last record. 1: the next instruction is the case's final `hlt`. 2: the last record is a fault |
+| records | u32 | |
+| length | u32 | bytes of the records, which follow |
+
+### The state a trace starts in
+
+The case's ([The starting state](#the-starting-state)), with what a process always has: TF and IF set, a mode override left out meaning 64-bit code. The selectors are 0x33 for cs (0x23 in 32-bit code), 0x2b for ss, and 0 for the rest (0x2b for ds and es in 32-bit code). A reader has the code mode from cs: a far transfer changes it.
+
+### Records
+
+A record changes the state. Its first byte says which of these parts follow, in this order; bit 7 is zero.
+
+| Part | Bit | Content |
+|---|---|---|
+| | 0 | none: this is a *skip*, the sum of several steps, and says nothing about one instruction |
+| rip | always | signed varint, added to rip |
+| general registers | 1 | varint mask of the changed ones, then per register a signed varint, added to it |
+| RFLAGS | 2 | varint, exclusive-ored |
+| memory | 3 | varint number of runs, each a varint address, varint length and the new bytes |
+| extended state | 4 | u8 of parts, then those present (below) |
+| undefined | 5 | varint: bits 0 to 15 are RFLAGS bits and bits 16 to 30 FSW bits 0 to 14 that the manuals leave undefined after this step; bit 31 says that the whole result is, and only rip and the fault are to be compared |
+| fault | 6 | u8 vector, varint error code (0 for an exception that has none), and for a page fault varint CR2 |
+
+| Extended part | Bit | Content |
+|---|---|---|
+| MXCSR | 0 | varint, exclusive-ored |
+| opmasks | 1 | u8 mask of the changed ones, a varint value each |
+| vectors | 2 | varint mask of zmm0 to 31, then for each a u8 mask of its 8-byte lanes and the new value of those |
+| x87 | 3 | u16 control word, u16 status word, u8 abridged tag word, u8 mask of the changed registers and their 10 bytes. The registers are the physical ones, R0 to R7, not ST(0) to ST(7) |
+| selectors | 4 | u8 mask in the order es, cs, ss, ds, fs, gs, and a u16 each |
+
+Additions wrap at 64 bits. An address is one the program used, so with a code alias two of them can be the same byte. No run crosses a page.
+
+After a record TF is set again, whatever the record says of it: the recorder sets it before every step. So `pushf` stores it, and a `popf` or `iret` that clears it does so only in its own record. RF is in the image of a fault and of the trap after an iteration of a repeated string instruction. Where the undefined flags are marked, the recorded value is what this processor gave, and the next step starts from it.
+
+A step is one instruction, whose bytes are in memory at rip, with these exceptions: a repeated string instruction makes a step of each iteration, and rip stays on it until the last; a load of ss puts the trap off, so its step has the next instruction in it too; a scatter that was interrupted by a page the recorder had closed is one step.
 
 ## Tables
 

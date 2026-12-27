@@ -8,7 +8,8 @@
 // below and `State::derive` there): change one, change both.
 //
 // Input on stdin, repeated until EOF:
-//   u32 code_len, code bytes (placed at CODE_BASE), u32 entry offset, u64 seed,
+//   u32 code_len, code bytes (placed at CODE_BASE; none if code_len is SAME_CODE, which means those
+//   of the case before), u32 entry offset, u64 seed,
 //   u8 override count, (u8 register, u64 value) per override.
 // Output on stdout per case: u32 length, then the expected-state record.
 //
@@ -46,6 +47,7 @@
 #define PROBE_CODE_BYTES 4096
 #define QUICK_CODE_BYTES 0x10000
 #define INT3 0xcc
+#define SAME_CODE 0xffffffffu
 
 #define OVERRIDE_RFLAGS 16
 #define OVERRIDE_MXCSR 17
@@ -350,12 +352,15 @@ int main(int argc, char **argv) {
     static uint8_t blob[CODE_MAP];
     static struct entry_state first;
     int derived = 0;
-    uint32_t code_len;
+    uint32_t code_len, last_code_len = 0;
     while (read_exact(&code_len, 4)) {
         uint32_t entry_offset;
         uint64_t seed;
         uint8_t overrides;
-        if (code_len > CODE_MAP - (CODE_BASE - CODE_PAGE) || !read_exact(blob, code_len) ||
+        int same = code_len == SAME_CODE;
+        if (same) code_len = last_code_len;
+        last_code_len = code_len;
+        if (code_len > CODE_MAP - (CODE_BASE - CODE_PAGE) || (!same && !read_exact(blob, code_len)) ||
             !read_exact(&entry_offset, 4) || !read_exact(&seed, 8) || !read_exact(&overrides, 1))
             return 2;
         // Every probe starts from the first one's state; deriving it is most of a case's time.

@@ -28,8 +28,15 @@ inductive Op where
   | sqrt
   /-- All ones where the predicate holds. -/
   | compare (code : Nat)
-  /-- roundps and its immediate. -/
+  /-- roundps and its immediate; in vrndscaleps's its high digit keeps that many fraction bits. -/
   | round (imm : Nat)
+  /-- vreduceps, vgetexpps, vgetmantps, vscalefps, vrangeps and vfixupimmps. -/
+  | reduce (imm : Nat)
+  | exponent
+  | significand (imm : Nat)
+  | scale
+  | range (imm : Nat)
+  | fixUp (imm : Nat)
   | fma (order : FmaOrder) (negateProduct : Bool) (addend : Addend)
 deriving DecidableEq, Repr
 
@@ -52,7 +59,13 @@ def Op.eval (op : Op) (f : Format) (c : Control) (index : Nat) (d a b : BitVec f
   | .compare code =>
     let (o, exceptions) := Fp.compare f c (predicateSignals code) a b
     { value := if predicate code o then -1 else 0, exceptions }
-  | .round imm => roundToPlaces f c (immediateRounding c imm) (imm.testBit 3) 0 b
+  | .round imm => roundToPlaces f c (immediateRounding c imm) (imm.testBit 3) (imm >>> 4) b
+  | .reduce imm => Fp.reduce f c (immediateRounding c imm) (imm.testBit 3) (imm >>> 4) b
+  | .exponent => Fp.exponentOf f c b
+  | .significand imm => Fp.significandOf f c imm b
+  | .scale => Fp.scale f c a b
+  | .range imm => Fp.range f c imm a b
+  | .fixUp imm => Fp.fixUp f c imm d a b.toNat
   | .fma order negateProduct addend =>
     let negateAddend := match addend with
       | .plus => false | .minus => true

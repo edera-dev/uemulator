@@ -68,6 +68,14 @@ inductive Stop where
   | unspecified (what : String)
 deriving Repr
 
+/-- The x87 registers, of which the model only has what MMX does to them. -/
+structure X87 where
+  control : BitVec 16
+  status : BitVec 16
+  /-- The registers that are not empty, by their numbers and not from the top of the stack. -/
+  valid : BitVec 8
+  registers : Vector (BitVec 80) 8
+
 structure State (M : Type) where
   gpr : Vector (BitVec 64) 16
   /-- zmm0 to zmm31, whose low parts are the xmm and ymm registers. -/
@@ -76,6 +84,9 @@ structure State (M : Type) where
   rip : Address
   flags : Flags
   mxcsr : BitVec 32
+  /-- k0 to k7. -/
+  opmask : Vector (BitVec 64) 8
+  x87 : X87
   mode : CodeMode
   mem : M
   /-- Between the iterations of a repeated cmps or scas, the flags from before it: a fault gives

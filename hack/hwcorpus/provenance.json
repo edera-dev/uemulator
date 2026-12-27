@@ -557,6 +557,228 @@
      "edx": "0x00000000"
     }
    }
+  },
+  "intel-6-167-1": {
+   "vendor": "GenuineIntel",
+   "brand": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+   "family": 6,
+   "model": 167,
+   "stepping": 1,
+   "microcode": "0x1",
+   "microcode_note": "as the hypervisor reports it; 0x1 is no real revision",
+   "hypervisor": true,
+   "kernel": "6.18.44-fc-v5705",
+   "xcr0": "0x602e7",
+   "mxcsr_mask": "0xffff",
+   "fdp_only_with_exceptions": true,
+   "fcs_fds_deprecated": true,
+   "executes": [
+    "sha",
+    "gfni",
+    "vaes",
+    "vpclmulqdq",
+    "avx512_vbmi",
+    "avx512_vbmi2",
+    "avx512_ifma",
+    "avx512_bitalg",
+    "avx512_vpopcntdq",
+    "avx512_vnni",
+    "avx512_bf16",
+    "avx_vnni",
+    "avx512_fp16",
+    "movdiri",
+    "serialize"
+   ],
+   "cpuid": {
+    "0x0.0": {
+     "what": "vendor and highest leaf",
+     "eax": "0x00000024",
+     "ebx": "0x756e6547",
+     "ecx": "0x6c65746e",
+     "edx": "0x49656e69"
+    },
+    "0x1.0": {
+     "what": "family, model, stepping and features",
+     "eax": "0x000a0671",
+     "ecx": "0xfffa3203",
+     "edx": "0x1f8bfbff"
+    },
+    "0x7.0": {
+     "what": "structured features",
+     "eax": "0x00000002",
+     "ebx": "0xf1bf2ffb",
+     "ecx": "0x1b415f5e",
+     "edx": "0xbfc14410"
+    },
+    "0x7.1": {
+     "what": "structured features",
+     "eax": "0x00201c30",
+     "ebx": "0x00000000",
+     "ecx": "0x00000000",
+     "edx": "0x00084000"
+    },
+    "0x7.2": {
+     "what": "structured features",
+     "eax": "0x00000000",
+     "ebx": "0x00000000",
+     "ecx": "0x00000000",
+     "edx": "0x0000003f"
+    },
+    "0xd.0": {
+     "what": "XCR0 components and the size of the area",
+     "eax": "0x000602e7",
+     "ebx": "0x00002b00",
+     "ecx": "0x00002b00",
+     "edx": "0x00000000"
+    },
+    "0xd.1": {
+     "what": "xsaveopt, xsavec, xgetbv1, xsaves",
+     "eax": "0x0000001f",
+     "ebx": "0x00002a00",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0xd.2": {
+     "what": "size and offset of a state component",
+     "eax": "0x00000100",
+     "ebx": "0x00000240",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0xd.5": {
+     "what": "size and offset of a state component",
+     "eax": "0x00000040",
+     "ebx": "0x00000440",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0xd.6": {
+     "what": "size and offset of a state component",
+     "eax": "0x00000200",
+     "ebx": "0x00000480",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0xd.7": {
+     "what": "size and offset of a state component",
+     "eax": "0x00000400",
+     "ebx": "0x00000680",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0xd.9": {
+     "what": "size and offset of a state component",
+     "eax": "0x00000008",
+     "ebx": "0x00000a80",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0xd.17": {
+     "what": "size and offset of a state component",
+     "eax": "0x00000040",
+     "ebx": "0x00000ac0",
+     "ecx": "0x00000002",
+     "edx": "0x00000000"
+    },
+    "0xd.18": {
+     "what": "size and offset of a state component",
+     "eax": "0x00002000",
+     "ebx": "0x00000b00",
+     "ecx": "0x00000006",
+     "edx": "0x00000000"
+    },
+    "0x14.0": {
+     "what": "processor trace",
+     "eax": "0x00000000",
+     "ebx": "0x00000000",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0x19.0": {
+     "what": "key locker",
+     "eax": "0x00000000",
+     "ebx": "0x00000000",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0x1d.0": {
+     "what": "tile palettes",
+     "eax": "0x00000001",
+     "ebx": "0x00000000",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0x1d.1": {
+     "what": "palette 1",
+     "eax": "0x04002000",
+     "ebx": "0x00080040",
+     "ecx": "0x00000010",
+     "edx": "0x00000000"
+    },
+    "0x1e.0": {
+     "what": "tmul",
+     "eax": "0x00000000",
+     "ebx": "0x00004010",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0x24.0": {
+     "what": "AVX10",
+     "eax": "0x00000000",
+     "ebx": "0x00070001",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0x40000000.0": {
+     "what": "hypervisor",
+     "eax": "0x40000001",
+     "ebx": "0x4b4d564b",
+     "ecx": "0x564b4d56",
+     "edx": "0x0000004d"
+    },
+    "0x80000000.0": {
+     "what": "highest extended leaf",
+     "eax": "0x80000008",
+     "ebx": "0x00000000",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0x80000001.0": {
+     "what": "extended features",
+     "eax": "0x00000000",
+     "ebx": "0x00000000",
+     "ecx": "0x00000121",
+     "edx": "0x2c100800"
+    },
+    "0x80000002.0": {
+     "what": "brand string",
+     "eax": "0x65746e49",
+     "ebx": "0x2952286c",
+     "ecx": "0x6f655820",
+     "edx": "0x2952286e"
+    },
+    "0x80000003.0": {
+     "what": "brand string",
+     "eax": "0x6f725020",
+     "ebx": "0x73736563",
+     "ecx": "0x4020726f",
+     "edx": "0x332e3220"
+    },
+    "0x80000004.0": {
+     "what": "brand string",
+     "eax": "0x7a484730",
+     "ebx": "0x00000000",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    },
+    "0x80000008.0": {
+     "what": "address sizes and extended features",
+     "eax": "0x00303934",
+     "ebx": "0x0100d200",
+     "ecx": "0x00000000",
+     "edx": "0x00000000"
+    }
+   }
   }
  },
  "files": {
@@ -569,6 +791,8 @@
   "bits.bin": "intel-6-207-2",
   "bmi.bin": "intel-6-207-2",
   "code16.bin": "intel-6-207-2",
+  "compiled32.bin": "intel-6-85-7",
+  "compiled64.bin": "intel-6-85-7",
   "crypto.bin": "intel-6-207-2",
   "decode_forms.bin": "intel-6-207-2",
   "decode_random.bin": "intel-6-207-2",
@@ -609,6 +833,7 @@
   "traces.bin": "intel-6-207-2",
   "undefined.bin": "intel-6-207-2",
   "undefined_state.bin": "intel-6-207-2",
+  "vector_added.bin": "intel-6-167-1",
   "vector_evex.bin": "intel-6-85-7",
   "vector_found.bin": "intel-6-85-7",
   "vector_hidden.bin": "intel-6-85-7",

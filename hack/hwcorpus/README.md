@@ -51,6 +51,11 @@ same cases; only the expected records could differ, where the vendors do.
 - `runner.c`, `enter.S`: run a case natively and print its record. `runner --derive-hash` prints
   the hash `state_derivation_matches_the_recorder` checks, which pins the state derivation the
   Rust side duplicates.
+- `compiled.py`: many more kernels (`programs/compiled/`, C and Rust) and random C programs
+  (`compiled_random.py`) from gcc, clang and rustc with the options of `compiled_builds.py`.
+  `compiled.py select` chooses what the `compiled64` and `compiled32` categories hold by what each
+  build executes on this host (`compiled_trace.c`), and `compiled.py hunt` records and replays
+  fresh programs without keeping them.
 - `traces.py`, `trace.c`: single-step traces of the cases the other categories have, a transition
   per instruction (`data/traces.bin`; `docs/plans/52-formal-corpus.md`). `traces.py --full programs
   --cases 0:64` records and replays every step under `target/`, and `--show stepping/0` prints a

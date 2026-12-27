@@ -1,0 +1,1001 @@
+# What compiled.py select chose: word size, kernel, n, arg, seed, compiler and options.
+64 k_avx512 9 0x4c97f81d766cb455 0x13a12fd1b28f6498 gcc -O3 -march=icelake-server -mprefer-vector-width=512
+64 k_random_f765 100 0xed9b7deec4f5acd8 0x953facbad36b9d64 gcc -Oz
+64 k_sse4 64 0x983ea556ef1d4f2 0x5ff46a97bdd22cc gcc -Os -march=x86-64-v3
+64 k_sse2 64 0x6829baace305a433 0xa6cddcb96d91ad4 clang -O2 -mspeculative-load-hardening
+64 k_avx2 9 0x5ff5f69619041bf 0x3f0a0c247db51a05 gcc -O3 -mavx512f -mno-avx512vl
+64 k_extended 100 0x9d3dbbf2e01ea91a 0xe58564b49d64d96 gcc -O2 -march=btver2 -mno-sse4a -mno-prfchw
+64 k_sse4 64 0x983ea556ef1d4f2 0x5ff46a97bdd22cc gcc -O3 -march=x86-64-v2
+64 k_random_f666 64 0x1283312878456544 0x99b2f7cfcd4f034f clang -O3 -march=icelake-server
+64 k_mmx 100 0x4b3140c40571eee6 0x1bc6e6b5187f2b2d clang -O2 -fcf-protection=full
+64 k_sse2 64 0x6829baace305a433 0xa6cddcb96d91ad4 gcc -mx32 -maddress-mode=short -O3 -march=x86-64-v4
+64 k_simulation_f64 24 0xd4a974afb7fb0f8a 0xe4cdd1d05377ecb5 clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_string_scans 100 0x480789186399280b 0xdc90dcef765c9077 gcc -O3 -march=cascadelake -mtune=znver4 -mprefer-vector-width=512
+64 k_keccak 100 0xb262f4c870ce64b4 0x8668f6ebe4e522d7 clang -O3 -march=x86-64-v4 -mprefer-vector-width=512
+64 k_random_i561 64 0xc53c2de349760800 0x67c1a6579de60b18 gcc -Oz
+64 k_shuffles_wide 300 0xcefc506284898faa 0x3aa327e0845c6a67 clang -O3 -mavx512f
+64 k_matrix_blocks 9 0xafdf1de9a3f051f1 0xdc6932dfb807b122 gcc -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_random_f688 100 0x6f653a23a0ed3e38 0x6b7753e381f5e6b4 clang -Oz
+64 k_avx512_later 300 0x8a321ec608c697ad 0xace1ff1365c77bc9 clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_u8_reduce 100 0x37c053020783fa33 0xca846345bd0fcea1 clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_linear_f64 64 0x9464865f9362e2bf 0xf13cacac0d5087c2 gcc -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_simulation_f32 64 0xa8dc5379497550 0x3a3907eb66332612 clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_loops_f64 300 0x945112a2ea3fa923 0x958994f459e31646 gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_rust_floats 300 0x79ae9527f2a00793 0x741d5289598e6989 rustc -Copt-level=3 -Ctarget-cpu=x86-64-v4
+64 k_random_i60 100 0xc55b3b65adb206ac 0xb0c920791ae304bd gcc -O1
+64 k_mixed_loops 100 0xd637f65ae778e6eb 0x5666e6d9d9c572ee gcc -O3 -march=x86-64-v4
+64 k_random_f335 24 0x4da353da689fbb9b 0x94046d32f5d7f08e gcc -O3 -march=x86-64-v3 -ffast-math -mno-recip
+64 k_elementary_f64 9 0x11389b9345a99ce8 0x979efff02e22338c gcc -O2 -mfpmath=387
+64 k_i32_map 300 0x875064643887e2bf 0xb0bf783e24f127ec clang -O2 -march=btver2 -mno-sse4a
+64 k_bit_tricks 24 0xab416a687a5ef549 0x1b418d7884903682 clang -mx32 -O3 -march=x86-64-v4
+64 k_narrow 100 0x80efd34413f6898c 0x581354647ccc3676 gcc -Os
+64 k_loops_f64 300 0x945112a2ea3fa923 0x958994f459e31646 clang -O3 -march=x86-64-v3 -ffast-math -mrecip=none
+64 k_loops_f64 300 0x945112a2ea3fa923 0x958994f459e31646 gcc -O3
+64 k_vector_floats 24 0xbf3a6077ae95959c 0xd9f9658fef70168a clang -O1 -march=icelake-server -mprefer-vector-width=512
+64 k_atomic_u8 300 0xa60a70114017a019 0x9f76b8d1b3369b25 gcc -O3 -mavx2 -mfma -mtune=haswell
+64 k_mmx 100 0x4b3140c40571eee6 0x1bc6e6b5187f2b2d gcc -O2 -march=k8 -mno-3dnow
+64 k_i8_map 100 0x4ab9749df3f076d7 0x351b9cf0028990d3 clang -O3 -mavx512f
+64 k_vector_floats 24 0xbf3a6077ae95959c 0xd9f9658fef70168a gcc -O2 -march=x86-64-v2
+64 k_atomic_u32 9 0xe8cf5ade5d02182b 0x29dca91d77318f41 gcc -Oz
+64 k_int128 300 0x233347a735faebf3 0x558de8089779ca7b gcc -O2 -mcmodel=large
+64 k_random_i410 24 0x3742fce489f33863 0x5009309f1276b392 gcc -O2 -maes -mpclmul -msse4.2 -mpopcnt
+64 k_simulation_f64 24 0xd4a974afb7fb0f8a 0xe4cdd1d05377ecb5 gcc -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_shuffles_wide 300 0xcefc506284898faa 0x3aa327e0845c6a67 gcc -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_bit_counts 24 0x525863f3a36d664 0x818b0328883f3a68 gcc -O0 -march=x86-64-v3
+64 k_vector_floats 24 0xbf3a6077ae95959c 0xd9f9658fef70168a gcc -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_checked_i16 300 0xfbd62c5cb49a5441 0xfcbac2753f3475ca clang -mx32 -O2
+64 k_atomic_u64 9 0xfbfe7a1934a0f34a 0xca234a483794dd25 gcc -O2 -march=bonnell
+64 k_shuffles128 300 0xa544a13c8cc22c2 0xee12d0599e919cec gcc -O3 -march=x86-64-v4 -mprefer-vector-width=512
+64 k_u64_reduce 100 0x9a897c86632a43ee 0x4f6cedcfdfa35b2b gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_string_instructions 64 0x97e4f20b2089ddcd 0xebc89b373885c22c gcc -Oz
+64 k_i32_reduce 100 0x36b08436dda11de2 0xc22cc21bd1119c18 clang -O3 -march=cascadelake -mcx16
+64 k_sse4 64 0x983ea556ef1d4f2 0x5ff46a97bdd22cc gcc -O0 -march=icelake-server
+64 k_movbe 100 0xc389fe2406e4a35a 0xcb25b54fc2d3e274 clang -Oz -march=x86-64-v3
+64 k_u16_map 100 0x2b8799090e9387a4 0xe0c7f86063bdca12 clang -O3 -mavx512f
+64 k_random_i798 100 0xda9ca363552942cc 0x430d86775a6707aa gcc -Oz
+64 k_i8_map 100 0x4ab9749df3f076d7 0x351b9cf0028990d3 gcc -mx32 -maddress-mode=short -O3 -march=x86-64-v4
+64 k_hilbert 64 0x3ffe15e2f9e1d0b0 0xde603251976c2b45 clang -O3 -march=x86-64-v4
+64 k_specials_f32 24 0xc81ceddc130aa989 0xfec202caade122cd clang -O3 -march=x86-64-v3
+64 k_sha_ni 9 0x46ec4e7d3ee37b01 0x60d7555ea4e410a0 clang -O1 -march=icelake-server -mprefer-vector-width=512
+64 k_signal_f32 300 0xc9836d9dc42a12ed 0x49afea06b53c57d4 clang -O3 -mavx512f
+64 k_shuffles128 300 0xa544a13c8cc22c2 0xee12d0599e919cec gcc -O2 -fsanitize=undefined -fsanitize-undefined-trap-on-error
+64 k_aes_ni 300 0xc1801b83178303f7 0xe836dd64c4aa348d gcc -O2 -march=x86-64-v3 -madx -maes -mpclmul -mcx16
+64 k_carry_u32 100 0x44b9f444e7db5bcb 0x68f3625f077ca8c5 clang -O2 -fsanitize=undefined -fsanitize-trap=undefined
+64 k_random_i562 24 0xa3d95a675e2dd105 0xdf4ba6cbeee46961 gcc -Oz
+64 k_fused 9 0xca5b8a2b1a5d19cc 0x3b0e8eed793f4fe8 gcc -mx32 -O3 -march=x86-64-v3
+64 k_widths 64 0x4bc6405501040ee2 0x749fa0152822c606 clang -O2 -march=btver2 -mno-sse4a
+64 k_loops_f32 9 0x8d6e8207e85a56b9 0x8317e25da4cf207f clang -O2 -march=silvermont
+64 k_conversions 300 0x5d53d2394f3190fa 0x893140d0c2254306 gcc -O3 -march=icelake-server -mprefer-vector-width=512
+64 k_avx512 9 0x4c97f81d766cb455 0x13a12fd1b28f6498 clang -O0 -march=x86-64-v4
+64 k_i64_reduce 300 0xcf7804552943e1e3 0xb9e6cb5e18bc84c5 gcc -O3 -march=x86-64-v4
+64 k_i16_choose 300 0xd57e6831ddbfe3cf 0xcb6edf95085a9689 gcc -mx32 -O3 -march=x86-64-v3
+64 k_compare_i16 24 0x17874e50b728b0a3 0xbd1699dd94e35cff clang -Os
+64 k_i32_map 300 0x875064643887e2bf 0xb0bf783e24f127ec gcc -O3 -march=cascadelake -mtune=znver4 -mprefer-vector-width=512
+64 k_rust_iterators 100 0x2f758532650b7f84 0x97e4cdf9cb7e1179 rustc -Copt-level=3 -Ctarget-cpu=icelake-server
+64 k_i32_choose 100 0x7a12ce2d414010b8 0x7e34459bec354c51 clang -O3 -mavx -mno-avx2
+64 k_function_pointers 100 0x12a421daaca564d2 0xb355d604de5acddc gcc -O3 -msse4.1
+64 k_crc 100 0xe56ce0056f316047 0xc4a7911966911e clang -mx32 -O3 -march=x86-64-v4
+64 k_sha512 64 0x1a67eebd72bbd3b 0x6ba0a60c52357466 gcc -O3 -funroll-all-loops -fno-tree-vectorize
+64 k_aes_ni 300 0xc1801b83178303f7 0xe836dd64c4aa348d gcc -O2 -maes -mpclmul -msse4.2 -mpopcnt
+64 k_loops_f32 100 0x8320f32bab2d07a 0xaa8e5c917b78aec8 clang -O3 -march=x86-64-v4 -mprefer-vector-width=512
+64 k_linear_f32 64 0x2136482e6e7a2318 0xd88cadb86558e816 clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_fused 9 0xca5b8a2b1a5d19cc 0x3b0e8eed793f4fe8 clang -O2 -march=x86-64-v3 -mno-bmi2
+64 k_soft_float 9 0x15163cbffb210319 0x21fc3709dea70abb gcc -O0
+64 k_chacha 300 0x100b21f5f8e9aff3 0xd5b28960d9b824c9 clang -mx32 -O3 -march=x86-64-v4
+64 k_random_i117 300 0xa726f20d57032345 0xed61f70a37250902 clang -mx32 -O3 -march=x86-64-v4
+64 k_extended 100 0x9d3dbbf2e01ea91a 0xe58564b49d64d96 gcc -Oz
+64 k_encodings 100 0xda9a066b73143cc2 0x5ffd48344767a1ec gcc -O3 -march=x86-64-v3
+64 k_simulation_f64 24 0x4a3cc6e17c63139d 0x680b8e53dff8403c clang -O3 -march=x86-64-v3 -ffast-math -mrecip=none
+64 k_roots 300 0x5b85e5822b663535 0xb8b44b6b593659b9 gcc -O0 -march=x86-64-v4
+64 k_i8_reduce 9 0x763949f4f0d1683f 0x634c2c4ab651a411 clang -O3 -march=x86-64-v2
+64 k_loops_f32 9 0x8d6e8207e85a56b9 0x8317e25da4cf207f clang -O3 -march=x86-64-v4 -mprefer-vector-width=512
+64 k_bmi64 100 0xf8a3707e44fdf0d9 0x70863d4bcac87a2b gcc -O2 -march=x86-64-v3
+64 k_u8_choose 100 0xa3558b8c7130da7d 0x617574030b15446f clang -O2 -march=k8 -mno-3dnow
+64 k_mmx 100 0x4b3140c40571eee6 0x1bc6e6b5187f2b2d gcc -O3 -mavx -mno-avx2
+64 k_random_i778 24 0x441b074166d914f6 0x35901e3334e26ba2 gcc -Oz
+64 k_rotate32 100 0x9461dec0a5cf5ac5 0x5a897d9b98eae5fa gcc -mx32 -O0
+64 k_u16_choose 100 0x5f1e43504f0158df 0x812c7602bd5e7edc clang -O3 -march=x86-64-v4 -mprefer-vector-width=512
+64 k_i8_map 100 0x4ab9749df3f076d7 0x351b9cf0028990d3 gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_random_f309 64 0x396263586a0d7bdd 0x91e0ad6ed9f26067 clang -O3 -march=icelake-server
+64 k_bmi 9 0x5c2d7c8d927bffb2 0xa746b6656bc70434 gcc -O2 -mbmi -mbmi2 -mlzcnt -mmovbe -mpopcnt
+64 k_avx2 9 0x5ff5f69619041bf 0x3f0a0c247db51a05 gcc -mx32 -maddress-mode=short -O3 -march=x86-64-v4
+64 k_bignum_divide 300 0xb365e0a5845e8881 0x93e9698cb09270a clang -mx32 -O3 -march=x86-64-v4
+64 k_conversions 300 0x5d53d2394f3190fa 0x893140d0c2254306 clang -O0 -march=x86-64-v4
+64 k_u32_reduce 64 0xa0bcc8eb6aa285ca 0xc531e156f2a85098 gcc -O3 -mavx512f -mno-avx512vl
+64 k_i64_choose 24 0xc97f886803da9537 0xa1198d3f7afc1985 gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_divide_i16 64 0x5db5394ca9bab775 0x94e983e2b9bdbfbf clang -Oz -march=x86-64-v3
+64 k_filters 64 0x781dd9b10adeacb8 0x35c8f5bfea881aa5 gcc -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_half 64 0x4a7251df03616186 0xcb6214450b4cc857 gcc -O2 -march=btver2 -mno-sse4a -mno-prfchw
+64 k_extended 100 0x9d3dbbf2e01ea91a 0xe58564b49d64d96 clang -O3 -march=x86-64-v3 -ffast-math -mrecip=none
+64 k_i32_choose 100 0x7a12ce2d414010b8 0x7e34459bec354c51 clang -mx32 -O3 -march=x86-64-v4
+64 k_simulation_f32 64 0xa8dc5379497550 0x3a3907eb66332612 gcc -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_rotate32 100 0x9461dec0a5cf5ac5 0x5a897d9b98eae5fa clang -O1
+64 k_i64_map 9 0xe5ea9c9d89b8ace6 0xa88af8a6340ef7d1 gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_carry_u8 64 0xfc8ea03c6cdb6e3f 0xa9b063a04b9987a2 clang -O2 -fsanitize=undefined -fsanitize-trap=undefined
+64 k_funnel 300 0xbea74c0802e9c060 0xb2acc78a6db0882e clang -O2
+64 k_rotate16 100 0x4bf17f1e765ce5a8 0xe54ed339f16c82d2 gcc -O2 -fcf-protection=full
+64 k_huffman 24 0xc1d8888081382a47 0x8fab85d5be9fade5 clang -O2 -march=silvermont
+64 k_u64_move 300 0xf3feed0217d16cce 0x32537e9d3b40dd01 gcc -O3 -mavx512f -mno-avx512vl
+64 k_carry_u16 9 0xe5da0f4703b11641 0x74378bf3fd3d2b1e clang -O3
+64 k_checked_u16 64 0x71179b59a0618475 0x6fb3d55f128076df clang -O0
+64 k_random_f1045 300 0x17ba18edfc3d780a 0xe16c238a39e5891c gcc -O2 -mabi=ms -U__SIZEOF_INT128__
+64 k_aes_ni 300 0xc1801b83178303f7 0xe836dd64c4aa348d gcc -O0 -march=icelake-server
+64 k_u16_reduce 300 0x2c1c0fb63b997a14 0x2b5b2c5987bc129 gcc -O3 -mavx512f -mno-avx512vl
+64 k_random_f644 9 0xf01034377499c90b 0xc97f85cf27cec8c6 clang -O3 -march=icelake-server
+64 k_rotate64 9 0xc74cc3ddbefa2810 0x1ece2248008ac984 gcc -O0 -march=icelake-server
+64 k_rounding_f32 9 0x323323553a448c0c 0xf94219292e381725 gcc -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_crc 100 0xe56ce0056f316047 0xc4a7911966911e gcc -O2 -mavx2 -fzero-call-used-regs=used
+64 k_shuffles_wide 300 0xcefc506284898faa 0x3aa327e0845c6a67 clang -O2 -march=btver2 -mno-sse4a
+64 k_u64_choose 100 0x956d27cccc6ad2f5 0xf6fe34db3288727a gcc -O3 -march=x86-64-v3
+64 k_loops_f64 300 0x945112a2ea3fa923 0x958994f459e31646 gcc -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_elementary_f64 9 0x11389b9345a99ce8 0x979efff02e22338c gcc -O3 -mfpmath=both -msse3
+64 k_dense_switch 100 0x755106b8a072b380 0xb6dc952124041b0f gcc -O0 -march=icelake-server
+64 k_matrix_blocks 9 0xafdf1de9a3f051f1 0xdc6932dfb807b122 gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_i16_reduce 9 0x8ddcca88a148ae35 0x7734ad31a2661590 clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_elementary_f32 64 0xb2ef4c8cef0a2df5 0x5bb8ce72c139d36f clang -O3 -march=x86-64-v3 -ffast-math -mrecip=none
+64 k_bit_loops 100 0x76048afe9d6e98fe 0xd6675deea9694523 clang -O3 -march=x86-64-v4 -mprefer-vector-width=512
+64 k_i8_choose 64 0x6d2f11e94f2077fa 0x85fb45067a7fb003 clang -O3 -march=x86-64-v4 -mprefer-vector-width=512
+64 k_atomic_u16 64 0x65849c4ccda43efe 0x692d3f24fe6c4d3d gcc -mx32 -O2
+64 k_huffman 24 0xc1d8888081382a47 0x8fab85d5be9fade5 gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_random_f16 24 0xd7c5330220d757cc 0x882bb6b907c28fb4 gcc -O2 -mindirect-branch=thunk -mfunction-return=thunk
+64 k_random_i781 24 0x86c993b0c29d6e0f 0xae8a59d5fc4a514f gcc -Oz
+64 k_random_f648 64 0x3da80baa61e4b20 0xfa23ea104b4de976 clang -O3 -march=icelake-server
+64 k_sse2 64 0x6829baace305a433 0xa6cddcb96d91ad4 gcc -O2 -march=k8 -mno-3dnow
+64 k_guarded 64 0x4123124bac676fbc 0xd8af99c9494e91f gcc -mx32 -maddress-mode=short -O2
+64 k_rotate8 100 0xcf4ac33a4b1f39c1 0xc3e1b09e7f1288a1 gcc -Og -fno-omit-frame-pointer
+64 k_i64_choose 24 0xc97f886803da9537 0xa1198d3f7afc1985 clang -mx32 -O3 -march=x86-64-v4
+64 k_random_f1181 64 0x8c1936c813fc0b28 0xb515aa5bb9eb72d0 clang -Os
+64 k_linear_f64 64 0x9464865f9362e2bf 0xf13cacac0d5087c2 gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_random_f615 64 0x2f2c14982fddf853 0x680a07b0f66bf5c1 clang -Oz -march=x86-64-v3
+64 k_sort_i32 24 0xabe1a4fdead7776e 0xb1a2d8be1a72ba79 gcc -O3 -march=x86-64-v2
+64 k_u16_reduce 300 0x2c1c0fb63b997a14 0x2b5b2c5987bc129 clang -O2 -march=silvermont
+64 k_keccak 100 0xb262f4c870ce64b4 0x8668f6ebe4e522d7 clang -O2 -march=btver2 -mno-sse4a
+64 k_fused 9 0xca5b8a2b1a5d19cc 0x3b0e8eed793f4fe8 gcc -O0 -march=icelake-server
+64 k_loops_f32 100 0x8320f32bab2d07a 0xaa8e5c917b78aec8 gcc -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_linear_f64 64 0x9464865f9362e2bf 0xf13cacac0d5087c2 clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_linear_f32 64 0x2136482e6e7a2318 0xd88cadb86558e816 gcc -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_sse2 64 0x6829baace305a433 0xa6cddcb96d91ad4 clang -O3 -march=x86-64-v3
+64 k_sha1 24 0xf0170babdce0a0c7 0x513739105e375cd2 clang -O2 -mno-red-zone -mstackrealign -fno-omit-frame-pointer
+64 k_compare_u8 24 0x1f61f9ee82ad1575 0x303da5f1d36978c9 clang -O2 -ftrapv
+64 k_lz 300 0x784969821f99ace8 0x31e4ded06f3b6174 gcc -O2 -minline-all-stringops -mstringop-strategy=rep_byte
+64 k_bit_loops 100 0x76048afe9d6e98fe 0xd6675deea9694523 clang -O3 -march=icelake-server
+64 k_atomic_u64 9 0xfbfe7a1934a0f34a 0xca234a483794dd25 clang -O2 -fPIC
+64 k_u8_choose 100 0xa3558b8c7130da7d 0x617574030b15446f gcc -O3 -march=x86-64-v4
+64 k_random_i212 300 0xb2bfa452be81f0f6 0x22d47a021c74c1d7 gcc -O2
+64 k_mixed_loops 100 0xd637f65ae778e6eb 0x5666e6d9d9c572ee clang -mx32 -O3 -march=x86-64-v4
+64 k_signal_f64 24 0xd4162b9511bfba4c 0x732259b1eb807c09 clang -O3 -march=x86-64-v4 -mprefer-vector-width=512
+64 k_float_calls 100 0x5d924da1416e5f97 0xa8d702b6e0135eee gcc -O2 -mfpmath=387
+64 k_u32_choose 9 0xefb07bb6d79f2cb4 0xd7c076ab629216f6 gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_divide_i16 64 0x5db5394ca9bab775 0x94e983e2b9bdbfbf gcc -O2 -ftrapv
+64 k_widths 64 0x4bc6405501040ee2 0x749fa0152822c606 clang -O3 -march=x86-64-v2
+64 k_random_f791 9 0x85f744744fe408c1 0xf52574adf161bdb8 gcc -Oz
+64 k_shuffles_wide 300 0xcefc506284898faa 0x3aa327e0845c6a67 clang -O0 -march=x86-64-v4
+64 k_loops_f32 9 0x8d6e8207e85a56b9 0x8317e25da4cf207f gcc -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_random_i847 100 0xe81df22b0d4dbc74 0x17e89bf2ce8374fa gcc -O3 -march=icelake-server -mprefer-vector-width=512
+64 k_widths 64 0x4bc6405501040ee2 0x749fa0152822c606 clang -O3 -march=x86-64-v4 -mprefer-vector-width=512
+64 k_random_f311 100 0x94a5a057487cd730 0x7993899f2e04b82d clang -O0
+64 k_rust_checked 300 0x4fe88236b7020bc2 0x1876f9a250f06a9f rustc -Copt-level=s
+64 k_specials_f32 24 0xc81ceddc130aa989 0xfec202caade122cd gcc -Os -march=x86-64-v3
+64 k_random_f819 300 0xaa3631439038e870 0x8147a60674ef639f gcc -O2 -fzero-call-used-regs=all
+64 k_aes_ni 300 0xc1801b83178303f7 0xe836dd64c4aa348d clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_u64_reduce 100 0x9a897c86632a43ee 0x4f6cedcfdfa35b2b clang -mx32 -O3 -march=x86-64-v4
+64 k_atomic_u8 300 0xa60a70114017a019 0x9f76b8d1b3369b25 clang -O2 -march=silvermont
+64 k_i8_reduce 64 0x675c1af5aa64deee 0xdda105cf1e1e29d1 gcc -O3 -march=cascadelake -mtune=znver4 -mprefer-vector-width=512
+64 k_vector_floats 24 0xbf3a6077ae95959c 0xd9f9658fef70168a clang -O2 -march=silvermont
+64 k_graph 100 0x589044346b0ee654 0x4914e2097930c37 gcc -Oz
+64 k_simulation_f32 64 0xa8dc5379497550 0x3a3907eb66332612 clang -O3 -march=x86-64-v2
+64 k_u16_choose 100 0x5f1e43504f0158df 0x812c7602bd5e7edc gcc -O3 -march=cascadelake -mtune=znver4 -mprefer-vector-width=512
+64 k_u8_choose 100 0xa3558b8c7130da7d 0x617574030b15446f clang -mx32 -O3 -march=x86-64-v4
+64 k_u64_choose 100 0x956d27cccc6ad2f5 0xf6fe34db3288727a clang -O3 -march=x86-64-v4 -mprefer-vector-width=512
+64 k_random_i339 9 0x3f3262cf3edf473e 0x7376a94446c996cd gcc -O2 -march=x86-64-v3
+64 k_colors 9 0x7d23451a9741152 0x3ccf32a15e64a68b clang -O3 -funroll-loops -fno-vectorize -fno-slp-vectorize
+64 k_atomic_u128 64 0x9265d939c33dc090 0xa5f170e65165d75d gcc -O2 -mcx16 -mno-red-zone
+64 k_random_i1093 9 0x9807f069fc7833d7 0xddbc5a027da0dffe gcc -O2 -mlong-double-64
+64 k_rotate64 9 0xc74cc3ddbefa2810 0x1ece2248008ac984 clang -O2 -mcmodel=large
+64 k_small_ciphers 300 0xa25f0e7df27f8bca 0x4e7833c256b7e333 gcc -O2 -march=x86-64-v3
+64 k_dynamic_stack 100 0x9100e7ceb6ecaac0 0xfa598810d8ba168d gcc -O2 -march=k8 -mno-3dnow
+64 k_colors 9 0x7d23451a9741152 0x3ccf32a15e64a68b gcc -O2 -mavx2 -fzero-call-used-regs=used
+64 k_linear_f64 64 0x9464865f9362e2bf 0xf13cacac0d5087c2 clang -O2 -march=btver2 -mno-sse4a
+64 k_random_i68 64 0xbcb90d98add60564 0x524e2cd0024c0293 gcc -O1
+64 k_filters 64 0x781dd9b10adeacb8 0x35c8f5bfea881aa5 gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_specials_f64 100 0x2554ec69f73b6dc6 0x76fb67203bc11969 gcc -O3 -march=x86-64-v3 -ffast-math -mno-recip
+64 k_miller_rabin 100 0x45481a70ccf512f6 0x9265bb4dfcc5631f gcc -Oz
+64 k_random_i179 24 0xca8f1116614f2640 0x5d06bdd5ee30d2aa clang -O3 -mavx -mno-avx2
+64 k_widths 64 0x4bc6405501040ee2 0x749fa0152822c606 clang -O3 -march=icelake-server
+64 k_u8_map 300 0x49a606d02ea8f60d 0xac90e1cad6849a0f clang -O3 -march=x86-64-v4
+64 k_life 300 0x81465ed576c64544 0xd3095f504674c88c gcc -mx32 -maddress-mode=short -O3 -march=x86-64-v4
+64 k_avx2 9 0x5ff5f69619041bf 0x3f0a0c247db51a05 gcc -O0 -march=x86-64-v3
+64 k_rust_dynamic 24 0xdb6ab27c04f32d75 0x419a9269d01b992b rustc -Copt-level=2
+64 k_rounding_f64 100 0xcbbcc31b9161a0bb 0xb8b9b3483bfd393b clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_curve_field 64 0x30391ad887c5818d 0xf2e52964a7730d61 gcc -O3 -march=x86-64-v3
+64 k_blake 64 0x95d9392a4e3f57de 0x6e3a529bafd26111 clang -O2 -mretpoline
+64 k_elementary_f64 9 0x11389b9345a99ce8 0x979efff02e22338c clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_keccak 100 0xb262f4c870ce64b4 0x8668f6ebe4e522d7 gcc -O2 -mgeneral-regs-only -DNO_FLOAT
+64 k_sse2 64 0x6829baace305a433 0xa6cddcb96d91ad4 gcc -O0 -march=icelake-server
+64 k_signal_f32 300 0xc9836d9dc42a12ed 0x49afea06b53c57d4 clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_conversions 300 0x5d53d2394f3190fa 0x893140d0c2254306 gcc -O2 -mfpmath=387
+64 k_u32_choose 64 0xb622306e40091b7 0xbdbd32f8a5c8ab97 clang -O3 -mavx512f
+64 k_gcd 64 0x7b579bcbe0d17f82 0x4fad37a961264177 gcc -O0 -march=icelake-server
+64 k_bit_loops 100 0x76048afe9d6e98fe 0xd6675deea9694523 clang -O2 -march=silvermont
+64 k_narrow 100 0x80efd34413f6898c 0x581354647ccc3676 gcc -O2 -fno-omit-frame-pointer -mstackrealign -maccumulate-outgoing-args
+64 k_fast_hashes 300 0x729b3bbbd7a0e6c6 0x8c0414278a7e3668 clang -Oz -march=x86-64-v3
+64 k_random_i1022 64 0x2be8fade8c4f69b9 0xb328cf946522bdb7 clang -O2 -march=k8 -mno-3dnow
+64 k_random_f87 300 0xde12439c3ff98a 0x5b19ecc89e4997cc gcc -O2 -mfpmath=387
+64 k_mmx 100 0x4b3140c40571eee6 0x1bc6e6b5187f2b2d clang -O0 -march=x86-64-v4
+64 k_loops_f64 300 0x945112a2ea3fa923 0x958994f459e31646 clang -O3 -mavx512f
+64 k_random_i508 100 0x4ac4c38db60c44e5 0xba30c84ef55da5b3 clang -O2 -mgeneral-regs-only -DNO_FLOAT
+64 k_string_scans 100 0x480789186399280b 0xdc90dcef765c9077 clang -O2 -march=x86-64-v3 -mno-bmi2
+64 k_random_i336 9 0x18c9bd33961136d8 0xb9452922c55f7d63 gcc -O3 -march=x86-64-v4
+64 k_i16_choose 300 0xd57e6831ddbfe3cf 0xcb6edf95085a9689 clang -O2 -march=silvermont
+64 k_signal_f32 300 0xc9836d9dc42a12ed 0x49afea06b53c57d4 clang -O3 -march=x86-64-v3 -ffast-math -mrecip=none
+64 k_random_f565 300 0x51698ab54bf40d6f 0x39eb2eceefe6df16 gcc -Oz
+64 k_shuffles128 300 0xa544a13c8cc22c2 0xee12d0599e919cec clang -O2 -march=btver2 -mno-sse4a
+64 k_random_f309 24 0xfd41b6acace63559 0xb71da4c8fd690ba0 clang -O2 -mspeculative-load-hardening
+64 k_avx512 9 0x4c97f81d766cb455 0x13a12fd1b28f6498 clang -O3 -march=cascadelake -mcx16
+64 k_sse4 64 0x983ea556ef1d4f2 0x5ff46a97bdd22cc clang -O0 -march=x86-64-v4
+64 k_half 64 0x4a7251df03616186 0xcb6214450b4cc857 clang -O0 -march=x86-64-v4
+64 k_avx2 9 0x5ff5f69619041bf 0x3f0a0c247db51a05 clang -O3 -march=x86-64-v4
+64 k_random_f897 24 0x867cf0a6f64d4fcc 0x1e88c24a919aeb8d clang -O3 -march=cascadelake -mcx16
+64 k_decimal 9 0x2f30b7da61364922 0x19e51636008c73de gcc -O2 -fPIC
+64 k_rust_sort 9 0x743e2ddf91d36fef 0xabaf164101265964 rustc -Copt-level=3 -Ctarget-cpu=x86-64-v3
+64 k_aes_soft 64 0xf5e85c0a7fa5127c 0x76a1f3c3848b47bd gcc -O3 -march=x86-64-v2
+64 k_i32_move 100 0x2aebbbe8a01a8710 0x50dd69ea552bbdb gcc -O3 -mavx2 -mfma -mtune=haswell
+64 k_i32_reduce 100 0x36b08436dda11de2 0xc22cc21bd1119c18 gcc -O3 -march=x86-64-v4
+64 k_i16_move 300 0x2b8f98435844f9d9 0xf1640c1ee6c70982 clang -O3 -march=x86-64-v4 -mprefer-vector-width=512
+64 k_compare_i8 300 0xe32138689a211de3 0xf76a37f192da6bf9 gcc -O2 -minline-all-stringops -mstringop-strategy=rep_4byte
+64 k_random_i602 300 0xf2e4184288ff8d3 0xef89b62d6804f1c4 clang -Oz -march=x86-64-v3
+64 k_calculator 300 0x55bc3fe27a17568c 0x293d4d750ce6229f gcc -O0 -march=icelake-server
+64 k_keccak 100 0xb262f4c870ce64b4 0x8668f6ebe4e522d7 clang -mx32 -O3 -march=x86-64-v4
+64 k_random_i874 24 0x204d1e4cf221c96b 0x6c4c98d7f7ea881c gcc -O2 -fno-if-conversion -fno-if-conversion2 -fno-jump-tables
+64 k_i32_map 300 0x875064643887e2bf 0xb0bf783e24f127ec gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_calling_conventions 24 0x19c1e80e8b04533a 0x8f393da731ae03a7 gcc -Oz
+64 k_loops_f64 64 0xeb4f5242123dbcea 0x6bd987d8598ffd7 gcc -O3 -march=x86-64-v2
+64 k_bmi64 100 0xf8a3707e44fdf0d9 0x70863d4bcac87a2b gcc -O0 -march=icelake-server
+64 k_shuffles_wide 300 0xcefc506284898faa 0x3aa327e0845c6a67 gcc -O3 -mavx512f -mno-avx512vl
+64 k_json 300 0xb83e0ac746f32c95 0x2430065d3ab00a02 gcc -O2 -minline-all-stringops -mstringop-strategy=unrolled_loop
+64 k_simulation_f64 24 0xd4a974afb7fb0f8a 0xe4cdd1d05377ecb5 gcc -O2 -mfpmath=387
+64 k_loops_f32 100 0x8320f32bab2d07a 0xaa8e5c917b78aec8 clang -O3 -march=x86-64-v3 -ffast-math -mrecip=none
+64 k_queens 9 0x3f96bbcc1f9d55dd 0x54197abff18c0292 gcc -mx32 -maddress-mode=short -O3 -march=x86-64-v4
+64 k_widths 9 0x733dbe56490843c9 0x9ec0c9e6c833676e clang -O2 -march=btver2 -mno-sse4a
+64 k_u64_choose 100 0x956d27cccc6ad2f5 0xf6fe34db3288727a clang -mx32 -O3 -march=x86-64-v4
+64 k_random_f898 24 0xb637aaefaa43aa2b 0xe49d5e21b6e4d85b clang -O3 -march=cascadelake -mcx16
+64 k_folding 24 0x4e5a4afcd98e21d 0x8d3896e3638b5cb2 clang -O2 -march=btver2 -mno-sse4a
+64 k_mmx 100 0x4b3140c40571eee6 0x1bc6e6b5187f2b2d gcc -O0
+64 k_extended_specials 9 0x5cd2920c67dc0f8d 0x1f8c5c35ddf4938c gcc -O2 -minline-all-stringops -mstringop-strategy=rep_8byte
+64 k_avx512 9 0x4c97f81d766cb455 0x13a12fd1b28f6498 gcc -O3 -march=cascadelake -mtune=znver4 -mprefer-vector-width=512
+64 k_elementary_f64 9 0x11389b9345a99ce8 0x979efff02e22338c clang -O3 -march=x86-64-v3 -ffast-math -mrecip=none
+64 k_u8_reduce 100 0x37c053020783fa33 0xca846345bd0fcea1 gcc -mx32 -maddress-mode=short -O3 -march=x86-64-v4
+64 k_u64_map 100 0xce4fca18ca52081b 0x6ff649421cdde408 clang -O3 -mavx512f
+64 k_random_i1079 24 0x4ce6106918c2ca30 0x5cec91ecb0b7e506 clang -O2 -fcf-protection=full
+64 k_encodings 100 0xda9a066b73143cc2 0x5ffd48344767a1ec gcc -mx32 -maddress-mode=short -O3 -march=x86-64-v4
+64 k_carry_intrinsics 100 0x75759b1042b33d90 0x4fbb9ce0ff63c010 clang -Oz -march=x86-64-v3
+64 k_funnel 300 0xbea74c0802e9c060 0xb2acc78a6db0882e gcc -O3 -funroll-all-loops -fno-tree-vectorize
+64 k_avx512 9 0x4c97f81d766cb455 0x13a12fd1b28f6498 gcc -O0 -march=icelake-server
+64 k_bit_loops 100 0x76048afe9d6e98fe 0xd6675deea9694523 clang -O2 -march=btver2 -mno-sse4a
+64 k_u64_reduce 100 0x9a897c86632a43ee 0x4f6cedcfdfa35b2b clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_vector_floats 24 0xbf3a6077ae95959c 0xd9f9658fef70168a clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_i8_choose 64 0x6d2f11e94f2077fa 0x85fb45067a7fb003 gcc -O3 -mavx -mno-avx2
+64 k_random_i124 100 0x7c06846bb8eca35d 0xd05f1510ea12d900 clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_matrix_blocks 9 0xafdf1de9a3f051f1 0xdc6932dfb807b122 clang -mx32 -O3 -march=x86-64-v4
+64 k_mixed_loops 100 0xd637f65ae778e6eb 0x5666e6d9d9c572ee clang -O2 -march=silvermont
+64 k_i8_map 100 0x4ab9749df3f076d7 0x351b9cf0028990d3 clang -O3 -march=x86-64-v4 -mprefer-vector-width=512
+64 k_sse4 64 0x983ea556ef1d4f2 0x5ff46a97bdd22cc gcc -O3 -march=cascadelake -mtune=znver4 -mprefer-vector-width=512
+64 k_folding 24 0x4e5a4afcd98e21d 0x8d3896e3638b5cb2 gcc -O2 -maes -mpclmul -msse4.2 -mpopcnt
+64 k_random_f728 64 0x22b9cf266de87c53 0x322ce71dd628786d gcc -O2 -march=x86-64-v3
+64 k_simulation_f64 24 0xd4a974afb7fb0f8a 0xe4cdd1d05377ecb5 gcc -O3 -mfpmath=both -msse3
+64 k_vector_floats 24 0xbf3a6077ae95959c 0xd9f9658fef70168a gcc -O3 -march=x86-64-v3 -ffast-math -mno-recip
+64 k_i8_move 100 0x6a00e3aa352c34c7 0x4243b1920d702aa5 gcc -O3 -march=cascadelake -mtune=znver4 -mprefer-vector-width=512
+64 k_divide_i8 64 0x6c1bf771aeae5ec0 0x6fc5ff308d60c71c clang -O3 -march=x86-64-v4
+64 k_bmi 9 0x5c2d7c8d927bffb2 0xa746b6656bc70434 gcc -O0 -march=x86-64-v3
+64 k_fused 9 0xca5b8a2b1a5d19cc 0x3b0e8eed793f4fe8 clang -O0 -march=x86-64-v4
+64 k_random_i464 100 0x5ebb6c7ce14885c5 0x77ace0d6192c9ff9 clang -O2 -fPIC
+64 k_i32_choose 64 0xff78604696af7b9a 0xa52d9aba025eab3a gcc -O2 -march=x86-64-v2
+64 k_rust_match 100 0xc9ca17914d017901 0x13f32884e2a6ece0 rustc -Copt-level=0
+64 k_random_i330 9 0xcf1cc635447f2e59 0xb3162322c601a020 gcc -O2 -march=x86-64-v3
+64 k_rounding_f64 100 0xcbbcc31b9161a0bb 0xb8b9b3483bfd393b gcc -Os -march=x86-64-v3
+64 k_guarded 64 0x4123124bac676fbc 0xd8af99c9494e91f clang -O3 -mavx512f
+64 k_sse2 64 0x6829baace305a433 0xa6cddcb96d91ad4 clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_fast_hashes 300 0x729b3bbbd7a0e6c6 0x8c0414278a7e3668 clang -O3 -march=x86-64-v4
+64 k_rounding_f32 9 0x323323553a448c0c 0xf94219292e381725 clang -O3 -march=x86-64-v3 -ffast-math -mrecip=none
+64 k_u32_reduce 9 0xce490effb3a23908 0x6e72a4a9e42b5967 clang -O2 -march=btver2 -mno-sse4a
+64 k_u64_choose 100 0x956d27cccc6ad2f5 0xf6fe34db3288727a clang -O3 -march=x86-64-v2
+64 k_mixed_loops 100 0xd637f65ae778e6eb 0x5666e6d9d9c572ee clang -O2 -march=btver2 -mno-sse4a
+64 k_sha512 64 0x1a67eebd72bbd3b 0x6ba0a60c52357466 clang -mx32 -O3 -march=x86-64-v4
+64 k_random_f354 100 0xebf254d6e3a67b05 0xf7c61dd5c8f405fd gcc -O3 -march=x86-64-v3 -ffast-math -mno-recip
+64 k_shuffles128 300 0xa544a13c8cc22c2 0xee12d0599e919cec clang -O2 -march=silvermont
+64 k_sse2 64 0x6829baace305a433 0xa6cddcb96d91ad4 clang -O0
+64 k_widths 9 0x733dbe56490843c9 0x9ec0c9e6c833676e clang -O3 -march=x86-64-v2
+64 k_random_i670 300 0x7f6a2181d61d480a 0xa9a14a0644791d14 clang -O2 -march=x86-64-v3 -mno-bmi2
+64 k_u8_choose 100 0xa3558b8c7130da7d 0x617574030b15446f clang -O2 -march=btver2 -mno-sse4a
+64 k_blake 64 0x95d9392a4e3f57de 0x6e3a529bafd26111 gcc -O3 -march=x86-64-v2
+64 k_compare_i8 300 0xe32138689a211de3 0xf76a37f192da6bf9 clang -O2 -fsanitize=undefined -fsanitize-trap=undefined
+64 k_random_i475 24 0xd768784c8d17e14b 0xe1e6f599bd02fbef gcc -O2 -mindirect-branch=thunk -mfunction-return=thunk
+64 k_montgomery 9 0x6963d3f5ba8deae6 0xb163d3130e5f4cb3 gcc -O2 -march=bonnell
+64 k_random_i599 100 0x2555727067656b41 0x43abf9e63e068be3 gcc -Oz
+64 k_random_i598 9 0x8109f9f238733359 0x3b472ab4c9786813 gcc -Oz
+64 k_string_scans 100 0x480789186399280b 0xdc90dcef765c9077 gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_avx512_later 300 0x8a321ec608c697ad 0xace1ff1365c77bc9 gcc -O0 -march=icelake-server
+64 k_random_i904 9 0x32d57402043ed220 0x7842d2e35dd89e44 clang -Oz
+64 k_compare_i32 100 0x44a8f04439edd489 0xc8c121a4ecbde724 gcc -O0 -march=icelake-server
+64 k_filters 64 0x781dd9b10adeacb8 0x35c8f5bfea881aa5 clang -O3 -march=icelake-server
+64 k_loops_f64 300 0x945112a2ea3fa923 0x958994f459e31646 gcc -O3 -march=x86-64-v3 -ffast-math -mno-recip
+64 k_random_i1151 100 0x1383a6ffa061dc0e 0x91eb07cf4bc7b5b5 clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_rust_floats 300 0x79ae9527f2a00793 0x741d5289598e6989 rustc -Copt-level=2 -Coverflow-checks=on -Cdebug-assertions=on
+64 k_widths 9 0x733dbe56490843c9 0x9ec0c9e6c833676e clang -O3 -march=icelake-server
+64 k_i8_choose 64 0x6d2f11e94f2077fa 0x85fb45067a7fb003 gcc -O3 -march=icelake-server -mprefer-vector-width=512
+64 k_random_i410 9 0x55e34ee730d980c9 0x330cd67912b0fe24 gcc -O2 -maes -mpclmul -msse4.2 -mpopcnt
+64 k_u8_choose 100 0xa3558b8c7130da7d 0x617574030b15446f gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_elementary_f32 64 0xb2ef4c8cef0a2df5 0x5bb8ce72c139d36f clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_widths 64 0x4bc6405501040ee2 0x749fa0152822c606 gcc -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_mixed_loops 100 0xd637f65ae778e6eb 0x5666e6d9d9c572ee gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_encodings 300 0xbfe5fdf32b92a431 0x173cc8b2d580c5c9 clang -O3 -mavx512f
+64 k_random_i772 9 0xb91fa449a2ac79d2 0x94e5c4530d7c2037 gcc -Oz
+64 k_sort_i8 300 0x7b6edd535cfa97cf 0xfcbab6e005566151 gcc -O3 -march=x86-64-v2
+64 k_extended 100 0x9d3dbbf2e01ea91a 0xe58564b49d64d96 clang -O2 -fsanitize=undefined -fsanitize-trap=undefined
+64 k_i32_move 100 0x2aebbbe8a01a8710 0x50dd69ea552bbdb gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_specials_f64 24 0xa4a606a5419e456b 0xcb2b7b6b5c1e948f gcc -Oz
+64 k_sort_heap 300 0xa4bad73a32f51ebd 0x83d3a862d9dba004 clang -mx32 -O3 -march=x86-64-v4
+64 k_random_f299 300 0xa1ba11ad2c51f36e 0x4eb5e54e34467e75 clang -O3 -march=icelake-server
+64 k_random_f744 9 0x771aa9faf46a256b 0x978817ce9b1f0575 gcc -O2 -mfpmath=387
+64 k_loops_f64 300 0x945112a2ea3fa923 0x958994f459e31646 clang -mx32 -O3 -march=x86-64-v4
+64 k_function_pointers 100 0x12a421daaca564d2 0xb355d604de5acddc gcc -O3 -mavx2 -mfma -mtune=haswell
+64 k_random_f682 9 0x6157765c5a90479a 0xfaa966be5d430e70 clang -Oz
+64 k_divide_i16 64 0x5db5394ca9bab775 0x94e983e2b9bdbfbf clang -O2 -march=btver2 -mno-sse4a
+64 k_calendar 64 0x3eb5e745ac2173ea 0x7bbdf4c35f283d0a gcc -Oz
+64 k_life 300 0x81465ed576c64544 0xd3095f504674c88c gcc -O3 -mavx2 -mfma -mtune=haswell
+64 k_crc 100 0xe56ce0056f316047 0xc4a7911966911e clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_random_f967 100 0x3a7a37fbd0c95e5c 0x9046441ecf086639 gcc -O0 -march=icelake-server
+64 k_linear_f32 64 0x2136482e6e7a2318 0xd88cadb86558e816 gcc -O2 -march=k8 -mno-3dnow
+64 k_matrix_blocks 9 0xafdf1de9a3f051f1 0xdc6932dfb807b122 gcc -O3 -march=x86-64-v4
+64 k_sort_i32 24 0xabe1a4fdead7776e 0xb1a2d8be1a72ba79 clang -mx32 -O3 -march=x86-64-v4
+64 k_i64_map 64 0xd19afd45418da0a 0xecf807a41c13c17b clang -mx32 -O3 -march=x86-64-v4
+64 k_signal_f32 300 0xc9836d9dc42a12ed 0x49afea06b53c57d4 gcc -O2 -mfpmath=387
+64 k_decimal 9 0x2f30b7da61364922 0x19e51636008c73de clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_sse4 64 0x983ea556ef1d4f2 0x5ff46a97bdd22cc clang -O2 -march=silvermont
+64 k_sse4 64 0x983ea556ef1d4f2 0x5ff46a97bdd22cc clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_i16_choose 300 0xd57e6831ddbfe3cf 0xcb6edf95085a9689 clang -O3 -march=icelake-server
+64 k_simulation_f64 24 0xd4a974afb7fb0f8a 0xe4cdd1d05377ecb5 clang -O3 -march=icelake-server
+64 k_random_f833 9 0xec1cbc3e796e3d2c 0x2ebd27027827c4a1 gcc -O2 -fsanitize=undefined -fsanitize-undefined-trap-on-error
+64 k_random_i373 300 0xc5e3d6113796405f 0xf9db65fc9463ecd1 gcc -O2 -march=x86-64-v3 -madx -maes -mpclmul -mcx16
+64 k_divide_u8 100 0x5ea0ea1972445ef2 0x44ae814abc452476 gcc -Oz
+64 k_bit_permutations 300 0xa0947ec4ad066e8c 0x6827df9bf41692d9 gcc -O0 -march=icelake-server
+64 k_sort_i64 9 0x670267876f3ce48 0xef5c294c79e58df4 clang -O2 -march=silvermont
+64 k_random_i317 64 0x6ffa6488efcaa9e9 0x941edb9322515935 gcc -O2 -march=k8 -mno-3dnow
+64 k_guarded 64 0x4123124bac676fbc 0xd8af99c9494e91f gcc -O3 -march=x86-64-v2
+64 k_random_i617 100 0xf129bd8bb994ca62 0x685f4a76954c0ce7 gcc -O3 -march=x86-64-v4
+64 k_shuffles_wide 300 0xcefc506284898faa 0x3aa327e0845c6a67 gcc -O3 -march=x86-64-v2
+64 k_elementary_f32 64 0xb2ef4c8cef0a2df5 0x5bb8ce72c139d36f gcc -O3 -mfpmath=both -msse3
+64 k_random_i1132 300 0x4ef5b39ae9179fc0 0xe1ef7f681ba04127 clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_matrix_blocks 9 0xafdf1de9a3f051f1 0xdc6932dfb807b122 gcc -O3 -mavx512f -mno-avx512vl
+64 k_rust_sort 300 0xa1c33a707aa96208 0x9111749f27798c7d rustc -Copt-level=3 -Ctarget-cpu=x86-64-v3
+64 k_random_i85 9 0x24721097acf4d1ff 0xcb644c31e5c4dadc clang -mx32 -O3 -march=x86-64-v4
+64 k_string_search 64 0x6fe4c10c65070c15 0x886e6ffd4c3e3ddb clang -O3 -march=icelake-server
+64 k_random_i637 9 0xd544db7745d26f39 0x2e3cea14c4d103d2 clang -Oz -march=x86-64-v3
+64 k_i16_move 300 0x2b8f98435844f9d9 0xf1640c1ee6c70982 gcc -O3 -march=x86-64-v3
+64 k_u16_map 100 0x2b8799090e9387a4 0xe0c7f86063bdca12 gcc -O3 -march=cascadelake -mtune=znver4 -mprefer-vector-width=512
+64 k_chacha 300 0x100b21f5f8e9aff3 0xd5b28960d9b824c9 clang -O3 -mavx512f
+64 k_random_f449 9 0xd7369241d68a7a2f 0x22eb095cf006bc8a clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_random_f686 300 0x37915fbdc6335b47 0xd61ce4099161b77f clang -Oz
+64 k_random_f833 9 0xec1cbc3e796e3d2c 0x2ebd27027827c4a1 clang -O2 -mcmodel=large
+64 k_random_i549 100 0x1ce9b88f9fddf8d9 0x5e48d06540b9ae70 clang -O2 -march=silvermont
+64 k_random_f184 9 0xd6a9b7f99c5937af 0xc89124e9fce80bbb clang -O3 -mavx -mno-avx2
+64 k_sort_u16 24 0xbb9a462f65e4bc2c 0xc3eac70e2d1ee040 gcc -O3
+64 k_i8_move 100 0x6a00e3aa352c34c7 0x4243b1920d702aa5 clang -O3 -mavx512f
+64 k_u8_move 300 0x23d76cc6c2c9cc28 0x7899f8198d638eb3 gcc -O3 -march=icelake-server -mprefer-vector-width=512
+64 k_i16_choose 300 0xd57e6831ddbfe3cf 0xcb6edf95085a9689 clang -O3 -mavx512f
+64 k_keccak 100 0xb262f4c870ce64b4 0x8668f6ebe4e522d7 clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_avx512 9 0x4c97f81d766cb455 0x13a12fd1b28f6498 clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_u16_choose 100 0x5f1e43504f0158df 0x812c7602bd5e7edc gcc -O3
+64 k_random_f384 9 0xc4ef00513aa2ffaa 0x8bdcab1c74d6f6d2 gcc -O2 -march=x86-64-v3 -madx -maes -mpclmul -mcx16
+64 k_random_f389 24 0xf01914da657e1336 0x6d0639f95cc3ff54 gcc -O2 -march=x86-64-v3 -madx -maes -mpclmul -mcx16
+64 k_divide_i16 64 0x5db5394ca9bab775 0x94e983e2b9bdbfbf clang -O3 -march=x86-64-v2
+64 k_signal_f64 24 0xd4162b9511bfba4c 0x732259b1eb807c09 clang -O3 -march=x86-64-v3 -ffast-math -mrecip=none
+64 k_conversions 300 0x5d53d2394f3190fa 0x893140d0c2254306 clang -O3 -march=x86-64-v4
+64 k_rounding_f64 100 0xcbbcc31b9161a0bb 0xb8b9b3483bfd393b gcc -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_loops_f64 64 0xeb4f5242123dbcea 0x6bd987d8598ffd7 clang -Oz
+64 k_sort_u16 24 0xbb9a462f65e4bc2c 0xc3eac70e2d1ee040 clang -mx32 -O3 -march=x86-64-v4
+64 k_simulation_f32 64 0xa8dc5379497550 0x3a3907eb66332612 clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_u16_reduce 300 0x2c1c0fb63b997a14 0x2b5b2c5987bc129 clang -mx32 -O3 -march=x86-64-v4
+64 k_fixed_point 64 0x89c80147d6f1175f 0x10ab9e4bddb7a7d6 gcc -Os -march=x86-64-v3
+64 k_random_i617 300 0xb7e427b3e6e305e2 0x1f1344af9fc668a7 clang -O3 -march=cascadelake -mcx16
+64 k_rounding_f64 100 0xcbbcc31b9161a0bb 0xb8b9b3483bfd393b gcc -O3 -march=x86-64-v3 -ffast-math -mno-recip
+64 k_i64_move 64 0x2ce4350101e823ab 0xc34d89de8d7d25d9 gcc -O3 -march=cascadelake -mtune=znver4 -mprefer-vector-width=512
+64 k_i32_reduce 100 0x36b08436dda11de2 0xc22cc21bd1119c18 clang -O3 -march=x86-64-v2
+64 k_random_f909 24 0x8cfc4b0005425353 0x3948c94e0c16f007 clang -O3 -march=cascadelake -mcx16
+64 k_random_f144 24 0x3e5ef1c41d456742 0xe8af5eefa640576a clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_sort_heap 300 0xa4bad73a32f51ebd 0x83d3a862d9dba004 gcc -O3 -march=x86-64-v2
+64 k_checked_i64 300 0xe5b1c0f45404e71d 0x1a7f87c248e23516 gcc -Oz
+64 k_mmx 100 0x4b3140c40571eee6 0x1bc6e6b5187f2b2d gcc -O0 -march=icelake-server
+64 k_u64_map 100 0xce4fca18ca52081b 0x6ff649421cdde408 gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_rounding_f32 9 0x323323553a448c0c 0xf94219292e381725 gcc -Os -march=x86-64-v3
+64 k_random_f167 100 0x48114892eae6fb69 0xfeb34dad425b1d04 gcc -O3 -mavx512f -mno-avx512vl
+64 k_u16_reduce 300 0x2c1c0fb63b997a14 0x2b5b2c5987bc129 gcc -O3 -march=icelake-server -mprefer-vector-width=512
+64 k_random_f565 300 0x8e07cc2c11323473 0xc89479d502fb5f0b gcc -O3 -march=cascadelake -mtune=znver4 -mprefer-vector-width=512
+64 k_divide_i32 64 0x8d548b1f281d7388 0x6d81125911fb4559 gcc -Oz
+64 k_sse2 64 0x6829baace305a433 0xa6cddcb96d91ad4 gcc -O2 -march=bonnell
+64 k_graph 100 0x589044346b0ee654 0x4914e2097930c37 clang -O3 -mavx512f
+64 k_random_i627 64 0xa8d26be48030236f 0x57246ffa2d760a0f clang -O3 -march=cascadelake -mcx16
+64 k_random_i559 100 0xc79c4d16300173dc 0xecda2dd50a321df1 clang -O2 -march=silvermont
+64 k_int128 300 0xb0366d9ded2b94dd 0x2476da732d375255 clang -O3 -march=x86-64-v3
+64 k_signal_f64 24 0xd4162b9511bfba4c 0x732259b1eb807c09 gcc -O2 -march=k8 -mno-3dnow
+64 k_random_f1037 100 0x4a69d63d4bfa766b 0x31611a38832457dc gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_random_f1021 300 0x200afe88dce672a5 0xbdd8288a77ae8800 clang -O3 -mavx512f
+64 k_random_f17 64 0x6adff19f4fd275 0x401c573562761a7a clang -O2 -mcmodel=large
+64 k_u64_move 300 0xf3feed0217d16cce 0x32537e9d3b40dd01 clang -O3 -mavx512f
+64 k_u8_choose 100 0xa3558b8c7130da7d 0x617574030b15446f gcc -O3 -march=x86-64-v3
+64 k_random_i1122 24 0x65dc2bb5c216752a 0xc5d477ffc5e19cdf clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_random_i265 100 0x8780da9beb53e4e8 0xf32c4135a75db96b clang -O3 -march=x86-64-v4
+64 k_dense_switch 100 0x755106b8a072b380 0xb6dc952124041b0f clang -O2 -mspeculative-load-hardening
+64 k_rounding_f32 9 0x323323553a448c0c 0xf94219292e381725 clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_sse4 64 0x983ea556ef1d4f2 0x5ff46a97bdd22cc clang -O3 -march=x86-64-v2
+64 k_signal_f64 24 0xd4162b9511bfba4c 0x732259b1eb807c09 clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_sort_u64 9 0x749b8ad995947538 0x5b17f89d9a864fd2 clang -mx32 -O3 -march=x86-64-v4
+64 k_checked_i8 300 0x26f1f04553c60eb5 0x8372e2b054f451a7 clang -O2 -march=btver2 -mno-sse4a
+64 k_random_f110 300 0xe3c1321aeb6e2fd7 0x657edcc2f2cf3698 gcc -O2 -mfpmath=387
+64 k_random_f589 24 0xd606b8b675efae20 0x269e6312ef7f674b gcc -O3 -march=cascadelake -mtune=znver4 -mprefer-vector-width=512
+64 k_random_f138 64 0x3cb159a6e671241 0x9ec406082006804b clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_vector_floats 24 0xbf3a6077ae95959c 0xd9f9658fef70168a clang -O3 -march=x86-64-v3 -ffast-math -mrecip=none
+64 k_random_i834 300 0x52df683f9e588417 0x31466e1a3f80cbbc gcc -O2 -fzero-call-used-regs=all
+64 k_soft_float 9 0x15163cbffb210319 0x21fc3709dea70abb clang -Oz -march=x86-64-v3
+64 k_elementary_f64 9 0x11389b9345a99ce8 0x979efff02e22338c clang -O2 -march=btver2 -mno-sse4a
+64 k_i8_choose 64 0x6d2f11e94f2077fa 0x85fb45067a7fb003 gcc -O3 -mavx512f -mno-avx512vl
+64 k_random_i337 300 0x3d9e23280d2ccd2e 0x40060af871e0adee gcc -O2 -march=x86-64-v3
+64 k_random_f635 64 0x26981b317adc545b 0x274461f84a24d90f clang -Oz -march=x86-64-v3
+64 k_random_f1090 9 0x88d7856b3f946851 0x2095f84e987835e clang -O3 -march=x86-64-v3
+64 k_checked_i32 64 0x26648b42b6c3a33d 0xd1d9a5ec83899ef6 gcc -O2 -march=bonnell
+64 k_shuffles_wide 300 0xcefc506284898faa 0x3aa327e0845c6a67 gcc -O3 -mavx -mno-avx2
+64 k_graph 100 0x589044346b0ee654 0x4914e2097930c37 gcc -O3 -march=icelake-server -mprefer-vector-width=512
+64 k_bit_tricks 24 0xab416a687a5ef549 0x1b418d7884903682 gcc -Oz
+64 k_bit_loops 100 0x76048afe9d6e98fe 0xd6675deea9694523 gcc -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_random_i191 300 0x2a67fcaa0d3b834b 0xa26a3e5228399d88 clang -O2 -fcf-protection=full
+64 k_linear_f32 64 0x2136482e6e7a2318 0xd88cadb86558e816 gcc -O3 -march=x86-64-v4 -mprefer-vector-width=128
+64 k_signal_f32 300 0xc9836d9dc42a12ed 0x49afea06b53c57d4 gcc -mx32 -maddress-mode=short -O3 -march=x86-64-v4
+64 k_random_i137 300 0x64437912e64e5f17 0xb7196926bb205ef4 clang -O0 -march=x86-64-v4
+64 k_random_f38 100 0xe30774f75d8f0c2e 0xbc290b57b5fec8d7 gcc -O2 -mindirect-branch=thunk -mfunction-return=thunk
+64 k_random_f672 9 0xf16c66add0f489a5 0x9d3c7eba03efe47d clang -O3 -march=icelake-server
+64 k_half 64 0x4a7251df03616186 0xcb6214450b4cc857 clang -O2 -mcmodel=large
+64 k_i16_map 64 0xeb4d7ab496674bd3 0xa6faea1620d872df gcc -O3 -mavx512f -mno-avx512vl
+64 k_int128 300 0xb0366d9ded2b94dd 0x2476da732d375255 gcc -Og -fno-omit-frame-pointer
+64 k_u8_choose 100 0xa3558b8c7130da7d 0x617574030b15446f clang -O2 -march=silvermont
+64 k_random_i205 100 0x1d11231ec6392d80 0x1a226b400e0404d1 gcc -O2
+64 k_random_i774 100 0x30cdd85386124e32 0x3570228b5d9f3a6e gcc -Oz
+64 k_sha1 24 0xf0170babdce0a0c7 0x513739105e375cd2 gcc -O3 -march=x86-64-v4
+64 k_numbers_to_text 300 0xb2248a0b45380a61 0xa8e90159629f659b clang -O2 -march=silvermont
+64 k_sse4 64 0x983ea556ef1d4f2 0x5ff46a97bdd22cc clang -O2 -march=btver2 -mno-sse4a
+64 k_random_i374 100 0x7b55d7414fa13df7 0xbeea4d9d67fbf8e9 gcc -O2 -ftrapv
+64 k_threaded_code 100 0xc1f58dc549dc3e89 0x5ac9550c1fe32542 gcc -mx32 -O3 -march=x86-64-v3
+64 k_random_i1187 100 0x9322f017f19f053a 0x4ad4e36386649619 gcc -O0 -march=icelake-server
+64 k_random_i196 9 0xd8d275c5938bfc72 0x5c5688fe90c3001a clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_random_i204 24 0xd717f05f8f7ef2e4 0x7b7402c97dfa99ed gcc -O2 -fsanitize=undefined -fsanitize-undefined-trap-on-error
+64 k_huffman 24 0xc1d8888081382a47 0x8fab85d5be9fade5 clang -O3 -march=x86-64-v4 -mprefer-vector-width=512
+64 k_elementary_f64 9 0x11389b9345a99ce8 0x979efff02e22338c clang -mx32 -O2
+64 k_unicode 9 0xb6db2921d4313dbb 0x39c35baadc28d3ba clang -Os
+64 k_bignum_divide 9 0x7d5119ae843645e2 0x767a2d537ef1845e gcc -O3 -mavx -mno-avx2
+64 k_narrow 100 0x80efd34413f6898c 0x581354647ccc3676 clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_random_i411 300 0xe7786ab823a7df6f 0x64020e1c20692a0c gcc -O2 -fno-if-conversion -fno-if-conversion2 -fno-jump-tables
+64 k_numbers_to_text 300 0xb2248a0b45380a61 0xa8e90159629f659b gcc -Oz
+64 k_simulation_f32 64 0xa8dc5379497550 0x3a3907eb66332612 clang -O3 -march=x86-64-v3 -ffast-math -mrecip=none
+64 k_bit_loops 100 0x76048afe9d6e98fe 0xd6675deea9694523 clang -O2 -march=x86-64-v3 -mno-bmi2
+64 k_random_i348 64 0xee321c4ae2326fa8 0xdc630ad59dc9b364 gcc -O2 -march=x86-64-v3
+64 k_tokenizer 24 0x41dad53321a8b1c9 0xba6c8025ccadebb5 gcc -Oz
+64 k_poly_authenticator 100 0x8a49d1283ffd5e14 0xec56adc3083c702d gcc -Oz
+64 k_sha_ni 9 0x46ec4e7d3ee37b01 0x60d7555ea4e410a0 gcc -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_filters 64 0x781dd9b10adeacb8 0x35c8f5bfea881aa5 gcc -O3 -mavx512f -mno-avx512vl
+64 k_u16_reduce 24 0x3cebe3c41e76c2dd 0x27dd6f96acd9e2bc clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_linear_f64 64 0x9464865f9362e2bf 0xf13cacac0d5087c2 clang -O2 -march=k8 -mno-3dnow
+64 k_extended_specials 9 0x5cd2920c67dc0f8d 0x1f8c5c35ddf4938c clang -O2 -march=btver2 -mno-sse4a
+64 k_fixed_point 64 0x89c80147d6f1175f 0x10ab9e4bddb7a7d6 clang -O2 -mspeculative-load-hardening
+64 k_bit_counts 24 0x525863f3a36d664 0x818b0328883f3a68 gcc -O0
+64 k_miller_rabin 100 0x45481a70ccf512f6 0x9265bb4dfcc5631f gcc -O0 -march=icelake-server
+64 k_simulation_f32 64 0xa8dc5379497550 0x3a3907eb66332612 clang -mx32 -O3 -march=x86-64-v4
+64 k_random_f84 64 0x6441c306d98815de 0xdd9559d9d58d93a7 gcc -O2 -mfpmath=387
+64 k_keccak 100 0xb262f4c870ce64b4 0x8668f6ebe4e522d7 clang -O3 -march=x86-64-v4
+64 k_filters 64 0x781dd9b10adeacb8 0x35c8f5bfea881aa5 clang -O3 -march=x86-64-v2
+64 k_extended 100 0x9d3dbbf2e01ea91a 0xe58564b49d64d96 gcc -O3 -march=cascadelake -mtune=znver4 -mprefer-vector-width=512
+64 k_random_i366 24 0x6bc86763c7499587 0xb392a30549ededef gcc -O2 -ftrapv
+64 k_checked_i8 300 0x26f1f04553c60eb5 0x8372e2b054f451a7 gcc -O3 -march=x86-64-v4
+64 k_json 300 0xb83e0ac746f32c95 0x2430065d3ab00a02 clang -O2 -mspeculative-load-hardening
+64 k_random_i324 64 0x986f0f92655ccdfa 0x1c5b2e0008732a40 gcc -O2 -march=x86-64-v3
+64 k_divide_i8 64 0x6c1bf771aeae5ec0 0x6fc5ff308d60c71c gcc -Os
+64 k_random_i146 64 0xaf9fd83a07cdf793 0xe98d80b053d4544a clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_random_f1072 100 0x1edc27224beb57 0xec37daa0459dcc39 clang -mx32 -O3 -march=x86-64-v4
+64 k_loops_f32 100 0x8320f32bab2d07a 0xaa8e5c917b78aec8 gcc -O3 -march=x86-64-v2
+64 k_random_f954 300 0x63f5de9db2e1b68c 0xa9e45f0d6f280018 gcc -O2 -march=btver2 -mno-sse4a -mno-prfchw
+64 k_encodings 100 0xda9a066b73143cc2 0x5ffd48344767a1ec gcc -O0 -march=icelake-server
+64 k_unicode 300 0x4151a985c2b20ec3 0xe4aa47916564ba6b gcc -O2 -march=btver2 -mno-sse4a -mno-prfchw
+64 k_i64_choose 24 0xc97f886803da9537 0xa1198d3f7afc1985 clang -O3 -mavx512f
+64 k_mandelbrot 9 0xf0ea52758243dada 0x35d0642602cb82ff gcc -O2 -mfpmath=387
+64 k_edit_distance 24 0x47bd904451519238 0x465cd396bcd8c2 gcc -mx32 -maddress-mode=short -O3 -march=x86-64-v4
+64 k_loops_f32 100 0x8320f32bab2d07a 0xaa8e5c917b78aec8 clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_threaded_code 100 0xc1f58dc549dc3e89 0x5ac9550c1fe32542 clang -O2 -march=silvermont
+64 k_carryless 64 0x38b588d2b6afb149 0xc35f4945b91964a4 gcc -Oz
+64 k_bits_of_floats 64 0x86ffcec490a26d23 0xa86cd600e56d64a2 gcc -Oz
+64 k_small_ciphers 300 0xa25f0e7df27f8bca 0x4e7833c256b7e333 gcc -O0 -march=icelake-server
+64 k_rust_checked 300 0x4fe88236b7020bc2 0x1876f9a250f06a9f rustc -Copt-level=2 -Coverflow-checks=on -Cdebug-assertions=on
+64 k_random_f748 9 0xdb7a8d7203d876ae 0x1bc09f3b8121fffb gcc -O2 -mfpmath=387
+64 k_random_i633 24 0x74bb2e9605ff72c8 0x3b223379225e8d2c clang -O3 -march=cascadelake -mcx16
+64 k_specials_f64 100 0x2554ec69f73b6dc6 0x76fb67203bc11969 clang -O2 -mspeculative-load-hardening
+64 k_edit_distance 24 0x47bd904451519238 0x465cd396bcd8c2 clang -O2 -march=btver2 -mno-sse4a
+64 k_knapsack 300 0x84938b38ed65081d 0x7ac2a0c18723855b gcc -Og -fno-omit-frame-pointer
+64 k_random_f650 24 0x69bd42867c46fa12 0xc6715dbaea25cf2 clang -O3 -march=icelake-server
+64 k_carry_intrinsics 100 0x75759b1042b33d90 0x4fbb9ce0ff63c010 gcc -O3 -funroll-all-loops -fno-tree-vectorize
+64 k_treap 64 0x8fd5a5dfa348bfdd 0x66b014a2e71c1cb7 gcc -Oz
+64 k_bit_fields 300 0xec4b4476c8845f33 0x9cbe494cf042f5b3 clang -O0 -march=x86-64-v4
+64 k_random_f580 300 0x86853fd252ed6212 0x9b8f641449c8acf2 gcc -Oz
+64 k_records 9 0xcf5493569bf076b5 0x33ab92656c09dc52 clang -Oz
+64 k_loops_f32 100 0x8320f32bab2d07a 0xaa8e5c917b78aec8 gcc -mx32 -O3 -march=x86-64-v3
+64 k_string_instructions 64 0x97e4f20b2089ddcd 0xebc89b373885c22c clang -mx32 -O2
+64 k_generators 24 0xb5f9fba4f1624989 0xd38e4deb0798b7d4 gcc -O3 -mavx2 -mfma -mtune=haswell
+64 k_sse2 64 0x6829baace305a433 0xa6cddcb96d91ad4 gcc -O2 -march=btver2 -mno-sse4a -mno-prfchw
+64 k_word_at_a_time 100 0x13f3265fe7059373 0x366c321a4be9f75f gcc -Os -march=x86-64-v3
+64 k_random_i1026 24 0x4f8737c49675c464 0x37cdfa19201f0a10 clang -O3 -mavx512f
+64 k_random_i685 24 0x34937616b87780ed 0xa6334ff5b951bdd4 gcc -O3 -mavx512f -mno-avx512vl
+64 k_random_f303 100 0xe74e9d6ef1b9ce0a 0xb961bb15988fc87a gcc -O2 -march=k8 -mno-3dnow
+64 k_sse2 64 0x6829baace305a433 0xa6cddcb96d91ad4 gcc -Os
+64 k_checked_u32 24 0x32b6e0bbe8113e16 0x6e299f73e287b853 gcc -Oz
+64 k_checked_i64 300 0xe5b1c0f45404e71d 0x1a7f87c248e23516 clang -Oz
+64 k_random_f354 100 0xebf254d6e3a67b05 0xf7c61dd5c8f405fd gcc -O3 -march=x86-64-v4
+64 k_movbe 100 0xc389fe2406e4a35a 0xcb25b54fc2d3e274 gcc -Os -march=x86-64-v3
+64 k_mmx 100 0x4b3140c40571eee6 0x1bc6e6b5187f2b2d gcc -O3 -funroll-all-loops -fno-tree-vectorize
+64 k_half 64 0x4a7251df03616186 0xcb6214450b4cc857 gcc -O3 -march=x86-64-v3 -ffast-math -mno-recip
+64 k_bit_counts 24 0x525863f3a36d664 0x818b0328883f3a68 clang -O3 -march=x86-64-v2
+64 k_random_i266 100 0x3ed543f5ff05f67d 0x4ae2f8e8f0ee6560 clang -O0 -march=x86-64-v4
+64 k_checked_u8 300 0xc4795353b589fdd4 0x9d43e3e1505445f7 clang -Oz
+64 k_checked_u8 300 0xc4795353b589fdd4 0x9d43e3e1505445f7 gcc -Os -march=x86-64-v3
+64 k_rust_wide 24 0x530a126e55126065 0x795780d3c83a1544 rustc -Copt-level=3 -Ctarget-cpu=icelake-server
+64 k_sse4 64 0x983ea556ef1d4f2 0x5ff46a97bdd22cc gcc -O3 -mavx512f -mno-avx512vl
+64 k_simulation_f32 64 0xa8dc5379497550 0x3a3907eb66332612 clang -O3 -mavx -mno-avx2
+64 k_random_f573 300 0x9c99e9e64912491c 0x1d5a7ab1209b9316 gcc -O3 -march=cascadelake -mtune=znver4 -mprefer-vector-width=512
+64 k_curve_field 64 0x30391ad887c5818d 0xf2e52964a7730d61 clang -O2 -march=silvermont
+64 k_recursions 100 0xb7d26bf0b5b78d7 0x4ee906a7079afc6c gcc -Oz
+64 k_simulation_f64 24 0xd4a974afb7fb0f8a 0xe4cdd1d05377ecb5 clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_random_i497 24 0x3c284a1b8d4715c2 0x1dcb764d06e34f97 gcc -O2 -mcmodel=large
+64 k_sse2 64 0x6829baace305a433 0xa6cddcb96d91ad4 clang -O2 -march=silvermont
+64 k_string_search 64 0x6fe4c10c65070c15 0x886e6ffd4c3e3ddb gcc -Oz
+64 k_loops_f64 64 0xeb4f5242123dbcea 0x6bd987d8598ffd7 clang -O2 -march=silvermont
+64 k_md4_md5 300 0xc280671bf1ae1f9 0x15b21fac6396706f gcc -mx32 -O2
+64 k_queens 9 0x3f96bbcc1f9d55dd 0x54197abff18c0292 clang -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_bmi64 100 0xf8a3707e44fdf0d9 0x70863d4bcac87a2b clang -Oz -march=x86-64-v3
+64 k_chacha 300 0x100b21f5f8e9aff3 0xd5b28960d9b824c9 gcc -Oz
+64 k_compare_i64 9 0x271f671a4e2241b4 0xd6eb62b530a06dbe gcc -Os -march=x86-64-v3
+64 k_u64_move 300 0xf3feed0217d16cce 0x32537e9d3b40dd01 gcc -O3
+64 k_random_f604 9 0xc48568cd2b87b087 0x2b6d8992e311bff5 gcc -O3 -march=x86-64-v4
+64 k_bit_fields 300 0xec4b4476c8845f33 0x9cbe494cf042f5b3 gcc -Oz
+64 k_shuffles128 300 0xa544a13c8cc22c2 0xee12d0599e919cec gcc -Os
+64 k_rc4 64 0xda989631531e0aa3 0x3337ce89ec5ed505 gcc -Oz
+64 k_divide_i64 9 0x86a4c407acc816d8 0x2bbcf50d1482d9ad gcc -Oz
+64 k_life 300 0x81465ed576c64544 0xd3095f504674c88c clang -O3 -march=x86-64-v4 -mprefer-vector-width=512
+64 k_atomic_u16 64 0x65849c4ccda43efe 0x692d3f24fe6c4d3d clang -O2 -march=silvermont
+64 k_tokenizer 24 0x41dad53321a8b1c9 0xba6c8025ccadebb5 clang -O2 -fsanitize=undefined -fsanitize-trap=undefined
+64 k_random_i538 24 0xd64d5717217d5dac 0x149dfcb3225dd28d clang -O2 -march=silvermont
+64 k_random_i599 100 0x2555727067656b41 0x43abf9e63e068be3 clang -O2 -fPIC
+64 k_u16_move 24 0x6e2e226c567c1be8 0x1ca30b5a9e8d7182 gcc -mx32 -maddress-mode=short -O3 -march=x86-64-v4
+64 k_recursions 64 0x6f54a076d125535 0xb8bf1574b04c8c0 clang -O2 -mcmodel=large
+64 k_calendar 64 0x3eb5e745ac2173ea 0x7bbdf4c35f283d0a clang -Oz
+64 k_float_calls 100 0x5d924da1416e5f97 0xa8d702b6e0135eee clang -O3 -march=x86-64-v4 -ffp-contract=fast
+64 k_fast_hashes 300 0x729b3bbbd7a0e6c6 0x8c0414278a7e3668 gcc -Oz
+64 k_burrows_wheeler 24 0x9b98d855bca98558 0xc3de37e7707a9475 clang -Oz
+64 k_compare_i32 100 0x44a8f04439edd489 0xc8c121a4ecbde724 clang -O2 -march=btver2 -mno-sse4a
+64 k_sort_heap 300 0xa4bad73a32f51ebd 0x83d3a862d9dba004 gcc -O3 -march=znver4 -mno-sse4a -mno-clzero -mno-avx512bf16
+64 k_compare_u8 24 0x1f61f9ee82ad1575 0x303da5f1d36978c9 gcc -O2 -fno-if-conversion -fno-if-conversion2 -fno-jump-tables
+64 k_u32_choose 64 0xb622306e40091b7 0xbdbd32f8a5c8ab97 clang -O2 -march=x86-64-v3 -mno-bmi2
+64 k_random_f469 9 0x70d54a7d6628de89 0x413dfef9db1f2a0f gcc -O2 -mindirect-branch=thunk -mfunction-return=thunk
+64 k_galois 64 0x54e910f16a2972eb 0xbe1268a53b80334e clang -Oz
+64 k_vector_floats 24 0xbf3a6077ae95959c 0xd9f9658fef70168a gcc -Os -march=x86-64-v3
+64 k_random_i77 9 0x44b163ea876541a2 0x6d53ad289c9ebb5 gcc -O1
+64 k_variadic 64 0x3af721fec0ee8490 0x4de4b6976d4b01cd gcc -O2 -mcmodel=large
+64 k_carry_u32 100 0x44b9f444e7db5bcb 0x68f3625f077ca8c5 gcc -O2 -march=btver2 -mno-sse4a -mno-prfchw
+64 k_sort_u32 300 0xef60e5af39e6a7b7 0x7885e959f53dc704 gcc -Oz
+64 k_random_f90 100 0x6c623e710afdf9f3 0xdc014a3c3536763e gcc -O2 -mfpmath=387
+64 k_random_f897 24 0x867cf0a6f64d4fcc 0x1e88c24a919aeb8d gcc -O2 -fcf-protection=full
+64 k_galois 64 0x54e910f16a2972eb 0xbe1268a53b80334e gcc -O2 -march=bonnell
+64 k_random_i598 9 0x8109f9f238733359 0x3b472ab4c9786813 clang -O2 -fPIC
+64 k_rotate16 100 0x4bf17f1e765ce5a8 0xe54ed339f16c82d2 clang -O2 -march=btver2 -mno-sse4a
+64 k_roots 300 0x5b85e5822b663535 0xb8b44b6b593659b9 clang -Oz -march=x86-64-v3
+64 k_specials_f64 24 0xa4a606a5419e456b 0xcb2b7b6b5c1e948f gcc -O2 -mfpmath=387
+64 k_checked_i32 64 0x26648b42b6c3a33d 0xd1d9a5ec83899ef6 clang -O2 -march=btver2 -mno-sse4a
+64 k_shuffles_wide 300 0xcefc506284898faa 0x3aa327e0845c6a67 gcc -Oz
+64 k_i8_choose 64 0x6d2f11e94f2077fa 0x85fb45067a7fb003 clang -O2 -march=x86-64-v3 -mno-bmi2
+64 k_burrows_wheeler 24 0x9b98d855bca98558 0xc3de37e7707a9475 gcc -mx32 -O2
+64 k_aes_soft 64 0xf5e85c0a7fa5127c 0x76a1f3c3848b47bd clang -O2 -march=btver2 -mno-sse4a
+64 k_dynamic_stack 100 0x9100e7ceb6ecaac0 0xfa598810d8ba168d clang -O3 -mavx512f
+64 k_miller_rabin 100 0x45481a70ccf512f6 0x9265bb4dfcc5631f clang -Oz -march=x86-64-v3
+64 k_i8_choose 64 0x6d2f11e94f2077fa 0x85fb45067a7fb003 clang -O3 -march=icelake-server
+64 k_i32_move 100 0x2aebbbe8a01a8710 0x50dd69ea552bbdb clang -O2 -march=btver2 -mno-sse4a
+64 k_random_f184 9 0xd6a9b7f99c5937af 0xc89124e9fce80bbb gcc -O3 -mavx512f -mno-avx512vl
+64 k_random_f95 300 0xdcda5f17b8247776 0x5e1806eb09f21e71 gcc -O2 -mfpmath=387
+64 k_random_i339 24 0xec5a155648e9008e 0x5dd6b02b257531cd gcc -O3 -march=x86-64-v4
+64 k_sse2 64 0x6829baace305a433 0xa6cddcb96d91ad4 clang -O2 -march=btver2 -mno-sse4a
+64 k_u8_map 300 0x49a606d02ea8f60d 0xac90e1cad6849a0f gcc -Oz
+64 k_carry_u64 24 0x781407a8b573e97 0xe69d4e906e6d5dff gcc -O2 -fcf-protection=full
+64 k_divide_u8 100 0x5ea0ea1972445ef2 0x44ae814abc452476 clang -O2 -march=silvermont
+64 k_random_i582 64 0x566b8a6cff7ac0aa 0xf411673f00f43bab gcc -Oz
+64 k_random_i568 100 0xf1e1134b7229097a 0xda6cfffef21a4c5d clang -O2 -fPIC
+64 k_roman 24 0x1fc593c93dd13028 0xcc8cae59a047d636 gcc -Oz
+64 k_simulation_f64 24 0xd4a974afb7fb0f8a 0xe4cdd1d05377ecb5 clang -O3 -march=x86-64-v2
+64 k_carryless 64 0x38b588d2b6afb149 0xc35f4945b91964a4 clang -O3 -march=x86-64-v3
+64 k_gcd 64 0x7b579bcbe0d17f82 0x4fad37a961264177 clang -O2 -mspeculative-load-hardening
+64 k_u32_choose 64 0xb622306e40091b7 0xbdbd32f8a5c8ab97 clang -mx32 -O3 -march=x86-64-v4
+64 k_u32_map 300 0x41554e9bd9856ec 0x5bb7e1304c589fc1 gcc -Os -march=x86-64-v3
+32 k_avx512 100 0x4d58d46cd801f4bd 0x21f600e39af23fc7 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_sse2 64 0x10d67cc042f62cb6 0xf94f3b12201bb0a8 clang -m32 -Oz -msse2
+32 k_sse4 64 0xced91d2eedbd805b 0x685e7f0db9aef662 gcc -m32 -O2 -march=x86-64-v3 -maes -mpclmul -madx
+32 k_random_f468 24 0x97dde564852a1c3d 0x6a1f58eef8b74afe clang -m32 -Oz -msse2
+32 k_avx2 24 0x793b3d8ebbd6b162 0xb44ca19366456ce3 gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_elementary_f32 9 0xbb12ce7d45ed8249 0xe4189de9293feec4 gcc -m32 -Oz
+32 k_sse4 64 0xced91d2eedbd805b 0x685e7f0db9aef662 gcc -m32 -O3 -march=x86-64-v2 -mfpmath=sse
+32 k_sse2 64 0x10d67cc042f62cb6 0xf94f3b12201bb0a8 gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_random_i280 100 0x645ccff0925116b1 0x43325092b78140e8 gcc -m32 -Os -march=i386
+32 k_mmx 300 0x9092adc3ea330b2a 0xbd9895f7974b983d gcc -m32 -O2 -march=pentium-mmx
+32 k_vector_floats 64 0xc0d944fb9bc662ea 0x558f73c5d8968c33 gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_shuffles_wide 64 0x8a6ba9fe20dea9fd 0xf4f74055bcc6e054 gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_avx512_later 64 0x7f0ee4db99eec9d8 0xc76da534e3941b9c clang -m32 -O3 -march=icelake-server
+32 k_i8_reduce 300 0xbab3df87041ff25b 0x3b6821313d2fe23e clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_random_i832 24 0xa35deb2cf7aba868 0x10568feb52e827f8 gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_loops_f64 300 0x4dc86c20ac070d03 0xdefe8aaeab244e72 clang -m32 -O3 -march=x86-64-v4
+32 k_keccak 64 0x570ba6d68e80cc7b 0x1f76a7befea582ff clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_loops_f64 300 0x4dc86c20ac070d03 0xdefe8aaeab244e72 gcc -m32 -O3 -msse2 -mfpmath=387
+32 k_checked_i16 300 0x296d774c4b1d5084 0x4ead170774101204 clang -m32 -O2 -fsanitize=undefined -fsanitize-trap=undefined
+32 k_mixed_loops 64 0x3a4d257b408ad052 0x33883df7800ed063 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse -mprefer-vector-width=512
+32 k_narrow 100 0x6b0749d7215ff0f 0xe808f6e7f379e0ce gcc -m32 -Oz
+32 k_string_scans 100 0xa01658ee550d5112 0xe7216866eb34ab7b clang -m32 -O3 -march=x86-64-v3
+32 k_loops_f32 24 0x1b0f28a638a55028 0x45e19edc58b4fb66 clang -m32 -Oz -msse2
+32 k_bignum_divide 9 0x66c3569e02630a10 0xab043e080edaf317 clang -m32 -O3 -march=x86-64-v2
+32 k_random_f816 24 0xb50dcfe3542472b3 0x605059278f165965 gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_i64_choose 300 0xa3f951c1c6c170d 0xabfc8d06f7ba4aec gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_linear_f64 300 0x75c9a244b24086ca 0x3bd23c44b436896b gcc -m32 -O2 -march=k6
+32 k_atomic_u8 9 0xcd65f2d314cec021 0x93163fe1cb4f1efd clang -m32 -O2 -fsanitize=undefined -fsanitize-trap=undefined
+32 k_shuffles128 9 0xbd3050df91726a49 0x7c025b9803df0d2e gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_carry_u8 9 0xe29e78f789130a5c 0xc02e0ba71eeb7564 clang -m32 -O3 -march=x86-64-v4
+32 k_sse2 64 0x10d67cc042f62cb6 0xf94f3b12201bb0a8 gcc -m32 -O2 -march=bonnell -mfpmath=sse
+32 k_poly_authenticator 24 0x570b7d51a4813f5 0xb19743facc12b319 clang -m32 -O3 -march=x86-64-v4
+32 k_fused 9 0x5536a3c33d33c700 0x8eebdab2b33b9006 clang -m32 -O3 -march=x86-64-v4
+32 k_bmi 64 0x742a4ce2f2ff4e0c 0xcd28d10eb1ae2d68 clang -m32 -O0 -march=x86-64-v4
+32 k_atomic_u32 64 0x8578781090ad6448 0x9e2a09b5ecb2be9a gcc -m32 -Oz
+32 k_widths 24 0x2f480942e66e239e 0x41904a0636aa0397 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_random_f615 64 0xadd2ad04a767daa9 0x4650c1702c4c645d clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_simulation_f64 64 0xfdef7c6a2a0cbe10 0x2e49111b2f32758a clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_sha1 24 0x5a26757163dd376b 0x9846d88435711aca gcc -m32 -O3 -march=i486
+32 k_filters 9 0x2741dba5f351487b 0xc94fdc094190f98f gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_string_scans 100 0xa01658ee550d5112 0xe7216866eb34ab7b clang -m32 -O3 -msse2
+32 k_random_i321 9 0x2afb7e94727be245 0x7fc597fc5453e60 gcc -m32 -O2 -march=x86-64-v3 -maes -mpclmul -madx
+32 k_random_f51 64 0x94e3a937afcfe97 0x82fba6e311a8480f clang -m32 -O3 -march=i686 -ffast-math -mrecip=none
+32 k_widths 300 0xefbaa5ff9561c3b0 0xd88a9f84a3bef5bd clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_loops_f64 24 0x631acd6dc5976adf 0x6757d168eaaf6c8b gcc -m32 -O2 -march=k8 -mno-3dnow -mfpmath=sse
+32 k_i16_choose 100 0x78e1cd2de705499b 0x95d4c5fdb34e84be clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_signal_f32 9 0x740ca3f6804cfbd 0x57d2e31d2ba592ac clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_string_scans 100 0xa01658ee550d5112 0xe7216866eb34ab7b gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_fused 9 0x5536a3c33d33c700 0x8eebdab2b33b9006 gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_specials_f32 24 0xf66950d7782cf38f 0xe01940af9b0ae57c clang -m32 -Oz -msse2
+32 k_bit_loops 24 0xe22ea7ec3762758f 0xd117de6c8d114c30 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_random_i1010 9 0x4cac3e18453feee5 0x83d435b98b1ae1ca gcc -m32 -Oz
+32 k_string_instructions 64 0xb56894c9dc1460db 0xcf1aca65cea66e68 gcc -m32 -O2 -march=i686 -fcf-protection=full
+32 k_mmx 300 0x9092adc3ea330b2a 0xbd9895f7974b983d gcc -m32 -O0 -march=x86-64-v3 -mfpmath=sse
+32 k_sort_i32 64 0xf4368d9bd5c03f7b 0xd1ffe20d84445830 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_sha_ni 100 0xad274c694a76f297 0xe612197690c34ec1 gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_widths 24 0x2f480942e66e239e 0x41904a0636aa0397 clang -m32 -O3 -march=x86-64-v2
+32 k_aes_ni 24 0x1fc7f11c7b253266 0xc28af11786f66e46 gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_sse4 64 0xced91d2eedbd805b 0x685e7f0db9aef662 gcc -m32 -O0 -march=x86-64-v3 -mfpmath=sse
+32 k_random_i759 24 0xab3602f222b7b8f4 0x57ac25f57395a609 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_loops_f32 24 0x1b0f28a638a55028 0x45e19edc58b4fb66 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_shuffles128 9 0xbd3050df91726a49 0x7c025b9803df0d2e gcc -m32 -O2 -msse2 -mfpmath=sse
+32 k_carry_u64 64 0x670f814f6496c30a 0x601fb0d95c1a7eaf clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_random_f819 64 0xd5283cee226c0a30 0x7eca58275a6015f0 gcc -m32 -O2 -march=i386 -mno-push-args -maccumulate-outgoing-args
+32 k_extended 24 0x3b10fef73bf837c7 0x201de93b14ae3390 gcc -m32 -O1
+32 k_bignum_divide 9 0x66c3569e02630a10 0xab043e080edaf317 clang -m32 -O3 -march=x86-64-v4
+32 k_u32_choose 100 0x8cbe13cadc0485d7 0x50e956a85d2c115 clang -m32 -O3 -march=icelake-server
+32 k_u8_choose 300 0x6b76c573b3f9799a 0x98750329a139d366 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_conversions 300 0xfc298753c59d3ea4 0x2a74c53025efc710 gcc -m32 -O3 -march=x86-64-v2 -mfpmath=sse
+32 k_avx512 100 0x4d58d46cd801f4bd 0x21f600e39af23fc7 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_u16_reduce 100 0x5fd39cd0d2c4c327 0xeecce5aa04f4947d gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_i32_map 300 0xc752472b9712e68a 0x2432110954c557fa gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_crc 300 0xd353cef17a938a0b 0x2595ec5c3841234b clang -m32 -O3 -march=x86-64-v4
+32 k_rotate32 24 0x8772705d8ea4caea 0xf13a9be04ffb0318 gcc -m32 -O0 -march=i386
+32 k_i64_map 300 0xebd05740a7f7beff 0x59aced71e8836bd2 gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_random_i376 64 0x160551ad8304acd7 0x1b7356bbdf170934 gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_carry_u16 64 0xc9af8879fbe86bac 0x97c98f476637a703 clang -m32 -O2
+32 k_random_i1001 24 0xbcb3446814d9adf3 0x1f2f3b953f96ae7a gcc -m32 -Oz
+32 k_i8_map 100 0x64fbaeeae7433dbc 0xd4396353407e7d4d clang -m32 -O3 -march=x86-64-v4
+32 k_u64_reduce 9 0xca2e702dc76d0eb8 0xba5731464e4123f5 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_simulation_f32 100 0x9d1c4ce3b4c9d946 0xbe16d54b2fd872d5 clang -m32 -O3 -march=x86-64-v3
+32 k_compare_i16 64 0x9312f35cdb146f6a 0x8a851f18224a651 clang -m32 -O2 -ftrapv
+32 k_vector_floats 64 0xc0d944fb9bc662ea 0x558f73c5d8968c33 clang -m32 -O3 -march=x86-64-v2
+32 k_loops_f64 24 0x631acd6dc5976adf 0x6757d168eaaf6c8b gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_random_i562 9 0x9da34ab0e5ddc090 0x2eab1fcec6df9782 gcc -m32 -O2 -march=i386
+32 k_rotate32 300 0x2203fd19265632d2 0x213ce5798a0cfa9b clang -m32 -O2 -march=i386
+32 k_function_pointers 64 0x76036e9327589336 0x90d1460198a5798d gcc -m32 -O2 -mregparm=3 -mrtd
+32 k_huffman 64 0xe7dcdf1c8daf4dab 0x399dd0569339a563 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_conversions 100 0xb94528b0e12c8e83 0xb773eba0913912df clang -m32 -O3 -march=x86-64-v4
+32 k_shuffles_wide 64 0x8a6ba9fe20dea9fd 0xf4f74055bcc6e054 clang -m32 -O3 -march=x86-64-v2
+32 k_life 24 0x54defa73cce19507 0xe99528b59273e54b gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_matrix_blocks 24 0xa9961f82ea9b3ef1 0x6da1c46012cfce81 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_threaded_code 9 0x746109163d0d326f 0x8eca534a60a0ca72 gcc -m32 -O2 -march=pentium4 -mfpmath=sse
+32 k_dynamic_stack 9 0x3bec14092f79b0da 0x6057643c20e12125 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_mmx 300 0x9092adc3ea330b2a 0xbd9895f7974b983d gcc -m32 -O3 -msse2 -mfpmath=both
+32 k_i32_reduce 64 0x1507a10fb9faf4e8 0x797fa290a0edbc61 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_checked_i16 300 0x296d774c4b1d5084 0x4ead170774101204 gcc -m32 -O2 -msse2 -fzero-call-used-regs=all
+32 k_chacha 64 0xf53270a4d6d21dc7 0x3d75174def0f7ca5 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_bit_counts 300 0xa7a668659524ced6 0xbc646788f254a070 gcc -m32 -O3 -march=x86-64-v2 -mfpmath=sse
+32 k_mmx 300 0x9092adc3ea330b2a 0xbd9895f7974b983d clang -m32 -O3 -march=x86-64-v2
+32 k_rotate8 64 0xdb42a718fc32c0be 0xf2b3b4d74b581e46 gcc -m32 -O2 -march=i686
+32 k_i64_choose 300 0xa3f951c1c6c170d 0xabfc8d06f7ba4aec clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_i16_reduce 9 0x3520cbafdd18ef35 0xc2648981f2769867 clang -m32 -O3 -march=x86-64-v4
+32 k_rotate16 9 0x4461d5c439e937e 0xfb5f72ec57499cbf gcc -m32 -O2 -march=i586
+32 k_colors 300 0xe186f81cfcd41ec 0xab4d342bf75a3881 clang -m32 -O3 -march=x86-64-v4
+32 k_avx2 24 0x793b3d8ebbd6b162 0xb44ca19366456ce3 gcc -m32 -O0 -march=x86-64-v3 -mfpmath=sse
+32 k_random_f601 9 0x12e6d95253e8b552 0x4605b8320fb2a8f6 gcc -m32 -Oz
+32 k_specials_f64 24 0x9bdb670757076711 0xc80430e8ec594b77 gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_atomic_u16 9 0x79eb9aceca118349 0x2f960b5d05fc3f9a gcc -m32 -O0
+32 k_string_scans 100 0xa01658ee550d5112 0xe7216866eb34ab7b gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_avx512 100 0x4d58d46cd801f4bd 0x21f600e39af23fc7 clang -m32 -O0 -march=x86-64-v4
+32 k_i8_reduce 300 0xbab3df87041ff25b 0x3b6821313d2fe23e gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_checked_u16 100 0x87f944adda15babf 0x5f781a48e39f4ae8 gcc -m32 -Oz
+32 k_vector_floats 64 0xc0d944fb9bc662ea 0x558f73c5d8968c33 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_random_f594 24 0x65d47ceb3c157ebe 0xc2a15d79f6415131 gcc -m32 -O3 -march=i686 -ffast-math -mno-recip
+32 k_half 300 0x2dc88196f349266e 0x4f581d837d94472c gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_u32_move 100 0x75960768569dd8fa 0xe952ccc13964d20c gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_mmx 300 0x9092adc3ea330b2a 0xbd9895f7974b983d clang -m32 -O0 -msse2
+32 k_u64_choose 300 0xf8a94f6c85d2ccb3 0x5674447edb53a688 gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_shuffles128 9 0xbd3050df91726a49 0x7c025b9803df0d2e clang -m32 -O0 -march=x86-64-v4
+32 k_colors 300 0xe186f81cfcd41ec 0xab4d342bf75a3881 clang -m32 -O2 -march=i586
+32 k_u32_map 300 0x3db4dc73e3a20730 0x42c8928a83bda06a gcc -m32 -O3 -march=pentium3
+32 k_random_f449 100 0x5d47bf21051f01f8 0xc810c50f29928685 clang -m32 -Oz -msse2
+32 k_i64_choose 300 0xa3f951c1c6c170d 0xabfc8d06f7ba4aec gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_specials_f32 24 0xf66950d7782cf38f 0xe01940af9b0ae57c clang -m32 -O2 -march=i686
+32 k_bmi 64 0x742a4ce2f2ff4e0c 0xcd28d10eb1ae2d68 gcc -m32 -O0 -march=x86-64-v3 -mfpmath=sse
+32 k_atomic_u8 9 0xcd65f2d314cec021 0x93163fe1cb4f1efd gcc -m32 -O2 -mstackrealign -fno-omit-frame-pointer
+32 k_specials_f64 100 0x1ca321798bab8f8e 0xe69b4bc595648383 gcc -m32 -O3 -msse2 -mfpmath=both
+32 k_u8_reduce 100 0x70208a3e339f86 0xdcd70905e7ce8a78 clang -m32 -O2 -fPIC
+32 k_fused 9 0x5536a3c33d33c700 0x8eebdab2b33b9006 gcc -m32 -O0 -march=x86-64-v3 -mfpmath=sse
+32 k_loops_f32 24 0x1b0f28a638a55028 0x45e19edc58b4fb66 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_sort_heap 300 0x6ff84b66737798fd 0xa89eb46ea4c25a24 gcc -m32 -O3 -march=x86-64-v2 -mfpmath=sse
+32 k_i8_map 100 0x64fbaeeae7433dbc 0xd4396353407e7d4d gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_simulation_f64 64 0xfdef7c6a2a0cbe10 0x2e49111b2f32758a gcc -m32 -O2 -march=x86-64-v3 -maes -mpclmul -madx
+32 k_keccak 64 0x570ba6d68e80cc7b 0x1f76a7befea582ff clang -m32 -O3 -march=x86-64-v4
+32 k_sse4 64 0xced91d2eedbd805b 0x685e7f0db9aef662 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_random_f439 24 0xd7f4537a4bf534 0xfeedc83e32098a4 clang -m32 -O3 -march=icelake-server
+32 k_u16_reduce 100 0x5fd39cd0d2c4c327 0xeecce5aa04f4947d clang -m32 -O3 -march=x86-64-v2
+32 k_aes_ni 24 0x1fc7f11c7b253266 0xc28af11786f66e46 clang -m32 -O3 -march=icelake-server
+32 k_random_i982 9 0x718ba315c86a00ed 0x19f9c7741ceb9035 clang -m32 -O0 -msse2
+32 k_word_at_a_time 9 0x79ea4c2805799ed3 0xa5b064e858209102 clang -m32 -O2 -march=pentium3
+32 k_random_i1031 9 0x14895f1dc62830ea 0x69a5c5796e6b6245 gcc -m32 -Oz
+32 k_sort_u32 24 0xb257886e0aea442 0xfe6a16001244be2e gcc -m32 -O3 -march=x86-64-v2 -mfpmath=sse
+32 k_i16_choose 9 0x15840cb0d4123045 0xacd4867a0890603f gcc -m32 -Oz
+32 k_i8_move 300 0xd8c0855806011665 0xbafaec894d9ae3f5 clang -m32 -O3 -march=icelake-server
+32 k_random_i602 100 0x17c0801d81685535 0xe435ba16bc705c45 gcc -m32 -Oz
+32 k_sse4 64 0xced91d2eedbd805b 0x685e7f0db9aef662 clang -m32 -O0 -march=x86-64-v4
+32 k_random_i283 100 0x8c17af3480782164 0x5c5acfd359ce5ee0 clang -m32 -O2 -mretpoline
+32 k_compare_i32 300 0x62c0e6db60bd505f 0xd49192e9ddd70260 gcc -m32 -O2 -march=i686 -minline-all-stringops -mstringop-strategy=rep_byte
+32 k_dense_switch 100 0x3e26ea1a8a29a45f 0xb43fee81f91d8a48 gcc -m32 -O2 -march=i686 -minline-all-stringops -mstringop-strategy=rep_4byte
+32 k_u8_map 64 0xa4cac030c99bdcbf 0x9ad199e9edd5d720 clang -m32 -O2 -march=pentium-mmx
+32 k_linear_f32 100 0xaa0d951af0de2772 0x54b4c225adab0541 gcc -m32 -O3 -march=x86-64-v2 -mfpmath=sse
+32 k_folding 100 0x9c500477410ac3a0 0x52bf16b16cc05181 clang -m32 -O3 -march=icelake-server
+32 k_sse2 64 0x10d67cc042f62cb6 0xf94f3b12201bb0a8 gcc -m32 -O0 -march=x86-64-v3 -mfpmath=sse
+32 k_bit_tricks 9 0x7f05d5540a01cbed 0x3c342cc742b49535 gcc -m32 -O3 -msse2 -mfpmath=387
+32 k_u8_choose 300 0x6b76c573b3f9799a 0x98750329a139d366 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_divide_u16 64 0x448b26a8240d7b2f 0x97b9d8a51e434916 gcc -m32 -O2 -fPIC
+32 k_dynamic_stack 9 0x3bec14092f79b0da 0x6057643c20e12125 clang -m32 -O3 -march=x86-64-v2
+32 k_specials_f64 100 0x1ca321798bab8f8e 0xe69b4bc595648383 gcc -m32 -O2 -march=k6
+32 k_compare_u16 24 0xa52dc4eb3734f0a 0x6add70e55b2e2788 clang -m32 -O2 -mregparm=3
+32 k_crc 300 0xd353cef17a938a0b 0x2595ec5c3841234b gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_i16_reduce 300 0x7085f9f6f1ac1016 0xb7c7bb126fdef779 gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_fused 9 0x5536a3c33d33c700 0x8eebdab2b33b9006 clang -m32 -O0 -march=x86-64-v4
+32 k_mixed_loops 100 0xf6d56c04c3077105 0x80acbdf1a093032d clang -m32 -O3 -march=icelake-server
+32 k_u32_reduce 100 0xa75c8df914c0ad15 0x4d5703118f2b04e3 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_soft_float 100 0xc8bcfa7b546d0eb5 0xa17c195702302982 gcc -m32 -Oz
+32 k_decimal 100 0x9625f56c1e4582be 0x4b5e4f1dc7820f0e gcc -m32 -O2 -march=i686 -mno-fancy-math-387 -malign-double
+32 k_i32_choose 24 0xc4d0ed2e4fdcbb50 0x199f6c14816b821c clang -m32 -O3 -march=x86-64-v3
+32 k_random_f1138 24 0x8cb63e9751c3ed0d 0x9d32052477877c2f gcc -m32 -O2 -msse2 -fzero-call-used-regs=all
+32 k_multiplies 100 0xa63bc808284b9cd0 0x7bdf1943a5b76ba4 clang -m32 -O3 -march=x86-64-v4
+32 k_md4_md5 100 0x34f74aa930ebb42a 0x40459b2d73e27b0f clang -m32 -O0 -march=i686
+32 k_i32_choose 300 0x4395f069b56e59fd 0x1ff972087ce655a gcc -m32 -O3 -march=x86-64-v2 -mfpmath=sse
+32 k_graph 100 0x8b02e122a69e3ac9 0xe6e00c65178f2664 gcc -m32 -O2 -march=pentium4 -mfpmath=sse
+32 k_carryless 300 0x74d38d04764baea3 0xe2258bbb108ae074 gcc -m32 -O2 -march=i686 -mno-fp-ret-in-387
+32 k_conversions 100 0xb94528b0e12c8e83 0xb773eba0913912df clang -m32 -Oz -msse2
+32 k_linear_f64 300 0x75c9a244b24086ca 0x3bd23c44b436896b gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_i16_map 300 0xf13d929b2b07dedf 0x807120f147597688 gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_i8_choose 24 0x35813f1d9cd76f00 0xe52c7adcb7e07abb clang -m32 -O3 -march=x86-64-v2
+32 k_avx2 24 0x793b3d8ebbd6b162 0xb44ca19366456ce3 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_specials_f32 24 0xf66950d7782cf38f 0xe01940af9b0ae57c gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_fast_hashes 100 0x4b7fff8062613f66 0xcfa4e938f3ed55ad gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_random_f909 9 0xf4259a5f4e8d4cc2 0xd41b116c0d8c4aa2 clang -m32 -O2 -ftrapv
+32 k_crc 300 0xd353cef17a938a0b 0x2595ec5c3841234b clang -m32 -O3 -march=x86-64-v2
+32 k_u32_move 100 0x75960768569dd8fa 0xe952ccc13964d20c gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_rounding_f32 24 0x48daf8b14703b74b 0x43874d7894715d78 gcc -m32 -O0 -march=x86-64-v3 -mfpmath=sse
+32 k_random_f1155 24 0x6f8086d2e22e5c58 0x4b07dece6843846d gcc -m32 -O2 -mindirect-branch=thunk -mfunction-return=thunk
+32 k_threaded_code 9 0x746109163d0d326f 0x8eca534a60a0ca72 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_loops_f64 300 0x4dc86c20ac070d03 0xdefe8aaeab244e72 gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_u16_move 300 0xdc29d9c19ca618fe 0x767ec4be0da13052 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_divide_u64 9 0x10dd800d1dfd853b 0x5bb5942891a6b5ad clang -m32 -O0
+32 k_random_f898 64 0x60be061c989ce44d 0xc760a4a296d7dbdc clang -m32 -O2 -march=i386
+32 k_unicode 64 0xbc691abc310ca1b4 0x94b91bef9a4b46d4 gcc -m32 -O2 -march=i686 -fzero-call-used-regs=all
+32 k_i64_reduce 100 0x1fa51e5cffd5e0d0 0xd2ba1eeaf8ae521 clang -m32 -O3 -march=x86-64-v4
+32 k_float_calls 100 0x2247f6f3c739f052 0xd0a00f0d99da6a51 gcc -m32 -O2 -ftrapv
+32 k_random_f573 24 0x717036283e2cf904 0xd1578859be660e64 clang -m32 -O3 -march=icelake-server
+32 k_string_scans 24 0x49e96a27a435dafb 0x930d891c6927881c gcc -m32 -O3 -march=x86-64-v2 -mfpmath=sse
+32 k_vector_floats 64 0xc0d944fb9bc662ea 0x558f73c5d8968c33 gcc -m32 -O2 -msse2 -fzero-call-used-regs=all
+32 k_loops_f64 300 0x4dc86c20ac070d03 0xdefe8aaeab244e72 clang -m32 -O3 -march=x86-64-v3
+32 k_random_i839 9 0x5e08b511e06fb4c9 0xde2efbb7428521b4 gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_conversions 300 0xfc298753c59d3ea4 0x2a74c53025efc710 gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_queens 64 0xbb9389b96505081a 0xac3a493ed3588d11 gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_fused 9 0x5536a3c33d33c700 0x8eebdab2b33b9006 clang -m32 -O3 -march=x86-64-v3
+32 k_hilbert 100 0x1406f2bc6bba3887 0x7ebe83a1cf336de5 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_sse4 64 0xced91d2eedbd805b 0x685e7f0db9aef662 clang -m32 -O3 -march=x86-64-v2
+32 k_random_f94 24 0x221760ab408ebabe 0x2a385772570c4228 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse -mprefer-vector-width=512
+32 k_sort_heap 300 0x6ff84b66737798fd 0xa89eb46ea4c25a24 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_random_f67 64 0x2ed75fdfbcc47e32 0x7da3d681ab882a5e gcc -m32 -O2 -msse2 -mfpmath=sse
+32 k_u16_choose 9 0x2b603b45dd442c86 0xbe43f11fe73d04a6 clang -m32 -O3 -march=x86-64-v2
+32 k_colors 300 0xe186f81cfcd41ec 0xab4d342bf75a3881 gcc -m32 -O2 -march=k6
+32 k_u64_choose 300 0xf8a94f6c85d2ccb3 0x5674447edb53a688 clang -m32 -O3 -march=icelake-server
+32 k_json 9 0x2bd0269275ae7b2b 0xc700f5819467afa4 gcc -m32 -O3
+32 k_random_i337 9 0x60e233ce023c5b3d 0x5cd463cf2139519f gcc -m32 -O2 -march=x86-64-v3 -maes -mpclmul -madx
+32 k_life 24 0x54defa73cce19507 0xe99528b59273e54b gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_divide_i8 100 0xd3c072418e629a4 0x90076b37bfff2539 clang -m32 -O3 -march=icelake-server
+32 k_loops_f64 300 0x4dc86c20ac070d03 0xdefe8aaeab244e72 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_random_f449 100 0x5d47bf21051f01f8 0xc810c50f29928685 gcc -m32 -O2 -march=x86-64-v3 -maes -mpclmul -madx
+32 k_widths 24 0x2f480942e66e239e 0x41904a0636aa0397 clang -m32 -O3 -march=icelake-server
+32 k_fast_hashes 100 0x4b7fff8062613f66 0xcfa4e938f3ed55ad clang -m32 -O3 -march=x86-64-v4
+32 k_guarded 9 0x85e02e2723efee92 0x369585203d12f9c6 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_vector_floats 64 0xc0d944fb9bc662ea 0x558f73c5d8968c33 clang -m32 -O0 -march=x86-64-v4
+32 k_loops_f32 9 0xdada61d08d30dd84 0x6a3ade862bcc2c73 clang -m32 -O3 -march=x86-64-v2
+32 k_checked_u64 64 0x2c1122c681d2b91c 0xd639d67a7bfa4dba gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_sse4 64 0xced91d2eedbd805b 0x685e7f0db9aef662 clang -m32 -O3 -march=x86-64-v3
+32 k_bit_fields 64 0x75b49ac0d1aa166 0xd35862f1d6b8cd2c gcc -m32 -Oz
+32 k_i8_map 100 0x64fbaeeae7433dbc 0xd4396353407e7d4d clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_string_search 300 0xac35c8b5597fd946 0x3e1081f0f016b168 gcc -m32 -O2 -march=i686 -minline-all-stringops -mstringop-strategy=rep_4byte
+32 k_crc 300 0xd353cef17a938a0b 0x2595ec5c3841234b clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_i8_move 300 0xd8c0855806011665 0xbafaec894d9ae3f5 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_u8_reduce 100 0x70208a3e339f86 0xdcd70905e7ce8a78 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_divide_i16 100 0x8c8c6d55b5ec5087 0x2584739deb714c53 gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_sse2 64 0x10d67cc042f62cb6 0xf94f3b12201bb0a8 clang -m32 -O3 -march=x86-64-v3
+32 k_elementary_f32 9 0xbb12ce7d45ed8249 0xe4189de9293feec4 clang -m32 -O3 -march=x86-64-v2
+32 k_random_i621 100 0xb85ecd81d16c1938 0x83302da3ed23383f gcc -m32 -Oz
+32 k_u64_reduce 64 0xdd1c7d0edc067ec5 0xc08747068489716f gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_loops_f64 300 0x4dc86c20ac070d03 0xdefe8aaeab244e72 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_u64_move 100 0x4b659eeb2dfa638f 0x6d15bf780256d565 gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_sha512 24 0x7c0c504b1ddfe7c6 0xc6cccb56e74fd114 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_extended_specials 300 0xc020d54200a2a0cc 0x8169a1cc90cdb8cb gcc -m32 -O2 -march=k8 -mno-3dnow -mfpmath=sse
+32 k_random_f943 64 0xc45fe5b51fe1c3bd 0xd31afc70295b180c clang -m32 -O3 -march=icelake-server
+32 k_random_i313 24 0x413fbe6c07c8df26 0x572955241e1efec3 gcc -m32 -Os -march=i386
+32 k_random_f819 300 0x8fec70f75c998d08 0x7786d6b0eab3d59d gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_random_f1008 24 0x1c8a71ea84bf4f59 0xe5f00cd45898c9a3 gcc -m32 -O2 -march=k6
+32 k_checked_u16 100 0x87f944adda15babf 0x5f781a48e39f4ae8 clang -m32 -Oz -msse2
+32 k_life 24 0x54defa73cce19507 0xe99528b59273e54b clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_blake 24 0xf3461a66efe7df9c 0x8a64893c1300328d gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_calling_conventions 300 0x97a75c5997d6a92c 0x4bec8718316b6cb1 clang -m32 -O3 -march=x86-64-v3
+32 k_divide_i32 9 0xd65635d899ed520c 0x60efd59418bdb44a clang -m32 -O3 -march=x86-64-v2
+32 k_random_i1036 300 0x289a63125de2e8db 0xf70f663110321e83 gcc -m32 -Oz
+32 k_conversions 100 0xb94528b0e12c8e83 0xb773eba0913912df clang -m32 -O3 -march=x86-64-v3
+32 k_sse2 64 0x10d67cc042f62cb6 0xf94f3b12201bb0a8 clang -m32 -O0 -msse2
+32 k_simulation_f32 100 0x9d1c4ce3b4c9d946 0xbe16d54b2fd872d5 clang -m32 -O3 -march=x86-64-v2
+32 k_vector_floats 64 0xc0d944fb9bc662ea 0x558f73c5d8968c33 gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_loops_f32 9 0xdada61d08d30dd84 0x6a3ade862bcc2c73 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_decimal 100 0x9625f56c1e4582be 0x4b5e4f1dc7820f0e clang -m32 -O2 -fsanitize=undefined -fsanitize-trap=undefined
+32 k_atomic_u64 24 0x1fd0db99914aa215 0xe2a53abde6116de8 clang -m32 -Oz -msse2
+32 k_sort_i8 64 0x22e987517895de6b 0x84bf3dea7d9c2733 gcc -m32 -O0
+32 k_avx512_later 64 0x7f0ee4db99eec9d8 0xc76da534e3941b9c gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_u8_choose 300 0x6b76c573b3f9799a 0x98750329a139d366 gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_divide_i64 64 0x106370b04abc3151 0xcf5167149ef8e77a gcc -m32 -O2 -msse2 -mfpmath=sse
+32 k_carryless 300 0x74d38d04764baea3 0xe2258bbb108ae074 clang -m32 -O3 -march=x86-64-v3
+32 k_random_i500 24 0xb199278c9e1483f8 0xc339d1d3c20d38af gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_sort_u16 9 0xa9f85f5c1f98a0f4 0xcf84eecfd4121fab gcc -m32 -O2 -march=pentium4 -mfpmath=sse
+32 k_guarded 9 0x85e02e2723efee92 0x369585203d12f9c6 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_random_i339 300 0x5eaeedf74330651a 0x9b09f1706ec347f9 gcc -m32 -O2 -march=x86-64-v3 -maes -mpclmul -madx
+32 k_i8_choose 24 0x35813f1d9cd76f00 0xe52c7adcb7e07abb gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_u16_reduce 100 0x5fd39cd0d2c4c327 0xeecce5aa04f4947d gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_mixed_loops 64 0x3a4d257b408ad052 0x33883df7800ed063 clang -m32 -O3 -march=x86-64-v2
+32 k_signal_f64 24 0xe6e4cffefd2ae44e 0xe57fc33031d00d14 gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_random_f469 64 0x305645a15f358a5b 0xf02a03e3d7a0a7af clang -m32 -Oz -msse2
+32 k_i8_reduce 300 0xbab3df87041ff25b 0x3b6821313d2fe23e gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_i64_map 300 0xebd05740a7f7beff 0x59aced71e8836bd2 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_u16_choose 9 0x2b603b45dd442c86 0xbe43f11fe73d04a6 gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_divide_i8 100 0xd3c072418e629a4 0x90076b37bfff2539 gcc -m32 -O2 -march=k6
+32 k_rounding_f64 9 0xe2a6be8bfd11570b 0xeefc97d1cdeff2a3 gcc -m32 -O0 -march=x86-64-v3 -mfpmath=sse
+32 k_u64_move 100 0x4b659eeb2dfa638f 0x6d15bf780256d565 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_elementary_f64 9 0xf864dc7576552428 0x5149fea468396591 clang -m32 -O3 -march=x86-64-v3
+32 k_small_ciphers 9 0x5fd291c24f995861 0x14b974f3c7e2c3c7 gcc -m32 -O0 -march=i386
+32 k_random_i549 300 0x802e0c5c9baea18f 0x954490211d6d75c2 clang -m32 -O3 -march=i686 -ffast-math -mrecip=none
+32 k_random_f384 24 0xcc431328fd78645e 0xffed32032fe4aa9a gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_linear_f64 300 0x75c9a244b24086ca 0x3bd23c44b436896b clang -m32 -O3 -march=x86-64-v3
+32 k_gcd 9 0x6f1315a23a3f26ab 0x4c1e9077e391ff86 gcc -m32 -O0 -march=i386
+32 k_string_search 300 0xa16cde6e27728d09 0xc1f115b0449aee7a clang -m32 -O3 -march=x86-64-v4
+32 k_sha512 24 0x7c0c504b1ddfe7c6 0xc6cccb56e74fd114 gcc -m32 -O2 -march=k6
+32 k_i32_choose 24 0xc4d0ed2e4fdcbb50 0x199f6c14816b821c gcc -m32 -O2 -march=x86-64-v3 -maes -mpclmul -madx
+32 k_filters 9 0x2741dba5f351487b 0xc94fdc094190f98f clang -m32 -O3 -march=icelake-server
+32 k_half 300 0x2dc88196f349266e 0x4f581d837d94472c clang -m32 -O3 -march=x86-64-v4
+32 k_guarded 9 0x85e02e2723efee92 0x369585203d12f9c6 gcc -m32 -O3 -march=x86-64-v2 -mfpmath=sse
+32 k_random_f833 100 0x65d4d289f4b5e85a 0xd316a7b05b242bbd gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_chacha 9 0x9d70562ead00deb0 0x4145a5281bc24174 clang -m32 -O3 -msse2
+32 k_montgomery 64 0x9db58d3364374812 0x44d22eb94db87f15 gcc -m32 -O3 -march=x86-64-v2 -mfpmath=sse
+32 k_checked_i8 300 0xc1d83b9863835da1 0x6e391278f5eeac41 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_random_i60 64 0x7afc02f7801776b8 0xf1adca6c77c05f9e clang -m32 -O2 -march=i586
+32 k_signal_f32 9 0x740ca3f6804cfbd 0x57d2e31d2ba592ac gcc -m32 -O2 -march=i586
+32 k_narrow 100 0x6b0749d7215ff0f 0xe808f6e7f379e0ce gcc -m32 -O2 -march=k6
+32 k_colors 300 0xe186f81cfcd41ec 0xab4d342bf75a3881 gcc -m32 -O2 -march=x86-64-v3 -maes -mpclmul -madx
+32 k_avx2 24 0x793b3d8ebbd6b162 0xb44ca19366456ce3 clang -m32 -O3 -march=x86-64-v3
+32 k_sort_i32 64 0xf4368d9bd5c03f7b 0xd1ffe20d84445830 clang -m32 -O3 -march=x86-64-v4
+32 k_bit_loops 64 0x4c36c4b7a21e856d 0x2f163331693b5884 clang -m32 -O3 -march=icelake-server
+32 k_random_i1142 64 0x77ae3c945e89e313 0x808c610d56087a47 gcc -m32 -O2 -msse2 -fzero-call-used-regs=all
+32 k_sse2 64 0x10d67cc042f62cb6 0xf94f3b12201bb0a8 clang -m32 -O3 -march=icelake-server
+32 k_divide_u64 9 0x10dd800d1dfd853b 0x5bb5942891a6b5ad gcc -m32 -Oz
+32 k_i32_reduce 24 0xe8c006e0074f861b 0x8ca985dbf32621ab clang -m32 -O3 -march=x86-64-v2
+32 k_random_i394 9 0x71eae936e94c4ccf 0x5cbc3fda4d507094 clang -m32 -O2 -march=i686
+32 k_random_f530 9 0x156e10553c0287e6 0xa12fc98104f3da9c gcc -m32 -O2 -march=k6
+32 k_funnel 100 0xad2087dcd5f7a03a 0x435615b8f83a97cf gcc -m32 -O3 -march=x86-64-v2 -mfpmath=sse
+32 k_loops_f32 24 0x1b0f28a638a55028 0x45e19edc58b4fb66 clang -m32 -O3 -march=x86-64-v3
+32 k_random_f3 24 0x389d7aa678f2eda5 0x825b01dc855f61ea gcc -m32 -O2 -mstackrealign -fno-omit-frame-pointer
+32 k_bignum_divide 9 0x66c3569e02630a10 0xab043e080edaf317 gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_carry_u64 64 0x670f814f6496c30a 0x601fb0d95c1a7eaf clang -m32 -O3 -march=x86-64-v4
+32 k_soft_float 64 0xc5b876b1c5f5229f 0xfbd714bfff615644 clang -m32 -O2 -fPIC
+32 k_signal_f64 24 0xe6e4cffefd2ae44e 0xe57fc33031d00d14 clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_widths 300 0xefbaa5ff9561c3b0 0xd88a9f84a3bef5bd gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_random_i1122 100 0x451ac800fc8803fa 0x283df4bca107473f gcc -m32 -O2 -msse2 -fzero-call-used-regs=all
+32 k_extended 24 0x3b10fef73bf837c7 0x201de93b14ae3390 gcc -m32 -O2 -msse2 -mfpmath=sse
+32 k_random_i1175 24 0xfcc93c647c56a265 0xd688ffb38114ea83 gcc -m32 -Os -march=i386
+32 k_rounding_f32 24 0x48daf8b14703b74b 0x43874d7894715d78 gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_calling_conventions 300 0x97a75c5997d6a92c 0x4bec8718316b6cb1 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_random_f287 24 0x2cabe93a42a2cbed 0xa6eb2fe1079ebbea gcc -m32 -Os -march=i386
+32 k_elementary_f64 9 0xf864dc7576552428 0x5149fea468396591 gcc -m32 -O3 -msse2 -mfpmath=both
+32 k_shuffles_wide 64 0x8a6ba9fe20dea9fd 0xf4f74055bcc6e054 gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_u16_map 64 0x84ee6e1afc0e0e32 0xf815139515a77620 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_i16_move 100 0xb83306ea282ddca5 0x4fab72a18d952db8 gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_random_f245 300 0x345ffe7c301e1fe1 0x6e973df6f025a69a gcc -m32 -O2 -march=k6
+32 k_filters 9 0x2741dba5f351487b 0xc94fdc094190f98f gcc -m32 -O2 -march=x86-64-v3 -maes -mpclmul -madx
+32 k_sort_u64 300 0x2d5a9ab701129cfd 0x1d9ffc270932ce07 gcc -m32 -O3 -march=x86-64-v2 -mfpmath=sse
+32 k_i64_reduce 100 0x1fa51e5cffd5e0d0 0xd2ba1eeaf8ae521 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_life 24 0x54defa73cce19507 0xe99528b59273e54b gcc -m32 -O3 -march=x86-64-v2 -mfpmath=sse
+32 k_checked_u8 9 0x48ef4025b046d1fb 0x5a7b704317c10756 gcc -m32 -O2 -march=bonnell -mfpmath=sse
+32 k_i32_map 300 0xc752472b9712e68a 0x2432110954c557fa clang -m32 -O3 -march=x86-64-v2
+32 k_random_f553 64 0x40213f44c069145e 0xa3557d641abba0aa gcc -m32 -O2 -march=k6
+32 k_random_f841 64 0xfa9a3d94fd1dc235 0xdd876ccf02eee2ca gcc -m32 -O2 -march=k8 -mno-3dnow -mfpmath=sse
+32 k_keccak 64 0x570ba6d68e80cc7b 0x1f76a7befea582ff clang -m32 -O3 -msse2
+32 k_mixed_loops 64 0x3a4d257b408ad052 0x33883df7800ed063 gcc -m32 -O3 -march=x86-64-v3 -mfpmath=sse
+32 k_random_i383 9 0xeebe48140390681 0xe4b19fafadd300a7 gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_encodings 300 0x59b14ab4bf0a795a 0x2599fab327e7c7d3 clang -m32 -O3 -march=icelake-server
+32 k_mmx 300 0x9092adc3ea330b2a 0xbd9895f7974b983d clang -m32 -O2 -march=pentium-mmx
+32 k_calendar 9 0x764232986a19bdb5 0x96e7871809ed25a2 gcc -m32 -O2 -ftrapv
+32 k_extended 24 0x3b10fef73bf837c7 0x201de93b14ae3390 gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_random_i798 300 0xf4ba1eed74dec86c 0x500a55ce052f4365 gcc -m32 -O2 -march=pentium-mmx
+32 k_random_f896 24 0x768f4c38d70cb77d 0xeb64c75a06960d6e clang -m32 -O3 -march=x86-64-v4
+32 k_recursions 9 0xaa129867ab6ed84e 0xd5cb544ede27a659 gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_i64_move 64 0xc177cac9d0d17d37 0x8e6aa4f3b9a2637f gcc -m32 -O3 -march=x86-64-v2 -mfpmath=sse
+32 k_random_i85 24 0x65fe495d2f4f192 0x99dcd442393090a4 clang -m32 -O3 -march=x86-64-v4
+32 k_sort_i64 64 0x7024b3011c33fe33 0x2ef5e2078628223c clang -m32 -O3 -march=x86-64-v4
+32 k_random_i399 64 0x7dccd7abb4c8bd17 0x26e8c735cc035e76 gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_i16_map 300 0xf13d929b2b07dedf 0x807120f147597688 clang -m32 -O3 -march=x86-64-v4
+32 k_random_i25 24 0xa8ee0030109cd343 0x2b89cae04dd2d51d gcc -m32 -O2 -mstackrealign -fno-omit-frame-pointer
+32 k_dynamic_stack 9 0x3bec14092f79b0da 0x6057643c20e12125 gcc -m32 -O2 -march=k8 -mno-3dnow -mfpmath=sse
+32 k_random_i1051 100 0x18dc2c021c3a5885 0x7575b671598c55ca gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_i16_reduce 300 0x7085f9f6f1ac1016 0xb7c7bb126fdef779 gcc -m32 -O3 -msse2 -mfpmath=387
+32 k_random_i481 64 0xa03887f36b315825 0x2a6c5ca01c13c84c gcc -m32 -O3 -march=icelake-server -mfpmath=sse
+32 k_checked_i16 300 0x296d774c4b1d5084 0x4ead170774101204 clang -m32 -O3 -march=icelake-server
+32 k_compare_i8 9 0x6b764a567fd173ce 0xf3d008d1b2659bea gcc -m32 -O2 -march=x86-64-v3 -maes -mpclmul -madx
+32 k_linear_f32 100 0xaa0d951af0de2772 0x54b4c225adab0541 clang -m32 -O3 -march=x86-64-v2
+32 k_mandelbrot 100 0x89a180100ea57a1d 0x7b642f2f2c1560a clang -m32 -O2 -fsanitize=undefined -fsanitize-trap=undefined
+32 k_random_f580 24 0xac7f27d4c261556c 0x90b0af86a192d5a clang -m32 -O3 -march=icelake-server
+32 k_mixed_loops 64 0x3a4d257b408ad052 0x33883df7800ed063 clang -m32 -O3 -march=x86-64-v3
+32 k_random_i353 24 0x29ce33c0d8d0094 0xbbf00c070cce98c8 gcc -m32 -O2 -march=x86-64-v3 -maes -mpclmul -madx
+32 k_fixed_point 64 0x3183bbd93f7f206e 0x7543c8ac2cf7506 gcc -m32 -O2 -mregparm=3 -mrtd
+32 k_divide_i16 100 0x8c8c6d55b5ec5087 0x2584739deb714c53 clang -m32 -Oz -msse2
+32 k_unicode 64 0xbc691abc310ca1b4 0x94b91bef9a4b46d4 clang -m32 -Oz -msse2
+32 k_random_i633 100 0x4e0bc6c6907ac389 0xcb189528ed7ed28d clang -m32 -O3 -march=cascadelake -mprefer-vector-width=512
+32 k_calculator 64 0x3ba7e6cadda14a04 0x643b527043e66965 gcc -m32 -Oz
+32 k_linear_f32 100 0xaa0d951af0de2772 0x54b4c225adab0541 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_lz 300 0x521e3a11cda08b25 0x935dbad2bbb0bf2e gcc -m32 -O2 -march=k6
+32 k_random_f177 100 0xa0b04ce913fc4846 0xb51864ccef4ad793 gcc -m32 -O2 -mindirect-branch=thunk -mfunction-return=thunk
+32 k_compare_i64 100 0xc5910966e33eacb4 0xdde632b1e014bdad gcc -m32 -O3 -march=x86-64-v2 -mfpmath=sse
+32 k_u32_choose 100 0x8cbe13cadc0485d7 0x50e956a85d2c115 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_compare_u64 64 0xd48604b0e55f06b3 0x4730e4181e500e60 gcc -m32 -O3 -march=x86-64-v4 -mfpmath=sse
+32 k_checked_i8 300 0xc1d83b9863835da1 0x6e391278f5eeac41 clang -m32 -O2 -march=i386
+32 k_string_scans 24 0x49e96a27a435dafb 0x930d891c6927881c clang -m32 -O3 -march=x86-64-v4
+32 k_encodings 300 0x59b14ab4bf0a795a 0x2599fab327e7c7d3 gcc -m32 -O2 -march=cascadelake -mfpmath=sse
+32 k_carry_u16 64 0xc9af8879fbe86bac 0x97c98f476637a703 clang -m32 -O3 -march=x86-64-v3
+32 k_json 9 0x2bd0269275ae7b2b 0xc700f5819467afa4 clang -m32 -Oz -msse2
+32 k_divide_i16 100 0x8c8c6d55b5ec5087 0x2584739deb714c53 gcc -m32 -O3 -march=i486
+32 k_sort_u16 100 0x5a0614cf03ddb9eb 0x806103d440b3ba91 clang -m32 -O3 -march=x86-64-v4
+32 k_divide_u8 100 0x9f3ab49bc55f6e40 0x5b4bc71c6988f29 gcc -m32 -Oz
+32 k_simulation_f32 100 0x9d1c4ce3b4c9d946 0xbe16d54b2fd872d5 clang -m32 -O3 -march=x86-64-v4
+32 k_random_f865 100 0x32c2965164cd726a 0xea1e0d8f24574594 gcc -m32 -O2 -march=k8 -mno-3dnow -mfpmath=sse
+32 k_dynamic_stack 9 0x3bec14092f79b0da 0x6057643c20e12125 clang -m32 -O3 -march=x86-64-v4
+32 k_random_i1025 64 0x713d54edf37af87c 0xb116d5c38e6604d5 gcc -m32 -Oz
+32 k_random_i117 300 0x14776f46b5623374 0x941da9581da376d4 clang -m32 -O3 -march=x86-64-v4

@@ -2,8 +2,8 @@
 
 Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 
-- `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed; `Tables` parses the operation tables and `TableReplay` runs the model over them.
-- `X86` is a small executable model of the general-register instructions and the vector instructions of SSE to AVX2, FMA3 and F16C, floating point included, in 64-bit and in 32-bit user code. `Alu`, `Vector` and `Float` have the arithmetic as functions of bit vectors, `FloatVector` the elements of a floating-point instruction, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
+- `HwCorpus` reads the recorded corpus (`docs/spec/hardware-corpus-format.md`) without the emulator: `Rng` and `Derive` make the starting state from a seed, `Format` parses the files, `Integrity` checks every record against its own seed; `Tables` parses the operation tables and `TableReplay` runs the model over them; `Traces` and `TraceReplay` do the same for the single-step traces, `Vectors` and `VectorReplay` for the vector forms, and `OpcodeMap` for the opcode maps.
+- `X86` is a small executable model of the general-register instructions and the vector instructions of MMX, SSE to AVX2, FMA3, F16C, AES, SHA, GFNI, pclmulqdq and AVX-512, floating point included, in 64-bit and in 32-bit user code. `Alu`, `Vector` and `Float` have the arithmetic as functions of bit vectors, `FloatVector` the elements of a floating-point instruction, `State` the registers, flags, faults and memory accesses, `Insn` and `Decode` the encodings, `Step` one instruction. It is written from the SDM and the APM; the corpus judges it.
 - `X86/Proofs` has theorems about the model, for all inputs.
 
 `hwcorpus`, the program, runs the model on every recorded case and compares everything the processor left behind.
@@ -13,6 +13,9 @@ Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
     .lake/build/bin/hwcorpus counts ../crates/uemulator/src/cpu/hwcorpus/data
     .lake/build/bin/hwcorpus check ../crates/uemulator/src/cpu/hwcorpus/data [--fuel N] [--show N] [CATEGORY...]
     .lake/build/bin/hwcorpus tables ../crates/uemulator/src/cpu/hwcorpus/data [--full] [--executions N] [--show N] [PREFIX...]
+    .lake/build/bin/hwcorpus traces ../crates/uemulator/src/cpu/hwcorpus/data [--show N] [CATEGORY...]
+    .lake/build/bin/hwcorpus vectors ../crates/uemulator/src/cpu/hwcorpus/data [--show N] [FILE...]
+    .lake/build/bin/hwcorpus opcodes ../crates/uemulator/src/cpu/hwcorpus/data [--show N]
 
 `lean.sh --full` replays whole tables instead of a sample. `check` exits with 1 if a case fails or a record contradicts its seed. A case is one of:
 
@@ -25,6 +28,14 @@ Two libraries and a program, on plain Lean 4 (`lean-toolchain`), no Mathlib:
 
 `tables` decodes each table's instruction once and executes it for each set of inputs. Where the results were kept it compares every output, at 2048 executions spread over the table, and checks that the results have the recorded hashes; where they were not, a whole block has to have the recorded hash. `--full` runs every input of the tables that have fewer than 2^32, and blocks of the others.
 
+`traces` runs one instruction for every recorded step, always from the processor's state before it and never from the model's, and compares all of the state after it but for the bits the trace marks as undefined. A trace that ends where its case did is also compared with the case's own end (*whole*), which was recorded at full speed: that checks the recorder and no model.
+
+`vectors` runs one instruction from each starting state of the vector forms, with drawn MXCSR and x87 stacks among them, and compares the same state as `traces`.
+
+`opcodes` gives the decoder every encoding of the opcode maps: it must say #UD where the processor did and nowhere else.
+
+A case that starts with segments of its own (`segments`, `code16`) is read, checked against its seed and counted as not modelled.
+
 ## Undefined flags
 
 A status flag is an `Option Bool`: `none` is a flag the manuals leave undefined, not a guess and not the value one processor happens to give. An instruction that reads one stops the run as unspecified. At the end every flag the model defines is compared with the processor, also where the corpus masks it out, and the reports list the disagreements with the corpus's masks: flags it compares that the manuals leave undefined, and flags it masks that they define.
@@ -35,6 +46,10 @@ A status flag is an `Option Bool`: `none` is a flag the manuals leave undefined,
 
 rcpps, rsqrtps and the AVX-512 approximations are not there: their results are the processor's own.
 
+## EVEX
+
+`VecForm` has what the prefix adds to an instruction: the write mask and whether it zeroes, the bits of an element it counts, whether an element left out cannot fault, embedded rounding and sae. `Decode` says which of them an encoding may have. The instructions themselves are those of the VEX forms: `setVec` masks the result and `readElements` reads only what the mask selects. A gather or scatter that faults leaves the elements it has done and a mask that says which are left; `perform` runs those two outside `Exec`, whose stops have no state.
+
 ## Evidence and proof
 
 They answer different questions. The corpus says that a formula is what a processor computed, at the inputs it was given. A theorem says what the formula means at every input, and nothing about processors. `Alu.add` is one definition for every width, so each add, adc, inc, xadd and adcx in the corpus is evidence for the same few lines, and
@@ -42,12 +57,16 @@ They answer different questions. The corpus says that a formula is what a proces
 - `add_is_carry_chain_8` to `_64` prove that its result, CF, AF and OF are those of a ripple-carry adder;
 - `sub_is_add_complement` ties subtraction to it, and `add_adc_is_wide_add` proves that add and adc make a 128-bit addition;
 - `compare_decides_8` to `_64` prove that after `cmp a, b` the conditions b, be, l, le and the rest are the unsigned and signed comparisons their names say;
+- `step_length` proves that no instruction the model runs is longer than 15 bytes. That decoding has one answer needs no theorem: `decode` is a function;
+- `step_integer` proves that an instruction of the general registers, the flags and memory leaves the vector, mask and x87 registers, MXCSR and the code mode alone, whatever it is and its operands are;
+- `read_writeBytes_inside` and `_outside` prove that a store of up to 8 bytes puts those of its value in place and touches no other, in any `LawfulMemory`;
+- `Fp.add_comm` and `Fp.mul_comm` prove that sums and products do not depend on the order of their operands, value and exception flags, in every format and rounding mode, unless both are NaNs, where the first one's payload comes out;
 - `step_add_rax_rcx` is one whole instruction, from its bytes to the next state, for every state: the shape a proof about a program needs.
 
-The theorems over bit vectors are proved by `bv_decide`: a SAT solver whose certificate a verified checker accepts. They rest on the axiom `Lean.ofReduceBool`, which trusts Lean's compiler to have run that checker. There is no `sorry`.
+The theorems of `Carry` (`add_is_carry_chain_*`, `carry_chain_exists`, `sub_is_add_complement`, `add_adc_is_wide_add`) and `compare_decides_*` are proved by `bv_decide`: a SAT solver whose certificate a verified checker accepts. They rest on the axioms `Lean.ofReduceBool` and `Lean.trustCompiler`, which trust Lean's compiler to have run that checker. The others use at most Lean's three standard axioms, `propext`, `Quot.sound` and `Classical.choice`. There is no `sorry`.
 
 ## Growing it
 
 `step` is generic in its memory (`class Memory`), so a proof can use a function from addresses to bytes where the program uses the recorder's process. An instruction is a constructor in `Insn`, a line in `Decode`, a function in `Alu` or `Vector` if it computes something new, and a case in `exec`; `check` then says at once what the silicon thinks of it. The next gaps in the corpus's own terms are in the "why cases were not checked" list it prints.
 
-What it does not have: EVEX and the opmasks, gathers, MMX, x87 and segment state, far transfers, system instructions, I/O, alignment checks, debug traps, an FS base, more than one processor.
+What it does not have: x87 arithmetic, segment state, far transfers, system instructions, I/O, alignment checks, debug traps, an FS base, more than one processor.
