@@ -404,18 +404,25 @@ pub(crate) fn check(block: &Block) -> usize {
 /// The host registers `insn` writes. The guest's instructions that the generator uses on the host,
 /// too, or that the interpreter does for a block, are in here. `None` for one nobody looked at.
 fn writes(insn: &Insn) -> Option<u16> {
-    let rm = if insn.md == MODRM_MOD_REGISTER {
-        1 << insn.rm
-    } else {
-        0
-    };
-    let reg = 1 << insn.reg;
+    /// Of `Insn::op`, without its length; folds maps 5 and 6 on 1 and 2.
+    const MAP_AND_OPCODE: u16 = 0x3ff;
+    let register_form = insn.md == MODRM_MOD_REGISTER;
     if insn.evex {
-        // Only guests have it: the interpreter's converts and moves to general registers.
-        let op = insn.op & 0x3ff;
-        let general = matches!(op, 0x12c | 0x12d | 0x178..=0x17e | 0x1c5 | 0x314..=0x317);
-        return (!general).then_some(0);
+        return match insn.op & MAP_AND_OPCODE {
+            // cvt(t)ss2si, cvt(t)ss2usi and what shares their opcodes, pextrw
+            0x12c | 0x12d | 0x178..=0x17d | 0x1c5 => None,
+            // movd, movq, pextr, extractps: to memory only the store
+            0x17e | 0x314..=0x317 if register_form => Some(1 << (insn.rm & 15)),
+            // The rest is for vector and mask registers alone, but for kmov, which is VEX.
+            _ => Some(0),
+        };
     }
+    // Byte forms name ah, ch, dh and bh by the numbers of rsp to rdi.
+    let exchanges_bytes = matches!(insn.op, 0x86 | 0x1b0 | 0x1c0);
+    let size = if exchanges_bytes { 1 } else { insn.opsize };
+    let bit = |register| 1u16 << lower::named_register(insn, register, size).0;
+    let rm = if register_form { bit(insn.rm) } else { 0 };
+    let reg = bit(insn.reg);
     const RAX_RDX: u16 = 1 << RAX | 1 << RDX;
     match insn.op & !VEX_OP_FLAG {
         // cmpxchg, xadd, xchg, cmpxchg16b
@@ -454,8 +461,14 @@ fn writes(insn: &Insn) -> Option<u16> {
         0x344 | 0x3cc | 0x3df => Some(0),
         // kmov to a mask. Without the prefix it is setb.
         0x192 if insn.vex => Some(0),
-        // The string instructions
-        0xa4..=0xaf => Some(1 << RAX | 1 << RCX | 1 << RSI | 1 << RDI),
+        // movs and cmps, stos and scas, lods; the count only with a prefix, but that is no matter
+        0xa4..=0xa7 => Some(1 << RCX | 1 << RSI | 1 << RDI),
+        0xaa | 0xab | 0xae | 0xaf => Some(1 << RCX | 1 << RDI),
+        0xac | 0xad => Some(1 << RAX | 1 << RCX | 1 << RSI),
+        // xchg r8, rax: `written_registers` takes every 0x90 for a nop
+        0x90 if insn.rex & 1 != 0 => Some(1 << RAX | 1 << R8),
+        // mov from a control register, whose ModRM names a general register whatever mod says
+        0x120 => Some(1 << insn.rm),
         0x152 | 0x153 => Some(0),
         0xc9 => Some(1 << RSP | 1 << RBP),
         _ => written_registers(insn),
@@ -1229,5 +1242,80 @@ mod tests {
             let second = compiled.code.windows(2).rposition(|window| window == JS);
             compiled.code[second.unwrap() + 1] = JNS[1];
         });
+    }
+
+    /// The interpreter runs every opcode of every map that `writes` answers for. A register that
+    /// is missing there lets an unproven address through.
+    #[test]
+    fn the_interpreter_writes_no_register_that_is_not_listed() {
+        use crate::cpu::sys::{CR4_OSFXSR, CR4_OSXSAVE};
+        use crate::cpu::xsave::XCR0_SUPPORTED;
+        use crate::testkit::{CODE_BASE, Harness, SCRATCH, Stop};
+        const PADDED: usize = 32;
+        // Registers with high-byte names and without, rm = reg too, and memory at rbx + 0x40.
+        const FORMS: [&[u8]; 6] = [
+            &[0xc1],
+            &[0xe5],
+            &[0xcf],
+            &[0xfe],
+            &[0x43, 0x40],
+            &[0x6b, 0x40],
+        ];
+        let mut cases = Vec::new();
+        for opcode in 0..=255u8 {
+            for form in FORMS {
+                for prefix in [&[][..], &[0x66], &[0xf2], &[0xf3], &[0x48], &[0x66, 0x4d]] {
+                    for map in [&[][..], &[0x0f], &[0x0f, 0x38], &[0x0f, 0x3a]] {
+                        cases.push([prefix, map, &[opcode], form].concat());
+                    }
+                }
+                for map in 1..=3u8 {
+                    for pp in 0..4u8 {
+                        for w in [0, 0x80] {
+                            // vvvv is rcx, or none; 128 bits, which all have but a few.
+                            for vvvv in [0x70, 0x78] {
+                                let vex = [0xc4, 0xe0 | map, w | vvvv | pp, opcode];
+                                cases.push([&vex, form].concat());
+                                let evex = [0x62, 0xf0 | map, w | vvvv | 4 | pp, 0x08, opcode];
+                                cases.push([&evex, form].concat());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut harness = Harness::new(&[]);
+        let (mut ran, mut wrong) = (0, Vec::new());
+        for (at, mut code) in cases.into_iter().enumerate() {
+            code.resize(PADDED, 1);
+            let Ok(insn) = decode(&code) else { continue };
+            let Some(written) = writes(&insn) else {
+                continue;
+            };
+            let cpu = &mut harness.cpu;
+            cpu.cr4 |= CR4_OSXSAVE | CR4_OSFXSR;
+            cpu.xcr0 = XCR0_SUPPORTED;
+            for (register, value) in cpu.gpr.iter_mut().enumerate() {
+                *value = SCRATCH + 0x1_0101 * (register as u64 + 1) & !0x3f;
+            }
+            cpu.gpr[RCX as usize] = 3;
+            let before = cpu.gpr;
+            cpu.rip = CODE_BASE + (at * PADDED) as u64;
+            harness.write(CODE_BASE + (at * PADDED) as u64, &code);
+            if harness.run(1) != Stop::Limit {
+                continue;
+            }
+            ran += 1;
+            let changed = (0..16).filter(|&at| harness.cpu.gpr[at] != before[at]);
+            let changed = changed.fold(0u16, |mask, at| mask | 1 << at);
+            if changed & !written != 0 {
+                let code = &code[..insn.len as usize];
+                wrong.push(format!(
+                    "{code:02x?} wrote {changed:#06x}, not {written:#06x}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert!(ran > 10_000, "{ran}");
     }
 }
