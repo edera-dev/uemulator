@@ -73,6 +73,8 @@ After applying a record, set TF. The instruction's bytes are in memory at rip.
 
 **Which CPU.** `traces.bin`, `stepping.bin` and `programs32.bin` were recorded on family 6 model 207 stepping 2. Recording `traces.bin` again on model 85 stepping 7 gave the same bytes, both with and without `--compare-everything`: neither the undefined flags nor the choice of steps differ between the two.
 
+**What was replayed beyond the committed file.** Every step of all these categories up to 10,000 a case, recorded on the first CPU: 12,065 traces, 9,233,417 steps on the interpreter and 9,216,706 on the JIT. The same code from fresh states (`--seed`, up to 3,000 or 4,000 steps a case), on the second: 11,739 traces, 4,251,708 steps and 4,238,294. No step differed.
+
 ### Tables: exhaustive and grid inputs
 
 `data/tables.txt` and `data/tables.bin` (in `crates/uemulator/src/cpu/hwcorpus/`) hold one instruction each over many inputs: all of them where the space is small, a cross product of chosen values where it is not. 903 tables: 53 with 2^32 inputs each and 850 with 98,940,888 together. Every input's result went into a hash; 717 tables also keep every result, so most of them can be used without an x86 host.
