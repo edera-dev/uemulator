@@ -57,9 +57,13 @@ They answer different questions. The corpus says that a formula is what a proces
 - `add_is_carry_chain_8` to `_64` prove that its result, CF, AF and OF are those of a ripple-carry adder;
 - `sub_is_add_complement` ties subtraction to it, and `add_adc_is_wide_add` proves that add and adc make a 128-bit addition;
 - `compare_decides_8` to `_64` prove that after `cmp a, b` the conditions b, be, l, le and the rest are the unsigned and signed comparisons their names say;
+- `step_length` proves that no instruction the model runs is longer than 15 bytes. That decoding has one answer needs no theorem: `decode` is a function;
+- `step_integer` proves that an instruction of the general registers, the flags and memory leaves the vector, mask and x87 registers, MXCSR and the code mode alone, whatever it is and its operands are;
+- `read_writeBytes_inside` and `_outside` prove that a store of up to 8 bytes puts those of its value in place and touches no other, in any `LawfulMemory`;
+- `Fp.add_comm` and `Fp.mul_comm` prove that sums and products do not depend on the order of their operands, value and exception flags, in every format and rounding mode, unless both are NaNs, where the first one's payload comes out;
 - `step_add_rax_rcx` is one whole instruction, from its bytes to the next state, for every state: the shape a proof about a program needs.
 
-The theorems over bit vectors are proved by `bv_decide`: a SAT solver whose certificate a verified checker accepts. They rest on the axiom `Lean.ofReduceBool`, which trusts Lean's compiler to have run that checker. There is no `sorry`.
+The theorems of `Carry` (`add_is_carry_chain_*`, `carry_chain_exists`, `sub_is_add_complement`, `add_adc_is_wide_add`) and `compare_decides_*` are proved by `bv_decide`: a SAT solver whose certificate a verified checker accepts. They rest on the axioms `Lean.ofReduceBool` and `Lean.trustCompiler`, which trust Lean's compiler to have run that checker. The others use at most Lean's three standard axioms, `propext`, `Quot.sound` and `Classical.choice`. There is no `sorry`.
 
 ## Growing it
 
