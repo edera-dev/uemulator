@@ -10,4 +10,6 @@ import HwCorpus.TraceReplay
 import HwCorpus.OpcodeMap
 import HwCorpus.Vectors
 import HwCorpus.VectorReplay
+import HwCorpus.Integers
+import HwCorpus.IntegerReplay
 import HwCorpus.Approx

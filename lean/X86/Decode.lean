@@ -1290,6 +1290,7 @@ def twoByte (c : Context) (op : Nat) : Dec Insn := do
     if c.p.operandSize ∨ c.p.rep ≠ .none then unmodelled "opcode 0fc7"
     let m ← c.modrm
     match m.digit, m.rm with
+    | 1, .inr mem => return .cmpxchgPair (if c.p.wide then .b64 else .b32) mem
     | 4, .inr mem => return .state (.xsavec c.p.wide mem)
     | _, _ => unmodelled "opcode 0fc7"
   | 0xa3 => let m ← c.modrm; return .bit .bt w (c.rm w m) (c.reg w m)
@@ -2141,6 +2142,7 @@ def lockable : Insn → Bool
   | .unary _ _ dst => dst.isMem
   | .xchg _ a b => a.isMem ∨ b.isMem
   | .xadd _ dst _ | .cmpxchg _ dst _ => dst.isMem
+  | .cmpxchgPair .. => true
   | .bit op _ dst _ => op ≠ .bt ∧ dst.isMem
   | _ => false
 

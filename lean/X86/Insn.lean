@@ -376,6 +376,8 @@ inductive Insn where
   | xchg (w : Width) (a b : Operand)
   | xadd (w : Width) (dst src : Operand)
   | cmpxchg (w : Width) (dst src : Operand)
+  /-- cmpxchg8b and cmpxchg16b, on two numbers of `w`. -/
+  | cmpxchgPair (w : Width) (m : MemOperand)
   /-- The one-operand forms, on rdx:rax (ax for bytes). -/
   | wide (op : WideOp) (w : Width) (src : Operand)
   | imul (w : Width) (dst : Reg) (a b : Operand)
