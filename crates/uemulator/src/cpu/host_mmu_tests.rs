@@ -276,8 +276,9 @@ mod in_the_vm {
 
     use super::*;
     use crate::HostMmuMode;
-    use crate::jit::host_mmu::{MachineStatus, Policy, tests::vm_or_skip};
-    use crate::testkit::{R8, RAX, RCX, RDI, RSI, fake_bzimage, run_machine};
+    use crate::cpu::WallClock;
+    use crate::jit::host_mmu::{MachineStatus, Policy, biased, tests::vm_or_skip};
+    use crate::testkit::{R8, R9, RAX, RBX, RCX, RDI, RDX, RSI, Stop, fake_bzimage, run_machine};
 
     const COUNT: u64 = 1000;
     /// mov ecx, COUNT; mov [rdi+rcx*8], rcx; add rax, [rdi+rcx*8]; dec ecx; jnz back; hlt
@@ -357,5 +358,108 @@ mod in_the_vm {
         h.run_to_halt();
         assert_eq!((h.read_u64(PA), h.read_u64(NEW_PA)), (7, 7));
         assert!(status.runs() > 0);
+    }
+
+    /// A loop whose rounds each move `rdx` by less than `PROOF_REACH`, and that accesses memory in
+    /// its first round and its last. `Gen::vector_loop` makes a second copy of it for the rounds
+    /// after the first, which has to look at the address itself.
+    ///
+    /// mov ecx, 1; 1: sub rdx, STEP / 8; cmp ecx, 1; jne 2f; ACCESS; mov rcx, r8; sub rcx, 1;
+    /// jnz 1b; 2: sub rcx, 1; jnz 1b; inc r9; hlt
+    fn stepping_loop(access: [u8; 4]) -> Vec<u8> {
+        let mut code = vec![
+            0xb9, 0x01, 0x00, 0x00, 0x00, 0x48, 0x81, 0xea, 0xf8, 0xff, 0xff, 0x0f, 0x83, 0xf9,
+            0x01, 0x75, 0x0d,
+        ];
+        code.extend(access);
+        code.extend([
+            0x4c, 0x89, 0xc1, 0x48, 0x83, 0xe9, 0x01, 0x75, 0xe7, 0x48, 0x83, 0xe9, 0x01, 0x75,
+            0xe1, 0x49, 0xff, 0xc1, HLT,
+        ]);
+        code
+    }
+    const STEP: u64 = 0x0fff_fff8 * 8;
+    /// mov rax, [rbx + rdx * 8]
+    const LOAD: [u8; 4] = [0x48, 0x8b, 0x04, 0xd3];
+    /// mov [rbx + rdx * 8], rsi
+    const STORE: [u8; 4] = [0x48, 0x89, 0x34, 0xd3];
+    const MARKER: u64 = 0x4141_4141_4141_4141;
+
+    /// Makes `policy` see enough long stretches of `cr3`'s user code to choose the VM by itself.
+    fn train(policy: &mut Policy, cr3: u64) {
+        const LONG: u64 = 1 << 40;
+        policy.cpl_changes(0, USER_CPL, cr3, 0);
+        policy.cpl_changes(USER_CPL, 0, cr3, LONG);
+        assert!(policy.wants_direct(true, cr3));
+    }
+
+    /// User code goes in steps from an address it may use to that of `field`, the emulator's
+    /// memory as the VM has it. It must get the #PF that the guest's page tables have for it.
+    fn assert_user_code_faults_at(mode: HostMmuMode, access: [u8; 4], field: fn(&Cpu) -> u64) {
+        const PAGE_FAULT: u8 = 14;
+        const ERROR_USER: u32 = 1 << 2;
+        const ERROR_WRITE: u32 = 1 << 1;
+        /// Above the harness' RAM, where a load reads nothing and a store does nothing.
+        const FIRST: u64 = 1 << 28;
+        let Some((mut h, status)) = direct(&stepping_loop(access)) else {
+            return;
+        };
+        crate::cpu::legacy_support::make_identity_map_user_accessible(&mut h);
+        h.cpu.host_mmu_policy = Policy::new(mode, status.clone());
+        if mode == HostMmuMode::Auto {
+            train(&mut h.cpu.host_mmu_policy, h.cpu.cr3);
+            h.cpu.wall_clock = Some(WallClock::new(Arc::new(|| 0)));
+        }
+        let target = biased(field(&h.cpu));
+        assert!(target >> 63 != 0);
+        let rounds = (target.wrapping_neg() + FIRST).div_ceil(STEP);
+        h.cpu.set_cpl(USER_CPL);
+        h.cpu.gpr[RAX] = 0;
+        h.cpu.gpr[RBX] = target.wrapping_add(rounds * STEP);
+        h.cpu.gpr[RDX] = STEP / 8;
+        h.cpu.gpr[RSI] = MARKER;
+        h.cpu.gpr[R8] = rounds + 1;
+        h.cpu.gpr[R9] = 0;
+        let before = h.cpu.dr;
+        let stop = h.run(10_000_000);
+        // The least a guest could have got, whatever the run came to.
+        assert_ne!(
+            h.cpu.gpr[RAX], h.cpu.ram_base,
+            "the guest has a host pointer"
+        );
+        assert_eq!(h.cpu.dr, before, "the guest wrote to `Cpu`");
+        let write = if access == STORE { ERROR_WRITE } else { 0 };
+        let fault = Stop::Fault {
+            vector: PAGE_FAULT,
+            error_code: Some(ERROR_USER | write),
+            software: false,
+        };
+        assert_eq!((stop, h.cpu.cr2), (fault, target));
+        assert_eq!(h.cpu.gpr[R9], 0);
+        assert!(status.runs() > 0, "{}", status.report(mode));
+    }
+
+    fn address_of_ram_base(cpu: &Cpu) -> u64 {
+        &raw const cpu.ram_base as u64
+    }
+
+    fn address_of_dr0(cpu: &Cpu) -> u64 {
+        &raw const cpu.dr[0] as u64
+    }
+
+    #[test]
+    fn a_loop_of_user_code_reads_nothing_of_the_emulators() {
+        assert_user_code_faults_at(HostMmuMode::On, LOAD, address_of_ram_base);
+    }
+
+    #[test]
+    fn a_loop_of_user_code_writes_nothing_of_the_emulators() {
+        assert_user_code_faults_at(HostMmuMode::On, STORE, address_of_dr0);
+    }
+
+    #[test]
+    fn a_loop_of_user_code_that_the_policy_moved_reaches_nothing_of_the_emulators() {
+        assert_user_code_faults_at(HostMmuMode::Auto, LOAD, address_of_ram_base);
+        assert_user_code_faults_at(HostMmuMode::Auto, STORE, address_of_dr0);
     }
 }

@@ -1577,7 +1577,7 @@ impl JoinState {
     /// is decided on here too.
     fn fits(&self, other: &JoinState) -> bool {
         let &JoinState {
-            // `Gen::vector_loop` starts without these.
+            // `Gen::vector_loop` starts without these. It has to: nothing looks at them here.
             live: _,
             live_flags: _,
             stored_flags: _,
@@ -8227,7 +8227,9 @@ impl<'a> Gen<'a> {
         self.take_checked_state(&state);
     }
 
-    /// Goes on from what `state` says about vector registers and the checks they need.
+    /// Goes on from what `state` says about vector registers, the checks they need, and guest
+    /// addresses. The last is wrong for a way in that `state` was not made from (`Gen::enter_join`
+    /// has them all, `vector_loop` does not).
     fn take_checked_state(&mut self, state: &JoinState) {
         self.sse_gated = state.sse_gated;
         self.mmx_gated = state.mmx_gated;
