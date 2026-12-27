@@ -168,14 +168,15 @@ def readX87 (src : X87Operand) : Exec M (Option (Extended × Bool) × Option Add
   | .zero => return (some (Extended.zero false, false), none)
   | .float f m =>
     let a ← vectorAddress m .read (f.width / 8) false
-    return (some (Extended.ofFloat f ((readVector (← get).mem a (f.width / 8)).setWidth _)), some a)
+    return (some (Extended.ofFloat f ((readVector (← get).mem a (f.width / 8)).setWidth _)),
+      some (← offsetOf m))
   | .integer w m => return (some (Extended.ofInt (← readOperand w (.mem m)).toInt, false),
       some (← offsetOf m))
 
 /-- The ten bytes of an 80-bit operand, and where they are. -/
 def readTen (m : MemOperand) : Exec M (BitVec 80 × Option Address) := do
   let a ← vectorAddress m .read 10 false
-  return ((readVector (← get).mem a 10).setWidth 80, some a)
+  return ((readVector (← get).mem a 10).setWidth 80, some (← offsetOf m))
 
 def writeX87 (m : MemOperand) {w : Nat} (value : BitVec w) : Exec M Unit := do
   let a ← vectorAddress m .write (w / 8) false
@@ -328,7 +329,7 @@ def execX87Operation (insn : X87Insn) : Exec M (X87Report × Option Address) := 
       | .float f m => do
         let a ← vectorAddress m .read (f.width / 8) false
         let o := Extended.load f ((readVector (← get).mem a (f.width / 8)).setWidth _)
-        pure (some (o.value, X87Report.ofOutcome o), some a)
+        pure (some (o.value, X87Report.ofOutcome o), some (← offsetOf m))
       | _ => do
         let (value, address) ← readX87 src
         pure (value.map fun (value, _) => (value, noExceptions), address)

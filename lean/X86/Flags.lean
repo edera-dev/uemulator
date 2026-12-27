@@ -31,6 +31,10 @@ structure Flags where
   of : Flag
   /-- The direction flag, which nothing leaves undefined. -/
   df : Bool
+  /-- NT, with which iret would leave a task. -/
+  nt : Bool := false
+  /-- ID, which says by changing that there is cpuid. -/
+  id : Bool := false
 deriving DecidableEq, Repr, Inhabited
 
 inductive Condition where

@@ -13,12 +13,12 @@ def VectorRow.start (row : VectorRow) (state : Nat) : Hardware :=
   let s := (VectorState.derive row.x87Drawn row.shaped).run (row.seed.toUInt64 + state.toUInt64) |>.1
   let gpr := row.registers.foldl (fun gpr (register, value) => gpr.set! register value) s.gpr
   let gpr := if row.compat then gpr.map (· &&& 0xffffffff) else gpr
-  let selectors := Hardware.dataSelector
+  let selectors := ⟨dataSelector⟩
   { gpr, rip := codeBase.toUInt64, rflags := s.rflags, mxcsr := s.mxcsr
     x87 := { control := 0x37f, status := s.x87Status.toBitVec, valid := s.x87Tags.toBitVec
              registers := Vector.ofFn fun i => Hardware.bytesToBits 80 s.x87[i.toNat]! }
     zmm := s.zmm.map (vectorAt · 0), opmask := s.opmask
-    selectors := #[selectors, if row.compat then Hardware.codeSelector32 else Hardware.codeSelector64,
+    selectors := #[selectors, ⟨if row.compat then codeSelector32 else codeSelector64⟩,
       selectors, selectors, 0, 0]
     mem := { scratch := beforeWindow ++ s.window, code := row.code } }
 

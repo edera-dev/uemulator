@@ -69,6 +69,8 @@ def statusFlags : List (String × Nat × (Flags → Flag)) :=
   [("CF", 0, Flags.cf), ("PF", 2, Flags.pf), ("AF", 4, Flags.af), ("ZF", 6, Flags.zf),
    ("SF", 7, Flags.sf), ("OF", 11, Flags.of)]
 def directionBit : Nat := 10
+def nestedTaskBit : Nat := 14
+def identificationBit : Nat := 21
 
 /-- The 64 bytes at `offset`. -/
 def vectorAt (bytes : ByteArray) (offset : Nat) : BitVec 512 :=
@@ -78,17 +80,60 @@ def vectorAt (bytes : ByteArray) (offset : Nat) : BitVec 512 :=
 def freshX87 (control : Nat) : X86.X87 :=
   { control := .ofNat 16 control, status := 0, valid := 0, registers := .replicate 8 0 }
 
+/-! ### Linux's segments -/
+
+def codeSelector32 : BitVec 16 := 0x23
+def dataSelector : BitVec 16 := 0x2b
+def codeSelector64 : BitVec 16 := 0x33
+
+/-- The descriptors user code can find in Linux's GDT; those of the kernel and of the thread-local
+storage, which no case uses, matter only in that they cannot be loaded. -/
+def linuxTable : Array (BitVec 64) := #[
+  0, 0x00cf9b000000ffff, 0x00af9b000000ffff, 0x00cf93000000ffff,
+  0x00cffb000000ffff, 0x00cff3000000ffff, 0x00affb000000ffff, 0,
+  -- the task state segment and the LDT, of two entries each
+  0x00008b0000000000, 0, 0x0000820000000000, 0, 0, 0, 0, 0x0040f50000000000]
+
+/-- The selectors a process starts with, in the order es, cs, ss, ds, fs, gs. -/
+def startSelectors : X86.CodeMode → Array (BitVec 16)
+  | .long64 => #[0, codeSelector64, dataSelector, 0, 0, 0]
+  | _ => #[dataSelector, codeSelector32, dataSelector, dataSelector, 0, 0]
+
+/-- Segment registers loaded with `selectors`. The base of a null fs is the recorder's thread
+pointer, which is not recorded. -/
+def loadedSegments (tables : DescriptorTables) (selectors : Array (BitVec 16)) :
+    Vector SegmentRegister 6 := Vector.ofFn fun i =>
+  let selector := selectors[i.toNat]!
+  if isNull selector then { selector, baseKnown := i ≠ Segment.fs.index }
+  else match tables.find? selector with
+    | some d => Descriptor.loaded selector d
+    | none => { selector }
+
+def ordinaryTables : DescriptorTables := { global := linuxTable }
+
+/-- The selectors and tables of a case that starts with segments of its own. -/
+def ownSegments (segments : Array UInt64) : Array (BitVec 16) × DescriptorTables :=
+  let part (word i : Nat) : BitVec 16 := (segments[word]! >>> (16 * i).toUInt64).toUInt16.toBitVec
+  (#[part 0 3, part 0 0, part 0 1, part 0 2, part 1 0, part 1 1],
+   { global := linuxTable, localTable := (segments.extract 2 10).map (·.toBitVec) })
+
 def initialState (initial : Initial) (blob : ByteArray) (entry : Nat) : State ProcessMemory :=
   let bit (i : Nat) : Flag := some (initial.rflags >>> i.toUInt64 &&& 1 = 1)
+  let mode : X86.CodeMode := match initial.mode with | .long64 => .long64 | .compat32 => .compat32
+  let (selectors, tables) := if initial.segments.isEmpty then (startSelectors mode, ordinaryTables)
+    else ownSegments initial.segments
+  let segments := loadedSegments tables selectors
+  let cs := segments[Segment.cs.index]
+  let mode := (tables.find? cs.selector).elim mode Descriptor.mode
   { gpr := Vector.ofFn fun i => (initial.gpr[i.toNat]!).toBitVec
     vec := Vector.ofFn fun i => vectorAt initial.zmm (64 * i.toNat)
-    rip := BitVec.ofNat 64 (codeBase + entry)
+    rip := lowHalf (BitVec.ofNat 64 (codeBase + entry) - (if mode = .long64 then 0 else cs.base))
     flags := { cf := bit 0, pf := bit 2, af := bit 4, zf := bit 6, sf := bit 7, of := bit 11
                df := false }
     mxcsr := initial.mxcsr.toBitVec
     opmask := Vector.ofFn fun i => (initial.opmask[i.toNat]!).toBitVec
     x87 := freshX87 (initial.fcw.toNat)
-    mode := match initial.mode with | .long64 => .long64 | .compat32 => .compat32
+    mode, segments, tables
     mem := { scratch := initial.scratch, code := blob
              codeAlias := (initial.codeAlias.getD 0).toNat } }
 
@@ -127,6 +172,9 @@ def vectorOf : Exception → Nat × BitVec 32
   | .divide => (0, 0)
   | .breakpoint => (3, 0)
   | .invalidOpcode => (6, 0)
+  | .overflow => (4, 0)
+  | .bound => (5, 0)
+  | .segmentNotPresent code => (11, code)
   | .stack code => (12, code)
   | .protection code => (13, code)
   | .page code _ => (14, code)
@@ -188,7 +236,7 @@ def compare (case : Case) (initial : Initial) (e : Exception) (s : State Process
   let mut found := #[]
   let (vector, code) := vectorOf e
   -- The recorder reports the #GP of a hlt as the end, with rip after it.
-  let halted := vector = 13 && s.mem.byte s.rip.toNat = hltOpcode
+  let halted := vector = 13 && s.mem.byte s.codeWindow.1.toNat = hltOpcode
   let rip := if halted then s.rip + 1 else s.rip
   let hardware := match x.stop with | .halted => "hlt" | .fault => s!"vector {x.vector}"
   let model := if halted then "hlt" else s!"vector {vector}"
@@ -220,6 +268,8 @@ def compare (case : Case) (initial : Initial) (e : Exception) (s : State Process
         found := found.push s!"{name}{if compared then "" else " (not in the mask)"}: hardware {want}, model {value}"
     | none => if compared then disputed := disputed.push name
   if s.flags.df ≠ x.rflags.toNat.testBit directionBit then found := found.push "DF"
+  if s.flags.nt ≠ x.rflags.toNat.testBit nestedTaskBit then found := found.push "NT"
+  if s.flags.id ≠ x.rflags.toNat.testBit identificationBit then found := found.push "ID"
   -- The model has none of this state, so an instruction it knows must not have changed it.
   if x.mxcsr.toBitVec ≠ s.mxcsr then
     found := found.push s!"mxcsr: hardware {hex x.mxcsr.toNat}, model {hex s.mxcsr.toNat}"
@@ -237,15 +287,30 @@ def compare (case : Case) (initial : Initial) (e : Exception) (s : State Process
     if want ≠ have' then
       found := found.push s!"zmm{i}: hardware {hex want.toNat}, model {hex have'.toNat}"
   found := found ++ memoryDifferences s.mem x.regions
+  if let some (selectors, bases) := x.segments then
+    for (segment, i) in [Segment.cs, .ss, .ds, .es, .fs, .gs].zipIdx do
+      let (want, have') := (selectors[i]!.toBitVec, (s.segment segment).selector)
+      -- the return from the fault that ends a case may take the last bits of a null selector
+      if want ≠ have' && !(isNull want && isNull have') then
+        found := found.push s!"selector {i}: hardware {hex want.toNat}, model {hex have'.toNat}"
+    for (segment, i) in [Segment.fs, .gs].zipIdx do
+      let r := s.segment segment
+      if r.baseKnown && r.base ≠ bases[i]!.toBitVec then
+        found := found.push s!"base {i}: hardware {hex bases[i]!.toNat}, model {hex r.base.toNat}"
   return (found, disputed, extra)
 
+/-- How the source of a case starts whose result the manuals leave open, before the reason. -/
+def notCompared : String := "# not compared: "
+
 def Case.check (case : Case) (initial : Initial) (blob : ByteArray) (fuel : Nat) : Outcome :=
-  if !initial.segments.isEmpty then { verdict := .notModelled "segments of its own", steps := 0 } else
   match run fuel (initialState initial blob case.entry) with
   | .stopped verdict steps => { verdict, steps }
   | .exception e s steps =>
     let (differences, disputed, extra) := HwCorpus.compare case initial e s
-    { verdict := if differences.isEmpty then .passed else .failed differences
+    { verdict := if differences.isEmpty then .passed
+        else if case.source.startsWith notCompared then
+          .unspecified ((case.source.drop notCompared.length).takeWhile (· ≠ '\n'))
+        else .failed differences
       steps, disputed, extra }
 
 end HwCorpus

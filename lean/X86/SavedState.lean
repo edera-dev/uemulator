@@ -116,17 +116,23 @@ def loadXmm (image : Nat) : Exec M Unit := modify fun s =>
 
 /-- An image's address: misaligned is #GP before anything else is looked at. -/
 def stateAddress (m : MemOperand) (access : Access) (alignment count : Nat) :
-    Exec M (Through × Address) := do
-  let (through, a) ← addressOf m (access = .write)
+    Exec M Address := do
+  let (segment, offset) ← addressOf m
+  let a ← linearAddress segment access offset count
   if a.toNat % alignment ≠ 0 then raise (.protection 0)
-  checkAccess through access a count
-  return (through, a)
+  checkPages access a count
+  return a
+
+/-- The address of a component further on. -/
+def componentAddress (m : MemOperand) (access : Access) (offset count : Nat) : Exec M Address := do
+  let (segment, start) ← addressOf m
+  checkAccess segment access (start + BitVec.ofNat 64 offset) count
 
 def readAt (a : Address) (offset count : Nat) : Exec M Nat :=
   return readNat (← get).mem (a + BitVec.ofNat 64 offset) count
 
 def fxrstor (wide : Bool) (m : MemOperand) : Exec M Unit := do
-  let (_, a) ← stateAddress m .read 16 legacyBytes
+  let a ← stateAddress m .read 16 legacyBytes
   let image ← readAt a 0 legacyBytes
   let mxcsr := BitVec.ofNat 32 (image >>> (8 * 24))
   if mxcsr &&& ~~~(← get).processor.mxcsrMask ≠ 0 then raise (.protection 0)
@@ -180,7 +186,7 @@ def xsave (kind : SaveKind) (wide : Bool) (m : MemOperand) : Exec M Unit := do
   if !s.processor.tracksInitialState && r &&& ~~~used ≠ 0 then
     unspecified "whether a component is in use"
   let used := r &&& used
-  let (through, a) ← stateAddress m .write headerBytes (legacyBytes + headerBytes)
+  let a ← stateAddress m .write headerBytes (legacyBytes + headerBytes)
   let saved := if kind = .all then r else used
   if saved &&& x87Component ≠ 0 then saveX87 wide a
   if kind = .compacted then
@@ -192,7 +198,7 @@ def xsave (kind : SaveKind) (wide : Bool) (m : MemOperand) : Exec M Unit := do
       let offset := if kind = .compacted then compactedOffset r i else offset
       let (image, count) := componentImage s i
       if count ≠ 0 then
-        checkAccess through .write (a + BitVec.ofNat 64 offset) count
+        discard <| componentAddress m .write offset count
         writeAt a offset count image
   if kind = .compacted then
     writeAt a legacyBytes 16 (used.toNat + (r.toNat + 1 <<< compactedBit) <<< 64)
@@ -203,7 +209,7 @@ def xsave (kind : SaveKind) (wide : Bool) (m : MemOperand) : Exec M Unit := do
 def xrstor (wide : Bool) (m : MemOperand) : Exec M Unit := do
   let s ← get
   let r ← requested
-  let (through, a) ← stateAddress m .read headerBytes (legacyBytes + headerBytes)
+  let a ← stateAddress m .read headerBytes (legacyBytes + headerBytes)
   let present := BitVec.ofNat 64 (← readAt a legacyBytes 8)
   let layout := BitVec.ofNat 64 (← readAt a (legacyBytes + 8) 8)
   let compacted := layout.getLsbD compactedBit
@@ -233,7 +239,7 @@ def xrstor (wide : Bool) (m : MemOperand) : Exec M Unit := do
       let offset := if compacted then compactedOffset components i else offset
       let count := (componentImage s i).2
       if present.getLsbD i && count ≠ 0 then
-        checkAccess through .read (a + BitVec.ofNat 64 offset) count
+        discard <| componentAddress m .read offset count
         let image ← readAt a offset count
         modify (withComponent · i image)
       else modify (withComponent · i 0)
@@ -241,7 +247,7 @@ def xrstor (wide : Bool) (m : MemOperand) : Exec M Unit := do
 def execState (insn : StateInsn) : Exec M Unit := do
   match insn with
   | .fxsave wide m =>
-    let (_, a) ← stateAddress m .write 16 legacyBytes
+    let a ← stateAddress m .write 16 legacyBytes
     saveX87 wide a
     saveMxcsr a
     saveXmm a

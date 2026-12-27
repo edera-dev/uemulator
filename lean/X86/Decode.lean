@@ -1,7 +1,7 @@
 import X86.Insn
 
 /-!
-Bytes to an instruction, for 64-bit code and 32-bit compatibility-mode code. SDM vol. 2 chapter 2
+Bytes to an instruction, for 64-bit code and 32- and 16-bit code in protected mode. SDM vol. 2 chapter 2
 and appendix A.
 
 An opcode outside the modelled subset is `notModelled`, never #UD: only what the manuals say is
@@ -56,6 +56,12 @@ deriving Repr
 
 def Prefixes.rexBit (p : Prefixes) (bit : Nat) : Nat := (p.rex.getD 0) >>> bit &&& 1
 def Prefixes.wide (p : Prefixes) : Bool := p.rexBit 3 = 1
+
+def Prefixes.addressWidth (p : Prefixes) (mode : CodeMode) : Width :=
+  match mode, p.addressSize with
+  | .long64, false => .b64
+  | .long64, true | .compat32, false | .compat16, true => .b32
+  | .compat32, true | .compat16, false => .b16
 
 /-- The prefixes and the opcode byte after them. A REX prefix counts only right before the
 opcode; in 64-bit code the es, cs, ss and ds overrides do nothing. -/
@@ -119,11 +125,7 @@ def modrm (mode : CodeMode) (p : Prefixes) (r x b : Nat) (rmHigh : Nat := 0) (un
   let low := m &&& 7
   let reg := digit + 8 * r
   if mod = 3 then return { digit, reg, rm := .inl (low + 8 * b + 16 * rmHigh) }
-  let addressWidth : Width := match mode, p.addressSize with
-    | .long64, false => .b64
-    | .long64, true => .b32
-    | .compat32, false => .b32
-    | .compat32, true => .b16
+  let addressWidth := p.addressWidth mode
   let operand (base index : Option Reg) (scale : Nat) (displacement : BitVec 64)
       (ripRelative : Bool := false) : ModRM :=
     { digit, reg, rm := .inr { base, index, scale, displacement, ripRelative, addressWidth
@@ -154,20 +156,18 @@ structure Context where
 
 namespace Context
 
+/-- Whether operands are words: 66 chooses what is not the default of the code segment. -/
+def word (c : Context) : Bool := c.p.operandSize != (c.mode = .compat16 : Bool)
+
 /-- The width of an operand that is not a byte: REX.W wins over 66. -/
 def operandWidth (c : Context) : Width :=
-  if c.p.wide then .b64 else if c.p.operandSize then .b16 else .b32
+  if c.p.wide then .b64 else if c.word then .b16 else .b32
 
 /-- For push, pop, near branches and the rest of what defaults to 64 bits in 64-bit code. -/
 def stackWidth (c : Context) : Width :=
-  if c.p.operandSize ∧ !c.p.wide then .b16 else if c.mode = .long64 then .b64 else .b32
+  if c.word ∧ !c.p.wide then .b16 else if c.mode = .long64 then .b64 else .b32
 
-def addressWidth (c : Context) : Width :=
-  match c.mode, c.p.addressSize with
-  | .long64, false => .b64
-  | .long64, true => .b32
-  | .compat32, false => .b32
-  | .compat32, true => .b16
+def addressWidth (c : Context) : Width := c.p.addressWidth c.mode
 
 def width (c : Context) (op : Nat) : Width := if op &&& 1 = 0 then .b8 else c.operandWidth
 def hasRex (c : Context) : Bool := c.p.rex.isSome
@@ -210,6 +210,17 @@ def hex2 (n : Nat) : String :=
   let digits := (Nat.toDigits 16 n).asString
   if n < 16 then "0" ++ digits else digits
 
+/-- The segment registers by their encodings. -/
+def segments : List Segment := [.es, .cs, .ss, .ds, .fs, .gs]
+
+/-- lds and the others. -/
+def farPointer (c : Context) (segment : Segment) : Dec Insn := do
+  let w := c.operandWidth
+  let m ← c.modrm
+  let mem ← memOnly (c.rm w m)
+  if w = .b64 then unmodelled "a far pointer of 80 bits"
+  return .segment (.loadPointer w segment (reg4 m.reg) mem)
+
 /-- Group 3: F6 and F7. -/
 def group3 (c : Context) (op : Nat) : Dec Insn := do
   let w := c.width op
@@ -240,7 +251,12 @@ def group5 (c : Context) (op : Nat) : Dec Insn := do
     return .jmpIndirect w (c.rm w m)
   | 6 => if op = 0xfe then undefined else return .push c.stackWidth (c.rm c.stackWidth m)
   | 7 => undefined
-  | _ => if op = 0xfe then undefined else unmodelled "far branch"
+  | d =>
+    if op = 0xfe then undefined
+    let mem ← memOnly (c.rm w m)
+    -- Intel's processors have an offset of 64 bits here and AMD's do not
+    if w = .b64 then unmodelled "a far pointer of 80 bits"
+    return .segment (.farIndirect (d = 3) w mem)
 
 def stringRepeat (c : Context) : Repeat :=
   match c.p.rep with
@@ -254,7 +270,7 @@ def x87 (c : Context) (op : Nat) : Dec Insn := do
   let m ← c.modrm
   let done (insn : X87Insn) : Dec Insn :=
     return .x87 (BitVec.ofNat 11 ((op &&& 7) <<< 8 + modrmByte)) insn
-  let words := if c.p.operandSize then Width.b16 else .b32
+  let words := if c.word then Width.b16 else .b32
   /- /0 to /7 but for the comparisons: add, mul, sub, subr, div, divr. The opcodes whose destination
   is not ST(0) have the last four the other way round. -/
   let arithmetic (digit : Nat) (dst : Fin 8) (src : X87Operand) (pop swapped : Bool) : Dec Insn :=
@@ -377,11 +393,13 @@ def oneByte (c : Context) (op : Nat) : Dec Insn := do
     | 2 | 3 => let m ← c.modrm; return .alu kind w (c.reg w m) (c.rm w m)
     | 4 | 5 => return .alu kind w acc (← c.immediate w)
     | _ => if long then undefined else match op with
+      | 0x06 | 0x0e | 0x16 | 0x1e => return .segment (.push c.stackWidth (segments[op >>> 3]!))
+      | 0x07 | 0x17 | 0x1f => return .segment (.pop c.stackWidth (segments[op >>> 3]!))
       | 0x27 => return .bcd .daa
       | 0x2f => return .bcd .das
       | 0x37 => return .bcd .aaa
       | 0x3f => return .bcd .aas
-      | _ => unmodelled "segment push or pop"
+      | _ => unmodelled s!"opcode {hex2 op}"
   else if op < 0x50 then
     -- 64-bit code has REX here
     let w := c.operandWidth
@@ -401,12 +419,26 @@ def oneByte (c : Context) (op : Nat) : Dec Insn := do
     return .mov w (.reg (reg4 (c.opcodeReg op))) (.imm (← signed w.bytes))
   else if 0xd8 ≤ op ∧ op < 0xe0 then x87 c op
   else match op with
-  | 0x62 => if long then unmodelled "evex" else
+  | 0x60 => if long then undefined else return .pushAll c.stackWidth
+  | 0x61 => if long then undefined else return .popAll c.stackWidth
+  | 0x9a | 0xea =>
+    if long then undefined
+    let w := c.operandWidth
+    let offset := BitVec.ofNat 64 (← little w.bytes)
+    return .segment (.farBranch (op = 0x9a) w (BitVec.ofNat 16 (← little 2)) offset)
+  | 0xca => return .segment (.farReturn c.operandWidth (BitVec.ofNat 64 (← little 2)))
+  | 0xcb => return .segment (.farReturn c.operandWidth 0)
+  | 0xce => if long then undefined else return .into
+  | 0xcf => return .segment (.interruptReturn c.operandWidth)
+  | 0x8c | 0x8e =>
     let m ← c.modrm
-    if m.rm matches .inl _ then unmodelled "evex" else unmodelled "bound"
+    let some segment := segments[m.digit]? | undefined
+    if op = 0x8c then return .segment (.store c.operandWidth (c.rm c.operandWidth m) segment)
+    if segment = .cs then undefined
+    return .segment (.load segment (c.rm .b16 m))
   | 0x63 =>
-    if !long then unmodelled "arpl"
     let m ← c.modrm
+    if !long then return .segment (.adjustPrivilege (c.rm .b16 m) (c.reg .b16 m))
     let from' := if c.operandWidth = .b16 then Width.b16 else .b32
     return .extend true c.operandWidth from' (c.reg c.operandWidth m) (c.rm from' m)
   | 0x68 => let i ← c.immediate c.operandWidth; return .push c.stackWidth i
@@ -472,8 +504,7 @@ def oneByte (c : Context) (op : Nat) : Dec Insn := do
     return .mov w (c.rm w m) (← c.immediate w)
   | 0xc8 =>
     let size ← little 2
-    if (← byte) &&& 31 ≠ 0 then unmodelled "enter with a nesting level"
-    return .enter c.stackWidth (BitVec.ofNat 64 size)
+    return .enter c.stackWidth (BitVec.ofNat 64 size) ((← byte) &&& 31)
   | 0xc9 => return .leave c.stackWidth
   | 0xcc => return .int3
   | 0xd4 => if long then undefined else return .bcd (.aam (BitVec.ofNat 8 (← byte)))
@@ -976,6 +1007,17 @@ def vector (v : VecContext) (map op : Nat) : Dec Insn := do
     | .inr mem, 6 => if v.vex then undefined else return .state (.xsaveopt v.wide mem)
     | .inr mem, 7 => if v.vex then undefined else return .state (.flushLine mem)
     | _, _ => unmodelled name
+  | 1, 2, 0xae =>
+    let m ← v.modrm
+    match m.rm, m.digit with
+    | .inl r, d =>
+      if v.vex then unmodelled name
+      if d > 3 then unmodelled name
+      if v.c.mode ≠ .long64 then undefined
+      let segment := if d % 2 = 0 then Segment.fs else .gs
+      let w := v.generalWidth
+      return .segment (if d < 2 then .readBase w segment (reg4 r) else .writeBase w segment (reg4 r))
+    | _, _ => unmodelled name
   | 1, 1, 0xae =>
     let m ← v.modrm
     match m.rm, m.digit with
@@ -1224,6 +1266,19 @@ def twoByte (c : Context) (op : Nat) : Dec Insn := do
   else if 0xc8 ≤ op ∧ op < 0xd0 then return .bswap w (reg4 (c.opcodeReg op))
   else match op with
   | 0x0b => return .ud2
+  | 0x00 =>
+    let m ← c.modrm
+    if m.digit = 4 ∨ m.digit = 5 then return .segment (.verify (m.digit = 5) (c.rm .b16 m))
+    unmodelled "opcode 0f00"
+  | 0x02 => let m ← c.modrm; return .segment (.accessRights w (reg4 m.reg) (c.rm .b16 m))
+  | 0x03 => let m ← c.modrm; return .segment (.limitOf w (reg4 m.reg) (c.rm .b16 m))
+  | 0xa0 => return .segment (.push c.stackWidth .fs)
+  | 0xa1 => return .segment (.pop c.stackWidth .fs)
+  | 0xa8 => return .segment (.push c.stackWidth .gs)
+  | 0xa9 => return .segment (.pop c.stackWidth .gs)
+  | 0xb2 => farPointer c .ss
+  | 0xb4 => farPointer c .fs
+  | 0xb5 => farPointer c .gs
   -- prefetches, the reserved NOPs, endbr, and rdssp without a shadow stack
   | 0x0d | 0x18 | 0x19 | 0x1a | 0x1b | 0x1c | 0x1d | 0x1e | 0x1f => let _ ← c.modrm; return .nop
   | 0x01 =>
@@ -1272,6 +1327,7 @@ def twoByte (c : Context) (op : Nat) : Dec Insn := do
   | 0xc3 =>
     -- movnti: only between memory and a general register, without a mandatory prefix
     if c.p.rep ≠ .none ∨ c.p.operandSize then undefined
+    let w := if c.p.wide then Width.b64 else .b32
     let m ← c.modrm
     return .mov w (.mem (← memOnly (c.rm w m))) (c.reg w m)
   | _ => legacyVector c 1 op
@@ -1942,7 +1998,7 @@ def evexVector (v : VecContext) (e : EvexBits) (map op : Nat) : Dec Insn := do
 /-- The prefix 62 and what follows. In 32-bit code `first` tells it from bound. -/
 def evex (mode : CodeMode) (p : Prefixes) : Dec Insn := do
   let first ← byte
-  if mode = .compat32 ∧ first < 0xc0 then unmodelled "bound"
+  if mode ≠ .long64 ∧ first < 0xc0 then unmodelled "bound"
   if p.lock ∨ p.operandSize ∨ p.rep ≠ .none ∨ p.rex.isSome then undefined
   let second ← byte
   let third ← byte
@@ -2100,9 +2156,18 @@ def insn (mode : CodeMode) : Dec Insn := do
     | 0xc4 | 0xc5 =>
       let first ← byte
       -- in 32-bit code les and lds, unless the next byte is a register-form ModRM
-      if mode = .compat32 ∧ first < 0xc0 then unmodelled "les or lds"
+      if mode ≠ .long64 ∧ first < 0xc0 then
+        set (UInt8.ofNat first :: (← get))
+        return ← farPointer c (if op = 0xc4 then .es else .ds)
       vex mode p (op = 0xc4) first
-    | 0x62 => evex mode p
+    | 0x62 =>
+      if mode ≠ .long64 then
+        if let b :: _ ← get then
+          if b < 0xc0 then
+            let w := c.operandWidth
+            let m ← c.modrm
+            return .bound w (reg4 m.reg) (← memOnly (c.rm w m))
+      evex mode p
     | _ => oneByte c op
   if p.lock ∧ !lockable decoded then undefined
   return decoded
