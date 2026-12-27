@@ -413,11 +413,15 @@ fn round(env: &mut Env, range: Range, sign: bool, exponent: i32, significand: u1
         let tiny = !carries_to_normal;
         if tiny && !env.masked(EXCEPTION_UNDERFLOW) {
             env.flags |= EXCEPTION_UNDERFLOW;
-            // Past the reach of one wrap (only fscale gets there) the masked response follows,
-            // as for an overflow too large to wrap: the biased exponent would go negative and
-            // its top bit land in the sign.
             if range.wraps && exponent + WRAP_BIAS >= range.min_exponent {
                 return round_normal(env, range, sign, exponent + WRAP_BIAS, significand);
+            }
+            // Past the reach of one wrap (only fscale gets there) the result is zero, and for an
+            // overflow infinity, whatever the rounding control says (SDM vol. 1, 8.5.4 and 8.5.5).
+            if range.wraps {
+                env.flags |= EXCEPTION_PRECISION;
+                env.condition_1 = Some(false);
+                return Rounded::Zero;
             }
         }
         let shift = normal_shift.saturating_add((range.min_exponent - exponent) as u32);
@@ -469,6 +473,7 @@ fn round_normal(
         } else {
             env.flags |= EXCEPTION_PRECISION;
             let to_infinity = match env.rounding {
+                _ if range.wraps && !env.masked(EXCEPTION_OVERFLOW) => true,
                 ROUND_NEAREST_EVEN => true,
                 ROUND_DOWN => sign,
                 ROUND_UP => !sign,
@@ -1398,11 +1403,10 @@ mod tests {
     }
 
     // The unmasked-underflow wrap adds 24576 once; a value so tiny that the wrapped exponent is
-    // still out of range (only fscale gets there) takes the masked response instead, as an
-    // overflow too large to wrap does, rather than packing a negative biased exponent whose
-    // top bit lands in the sign.
+    // still out of range (only fscale gets there) becomes zero, rather than packing a negative
+    // biased exponent whose top bit lands in the sign.
     #[test]
-    fn an_underflow_too_deep_to_wrap_takes_the_masked_response() {
+    fn an_underflow_too_deep_to_wrap_is_zero() {
         let mut env = Env::new(ALL_MASKED & !EXCEPTION_UNDERFLOW);
         let tiny = scale(&mut env, ext(1.0), ext(-100_000.0));
         assert_eq!(tiny, raw(0, 0));
