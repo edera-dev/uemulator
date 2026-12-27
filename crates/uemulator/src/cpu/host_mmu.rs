@@ -10,13 +10,15 @@ use super::Cpu;
 
 #[cfg(host_mmu)]
 use super::{
-    LargeRegions, TLB_FLAG_USER, TLB_LARGE_REGION_SHIFT, USER_CPL,
+    Exception, LargeRegions, TLB_FLAG_USER, TLB_LARGE_REGION_SHIFT, USER_CPL,
     mem::{AccessKind, tlb_data_index, tlb_displaced_index, tlb_slot},
     modes::HOST_MMU_CODE_TAG,
     sys::CR4_SMAP,
 };
 #[cfg(host_mmu)]
 use crate::jit::host_mmu::{GUEST_LINEAR_LIMIT, HostMemory};
+#[cfg(host_mmu)]
+use crate::machine::ExitReason;
 
 #[cfg(host_mmu)]
 const PAGE_BYTES: u64 = super::PAGE_SIZE;
@@ -31,8 +33,9 @@ const FAULT_AROUND_LARGE_PAGES: u64 = 512;
 
 /// Instructions between two event checks while direct code runs on the realtime clock, in place of
 /// `EVENT_INTERVAL` to `MAX_EVENT_INTERVAL`: each check is a VM exit, which at those would eat what
-/// the VM gains. It bounds how late the vCPU takes a timer, an IPI or another vCPU's request to
-/// stop: some 25 microseconds.
+/// the VM gains. How late the vCPU takes a timer, an IPI or another vCPU's request to stop is up to
+/// the time these take, some 25 microseconds, and that of the exits on the way, which
+/// `EXITS_PER_RUN` bounds: one to three microseconds each, so some 100 more.
 #[cfg(host_mmu)]
 pub(super) const DIRECT_EVENT_INTERVAL: u64 = 65_536;
 
@@ -365,6 +368,29 @@ impl Cpu {
         let instructions = self.icount.wrapping_sub(icount);
         self.host_mmu_policy
             .ran(cr3, self.icount, instructions, counts);
+    }
+
+    /// The running direct code has cost so many exits that its deadline comes now, at the end of
+    /// its block once a helper has returned (`arch_x64::load_icount`, `arch_a64::reload_pinned`).
+    /// False on the virtual clock, where deadlines may not depend on exits and are close anyway.
+    pub(crate) fn end_direct_run(&mut self) -> bool {
+        if self.wall_clock.is_none() {
+            return false;
+        }
+        self.next_event = 0;
+        true
+    }
+
+    /// `HostMmu::run` failed: what ends the machine.
+    #[cold]
+    pub(crate) fn host_mmu_failed(&mut self, why: &str) -> Exception {
+        // Not left for anything to enter again.
+        self.host_mmu = None;
+        let message = format!("vCPU {}: the host MMU's VM failed: {why}", self.cpu_index);
+        if let Some(log) = &self.log {
+            log(&message);
+        }
+        Exception::Exit(ExitReason::Internal(message))
     }
 
     /// Goes on without the VM for the rest of the run.

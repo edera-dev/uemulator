@@ -43,8 +43,8 @@ impl core::ops::DerefMut for VcpuVm {
 impl Drop for VcpuVm {
     fn drop(&mut self) {
         let mut vm = self.0.take().unwrap();
-        // After a panic it may be in the middle of a run.
-        if vm.platform.is_none() || std::thread::panicking() {
+        // After an error or a panic it may be in the middle of a run.
+        if !vm.idle || std::thread::panicking() {
             return;
         }
         vm.tables.clear_guest();

@@ -44,7 +44,17 @@ Whenever the library removed or narrowed a mapping it sets `Mailbox::flush`, and
 
 - **Map and retry**: if the guest's page tables allow the access (`Cpu::translate`, which sets Accessed and Dirty and raises nothing here) and the page is RAM that may be accessed directly, the page goes into the VM's tables with the rights the soft TLB has for it, and the instruction runs again. Nothing about the instruction needs to be known.
 - **Recover**: everything else (a guest #PF, MMIO, a store to a page with code or to one the dirty log has not seen, an address that is not canonical) goes to the slow path the block already has for a soft TLB miss. The block records which host code belongs to which slow path (`FaultSite`), and `Jit::recovery_for` finds it.
-- A fault in the VM at an address that belongs to no site is a bug in the emulator, as SIGSEGV is in the soft tier.
+- A fault in the VM at an address that belongs to no site is a bug in the emulator, as SIGSEGV is in the soft tier. The code never goes on from it: the machine ends as below.
+
+## When a run fails
+
+An error of the hypervisor in the middle of a run (`KVM_RUN` with EFAULT or ENOMEM, an exit nobody asked for) or a fault without a site leaves the guest's registers in a VM that cannot be asked for them, maybe with an instruction half done, so the soft tier cannot take over. The machine ends, all vCPUs, with `ExitReason::Internal("vCPU N: the host MMU's VM failed: ...")`, and the log has the same line before the usual state dump. The guest's disks see what a power cut would do. Errors before a run (no VM, no room for a region) only turn the VM off.
+
+## Events and exits
+
+A run ends at the event deadline, `DIRECT_EVENT_INTERVAL` instructions away, or after `EXITS_PER_RUN` exits, whichever is first: code that calls a helper every few instructions would otherwise make tens of thousands of exits, up to 100 ms, with no timer, IPI or exclusive section served. The run then ends at the first block boundary after a helper; a fault past the bound maps its page but still takes the slow path, whose helper makes the code look. So an event waits up to some 25 microseconds of instructions plus some 100 of exits, by the policy's own 1 to 3 microseconds each. `Policy` judges after every run. On the virtual clock deadlines are 4,096 instructions apart and do not depend on exits.
+
+`Policy` remembers 16 address spaces per vCPU, in sets of four. One that is forgotten leaves its wait to the one that takes its place, so that more busy processes than places do not make the same bad candidate enter the VM in every time slice. A new process that gets a dead one's CR3 also gets its tier: nothing tells the two apart, and if the VM does not pay it is left within two windows of 512 exits.
 
 **Rule for lowerings:** from the first access of a site to its last, nothing may change that the slow path reads. The soft probe came before all of an instruction's accesses; the fault comes in the middle.
 

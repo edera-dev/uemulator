@@ -390,6 +390,23 @@ fn load_icount(a: &mut Asm, below: i32) {
     a.st(mem(RSP, below + ICOUNT_SLOT), other, 8);
 }
 
+/// For a call that leaves `Cpu::icount` alone, where `load_icount` cannot be: if the library ended
+/// the run (`Cpu::end_direct_run`), makes 0 the limit. Clobbers rcx.
+fn meet_moved_deadline(a: &mut Asm, below: i32) {
+    let count = mem(RSP, below + ICOUNT_SLOT);
+    let limit = mem(CPU, offset_of!(Cpu, icount_limit) as i32);
+    let done = a.label();
+    a.alu_mi(CMP, mem(CPU, offset_of!(Cpu, next_event) as i32), 0);
+    a.jcc(NE, done);
+    // Past its limit already, which may be `ICOUNT_LIMIT_EXIT_REQUESTED` and has to stay.
+    a.alu_mi(CMP, count, 0);
+    a.jcc(NS, done);
+    a.ld(RCX, limit);
+    a.alu_mr(ADD, count, RCX);
+    a.st_imm(limit, 0);
+    a.bind(done);
+}
+
 /// Stack bytes the call stubs reserve around their call: the 32 bytes of Win64 shadow space, plus
 /// 8 to bring rsp back to a multiple of 16 after the `call` that entered the stub (blocks call
 /// from an aligned rsp, see `emit_x64::FRAME`).
@@ -454,6 +471,9 @@ fn pure_call(a: &mut Asm, direct: bool) -> u64 {
     a.alu_ri(SUB, RSP, STUB_CALL_FRAME, true);
     call_rust(a, direct);
     a.alu_ri(ADD, RSP, STUB_CALL_FRAME, true);
+    if direct {
+        meet_moved_deadline(a, RETURN_ADDRESS_BYTES);
+    }
     for (guest, host) in clobbered() {
         a.ld(host, gpr_slot(guest));
     }

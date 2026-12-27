@@ -2070,7 +2070,13 @@ impl Cpu {
                 };
                 // `prepare_tier` made the VM and set its regions, and `self` is not used until it
                 // returns.
-                unsafe { HostMmu::run(self as *mut Cpu, &entry) }
+                match unsafe { HostMmu::run(self as *mut Cpu, &entry) } {
+                    Ok(exit_code) => exit_code,
+                    Err(why) => {
+                        self.in_generated_code = false;
+                        return Err(self.host_mmu_failed(&why));
+                    }
+                }
             }
             None => run_block(self as *mut Cpu, code, jump_cache, valid),
         };

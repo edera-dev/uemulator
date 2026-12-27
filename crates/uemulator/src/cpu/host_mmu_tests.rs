@@ -276,7 +276,7 @@ mod in_the_vm {
 
     use super::*;
     use crate::HostMmuMode;
-    use crate::cpu::WallClock;
+    use crate::cpu::{BeforeStep, WallClock, std_host_clock};
     use crate::jit::host_mmu::{MachineStatus, Policy, biased, tests::vm_or_skip};
     use crate::testkit::{R8, R9, RAX, RBX, RCX, RDI, RDX, RSI, Stop, fake_bzimage, run_machine};
 
@@ -461,5 +461,104 @@ mod in_the_vm {
     fn a_loop_of_user_code_that_the_policy_moved_reaches_nothing_of_the_emulators() {
         assert_user_code_faults_at(HostMmuMode::Auto, LOAD, address_of_ram_base);
         assert_user_code_faults_at(HostMmuMode::Auto, STORE, address_of_dr0);
+    }
+
+    /// Steps through `code` as the run loop does, on the realtime clock, and returns the most exits
+    /// a step took.
+    fn most_exits_in_a_step(h: &mut Harness, status: &MachineStatus) -> u64 {
+        h.cpu.wall_clock = Some(WallClock::new(std_host_clock()));
+        h.cpu.next_event = 0;
+        let mut most = 0;
+        for _ in 0..20 {
+            assert!(matches!(h.cpu.before_step(), BeforeStep::Execute));
+            assert!(h.cpu.next_event >= h.cpu.icount + DIRECT_EVENT_INTERVAL);
+            let before = status.exits();
+            h.cpu.icount += 1;
+            let result = h.cpu.dispatch_step();
+            assert!(h.cpu.after_step(result).is_none());
+            most = most.max(status.exits() - before);
+        }
+        most
+    }
+
+    /// The bound of a run, and what the block it is in may still do.
+    const MOST_EXITS: u64 = 48;
+
+    #[test]
+    fn code_that_calls_helpers_all_the_time_leaves_for_events() {
+        // back: fld1; fstp st0; dec ecx; jnz back; hlt
+        const X87: [u8; 9] = [0xd9, 0xe8, 0xdd, 0xd8, 0xff, 0xc9, 0x75, 0xf8, 0xf4];
+        // back: sha1msg1 xmm0, xmm1; dec ecx; jnz back; hlt
+        // `arch_x64::pure_call`'s, on a host without the instruction (or with
+        // UEMULATOR_TEST_HOST_VECTOR=noaes).
+        const SHA: [u8; 9] = [0x0f, 0x38, 0xc9, 0xc1, 0xff, 0xc9, 0x75, 0xf8, 0xf4];
+        const ROUNDS: u64 = 1_000_000;
+        const CR4_OSFXSR: u64 = 1 << 9;
+        for (code, always_calls) in [(X87, true), (SHA, false)] {
+            let Some((mut h, status)) = direct(&code) else {
+                return;
+            };
+            h.cpu.cr4 |= CR4_OSFXSR;
+            h.cpu.gpr[RCX] = ROUNDS;
+            let most = most_exits_in_a_step(&mut h, &status);
+            eprintln!("{code:x?}: up to {most} exits in a run");
+            assert!(most <= MOST_EXITS, "{code:x?}: {most}");
+            assert!(most >= 32 || !always_calls, "{code:x?}: {most}");
+            assert!((1..ROUNDS).contains(&h.cpu.gpr[RCX]), "{code:x?}");
+        }
+    }
+
+    /// The accesses need no helper, so nothing but the faults can tell the code to leave.
+    #[test]
+    fn code_that_faults_all_the_time_leaves_for_events() {
+        /// back: mov rax, [rdi]; add rdi, 0x10000; dec ecx; jnz back; hlt
+        const CODE: [u8; 15] = [
+            0x48, 0x8b, 0x07, 0x48, 0x81, 0xc7, 0x00, 0x00, 0x01, 0x00, 0xff, 0xc9, 0x75, 0xf2,
+            0xf4,
+        ];
+        let Some((mut h, status)) = direct(&CODE) else {
+            return;
+        };
+        let mut tables = PageTables::new(&mut h.cpu);
+        for region in 0..HARNESS_END / TWO_MIB {
+            let address = region * TWO_MIB;
+            tables.map(&mut h.cpu, address, address, &[FULL, FULL, FULL]);
+        }
+        const TOUCHED: u64 = 1_000;
+        for index in 0..TOUCHED {
+            tables.map(&mut h.cpu, VA + index * 0x1_0000, PA, &[FULL; 4]);
+        }
+        h.cpu.flush_tlb();
+        h.cpu.gpr[RDI] = VA;
+        h.cpu.gpr[RCX] = TOUCHED;
+        let most = most_exits_in_a_step(&mut h, &status);
+        assert!((32..=MOST_EXITS).contains(&most), "{most} exits in a run");
+        assert!(h.cpu.gpr[RCX] > 0 && h.cpu.gpr[RCX] < TOUCHED);
+    }
+
+    /// The run loop ends with the reason, which the log has too, and with no VM to enter again.
+    #[test]
+    fn a_vm_that_fails_ends_the_machine() {
+        const WHY: &str = "KVM_RUN: Bad address (os error 14)";
+        // At the start of a run, and with a helper's result.
+        for rings in [0, 1] {
+            // fld1; hlt
+            let Some((mut h, _)) = direct(&[0xd9, 0xe8, 0xf4]) else {
+                return;
+            };
+            let messages = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let log = messages.clone();
+            h.cpu.log = Some(Arc::new(move |message: &str| {
+                log.lock().unwrap().push(message.into());
+            }));
+            assert!(h.cpu.has_host_mmu());
+            h.cpu.host_mmu.as_deref_mut().unwrap().test_failure = Some((rings, WHY.into()));
+            let crate::ExitReason::Internal(reason) = h.cpu.run() else {
+                panic!("another reason");
+            };
+            assert!(reason.contains(WHY), "{reason}");
+            assert!(h.cpu.host_mmu.is_none());
+            assert_eq!(*messages.lock().unwrap(), [reason]);
+        }
     }
 }

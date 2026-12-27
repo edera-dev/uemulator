@@ -277,6 +277,11 @@ impl Call {
 /// the VM's TLB has is older than the mapping.
 const REPEATED_FAULTS: u32 = 3;
 
+/// Exits after which a run ends as soon as it can. The event deadline counts instructions, and code
+/// that calls a helper every few of them would take tens of milliseconds to its next one, with
+/// no interrupt taken and `Policy` not told until then. Ending a run is one exit more.
+const EXITS_PER_RUN: u32 = 32;
+
 fn map_granule() -> u64 {
     <platform::Platform as Platform>::map_granule()
 }
@@ -378,12 +383,16 @@ pub(crate) struct HostMmu {
     mapped: Vec<Region>,
     pages: Vec<Region>,
     ram_physical: u64,
-    /// Whether the monitor waits for something to enter. Not after a panic that unwound out of
-    /// `run`: the VM is in the middle of something then, and of no more use.
+    /// Whether the monitor waits for something to enter. Not after an error of `run`, or a
+    /// helper's panic that unwound out of it: the VM is in the middle of something then, and of no
+    /// more use.
     idle: bool,
     /// Fault sites of code that a test wrote itself: where, and the recovery (host addresses).
     #[cfg(test)]
     pub test_sites: Vec<(u64, u64)>,
+    /// What a test has the hypervisor say, and after how many more rings.
+    #[cfg(test)]
+    pub test_failure: Option<(u32, String)>,
     /// The last fault whose page was mapped, and how often in a row.
     last_fault: Option<Fault>,
     repeated: u32,
@@ -434,6 +443,8 @@ impl HostMmu {
             idle: false,
             #[cfg(test)]
             test_sites: Vec::new(),
+            #[cfg(test)]
+            test_failure: None,
             last_fault: None,
             repeated: 0,
             counts: Counts::default(),
@@ -473,6 +484,7 @@ impl HostMmu {
             ram_physical,
             idle: false,
             test_sites: Vec::new(),
+            test_failure: None,
             last_fault: None,
             repeated: 0,
             counts: Counts::default(),
@@ -565,9 +577,13 @@ impl HostMmu {
     /// exit code. Helpers run on this thread with `cpu`, whose `host_mmu` this goes through anew
     /// after each.
     ///
+    /// After an error, of the hypervisor or of the generated code, the guest registers the code
+    /// had in the host's are lost and an instruction may be half done: neither the VM nor the
+    /// guest can go on.
+    ///
     /// # Safety
     /// `cpu` is valid, has a `host_mmu` whose regions are set, and nothing else refers to it.
-    pub unsafe fn run(cpu: *mut Cpu, entry: &Entry) -> u64 {
+    pub unsafe fn run(cpu: *mut Cpu, entry: &Entry) -> Result<u64, String> {
         // Helpers get the `Cpu` as `&mut` while this runs, so no reference into it, the `HostMmu`
         // included, may live across a call.
         let mmu = || -> &mut HostMmu {
@@ -577,12 +593,16 @@ impl HostMmu {
         };
         let arguments = [cpu as u64, entry.code, entry.jump_cache, entry.valid];
         mmu().enter(biased(entry.trampoline), arguments.map(biased));
+        // A copy, for the borrow checker: `mmu` borrows through the other.
+        let this = cpu;
+        let mut exits = 0;
         loop {
-            let ring = mmu()
-                .next_ring()
-                .unwrap_or_else(|why| panic!("the host MMU's VM: {why}"));
+            let ring = mmu().next_ring()?;
+            exits += 1;
+            // SAFETY: as for `mmu`.
+            let ends = exits >= EXITS_PER_RUN && unsafe { (*this).end_direct_run() };
             match ring {
-                Ring::Idle(exit) => return exit,
+                Ring::Idle(exit) => return Ok(exit),
                 Ring::Call(call) => {
                     // SAFETY: generated code calls helpers as it would in the soft tier.
                     let result = unsafe { call.call() };
@@ -600,7 +620,7 @@ impl HostMmu {
                         sites.iter().find(|site| site.0 == pc).map(|site| site.1)
                     });
                     let Some(recovery) = recovery.filter(|_| fault.is_access) else {
-                        panic!("generated code in the host MMU's VM: {}", mmu().describe());
+                        return Err(format!("generated code: {}", mmu().describe()));
                     };
                     let guest = fault
                         .address
@@ -610,7 +630,10 @@ impl HostMmu {
                         // SAFETY: as for `mmu`.
                         unsafe { &mut *cpu }.host_mmu_map(address, fault.write)
                     });
-                    mmu().finish_fault(&fault, (!mapped).then_some(biased(recovery)));
+                    // The code looks at the deadline again only after a helper, which the slow
+                    // path calls.
+                    let goes_on = mapped && !ends;
+                    mmu().finish_fault(&fault, (!goes_on).then_some(biased(recovery)));
                 }
             }
         }
@@ -636,6 +659,12 @@ impl HostMmu {
         const IDLE: u32 = Reason::Idle as u32;
         const CALL: u32 = Reason::Call as u32;
         const FAULT: u32 = Reason::Fault as u32;
+        #[cfg(test)]
+        match &mut self.test_failure {
+            Some((0, why)) => return Err(core::mem::take(why)),
+            Some((rings, _)) => *rings -= 1,
+            None => {}
+        }
         let mailbox = self.mailbox;
         // SAFETY: as in `enter`, here and below.
         if self.tables.take_flush() {
