@@ -57,6 +57,8 @@ inductive Exception where
   | page (code : BitVec 32) (address : Address)
   /-- #XM: a SIMD floating-point exception MXCSR does not mask, with the flags it leaves there. -/
   | floatingPoint (flags : Fp.Exceptions)
+  /-- #MF: an x87 exception from an earlier instruction, which the control word does not mask. -/
+  | x87
 deriving DecidableEq, Repr
 
 /-- Why an instruction does not complete. -/
@@ -68,13 +70,44 @@ inductive Stop where
   | unspecified (what : String)
 deriving Repr
 
-/-- The x87 registers, of which the model only has what MMX does to them. -/
+/-- Where the last x87 instruction and its operand were. -/
+structure X87Pointers where
+  instruction : Address := 0
+  /-- The low three bits of the first opcode byte and the ModRM byte. -/
+  opcode : BitVec 11 := 0
+  data : Address := 0
+
 structure X87 where
   control : BitVec 16
   status : BitVec 16
   /-- The registers that are not empty, by their numbers and not from the top of the stack. -/
   valid : BitVec 8
   registers : Vector (BitVec 80) 8
+  /-- `none` if they are not known: a recorded transition does not have them. -/
+  pointers : Option X87Pointers := some {}
+  /-- Bits of the status word that the manuals leave open. Those here are what they were before. -/
+  openStatus : BitVec 16 := 0
+  /-- Registers with a result that the manuals do not give to the last bit. -/
+  openRegisters : BitVec 8 := 0
+
+/-- What the manuals leave to the processor and the model has to be told. These are the processors
+the corpus was recorded on. -/
+structure Processor where
+  /-- CPUID.7.0:EBX bit 6: the last x87 opcode and operand address are recorded only by an
+  instruction with an exception that is not masked. -/
+  pointersAtExceptions : Bool := true
+  /-- CPUID.7.0:EBX bit 13: the selectors of the x87 pointers are stored as zero. -/
+  noPointerSelectors : Bool := true
+  /-- C0, C2 and C3 stay as they are where the manuals call them undefined. That is not documented,
+  but measured. -/
+  keepsConditionCodes : Bool := true
+  /-- A state component in its initial configuration is always reported as not in use, which the
+  manuals only allow. Measured as well. -/
+  tracksInitialState : Bool := true
+  /-- MXCSR_MASK: the bits of MXCSR there are. -/
+  mxcsrMask : BitVec 32 := 0xffff
+  /-- The state components the operating system has enabled. -/
+  xcr0 : BitVec 64 := 0x600e7
 
 structure State (M : Type) where
   gpr : Vector (BitVec 64) 16
@@ -89,6 +122,7 @@ structure State (M : Type) where
   x87 : X87
   mode : CodeMode
   mem : M
+  processor : Processor := {}
   /-- Between the iterations of a repeated cmps or scas, the flags from before it: a fault gives
   these back (SDM vol. 2, REP). -/
   resume : Option Flags := none

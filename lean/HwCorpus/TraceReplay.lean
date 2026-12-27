@@ -55,7 +55,7 @@ def apply (h : Hardware) (r : Record) : Hardware := Id.run do
       | none => v
       | some new => v &&& ~~~(0xffffffffffffffff#512 <<< (64 * i))
           ||| new.toBitVec.setWidth 512 <<< (64 * i)) old) h.zmm r.zmm
-  let x87 := match r.x87 with
+  let x87 : X86.X87 := match r.x87 with
     | none => h.x87
     | some (control, status, valid, registers) =>
       { control := control.toBitVec, status := status.toBitVec, valid := valid.toBitVec
@@ -68,7 +68,8 @@ def apply (h : Hardware) (r : Record) : Hardware := Id.run do
            mxcsr := h.mxcsr ^^^ r.mxcsrChanged.toUInt32
            opmask := replace h.opmask r.opmask
            selectors := replace h.selectors r.selectors
-           zmm, x87, mem }
+           -- nothing recorded says where the last x87 instruction was
+           zmm, x87 := { x87 with pointers := none }, mem }
 
 def mode (h : Hardware) : CodeMode :=
   if h.selectors[1]! = codeSelector32 then .compat32 else .long64
@@ -153,11 +154,13 @@ def compareStep (before after : Hardware) (r : Record) (e : Option Exception)
     if want = have' then #[] else #[s!"{name}: hardware {hex want}, model {hex have'}"]
   found := found ++ number "mxcsr" after.mxcsr.toNat s.mxcsr.toNat
   found := found ++ number "fcw" after.x87.control.toNat s.x87.control.toNat
-  let status (x : X86.X87) : Nat := (x.status &&& ~~~.ofNat 16 (r.undefined >>> 16)).toNat
+  let status (x : X86.X87) : Nat := (x.status &&& ~~~s.x87.openStatus).toNat
   found := found ++ number "fsw" (status after.x87) (status s.x87)
   found := found ++ number "x87 tags" after.x87.valid.toNat s.x87.valid.toNat
   for i in [0:8] do
-    found := found ++ number s!"x87 register {i}" (after.x87.registers[i]!).toNat (s.x87.registers[i]!).toNat
+    unless s.x87.openRegisters.getLsbD i do
+      found := found ++
+        number s!"x87 register {i}" (after.x87.registers[i]!).toNat (s.x87.registers[i]!).toNat
     found := found ++ number s!"k{i}" (after.opmask[i]!).toNat (s.opmask[i]!).toNat
   for i in [0:32] do
     found := found ++ number s!"zmm{i}" (after.zmm[i]!).toNat (s.vec[i]!).toNat
