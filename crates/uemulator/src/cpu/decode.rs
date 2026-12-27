@@ -958,6 +958,8 @@ fn ignores_w_outside_long_mode(map: u16, opcode: u8, i: &Insn) -> bool {
         (MAP_0F38, 0x7c) => i.evex,
         // vpextrd/q, vpinsrd/q
         (MAP_0F3A, 0x16 | 0x22) => true,
+        // vpcmpestrm and vpcmpestri, whose lengths are in eax and edx or rax and rdx
+        (MAP_0F3A, 0x60 | 0x61) => i.vex,
         // rorx
         (MAP_0F3A, 0xf0) => i.vex,
         _ => false,

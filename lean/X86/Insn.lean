@@ -1,5 +1,6 @@
 import X86.State
 import X86.Vector
+import X86.FloatVector
 
 /-! Decoded instructions: what is left once prefixes, ModRM and SIB are read. -/
 
@@ -134,6 +135,22 @@ inductive VecInsn where
   /-- vpmaskmov and vmaskmovp. An element that is not selected cannot fault. -/
   | maskedLoad (n : Nat) (dst mask : VecReg) (src : MemOperand)
   | maskedStore (n : Nat) (dst : MemOperand) (mask src : VecReg)
+  /-- An operation on every element, or on the lowest one with the rest of the lane from `a`. -/
+  | float (op : Fp.Op) (f : Fp.Format) (scalar : Bool) (dst a : VecReg) (b : VecOperand)
+  /-- haddps and hsubps. -/
+  | floatHorizontal (subtract : Bool) (f : Fp.Format) (dst a : VecReg) (b : VecOperand)
+  /-- dpps and dppd. -/
+  | dotProduct (f : Fp.Format) (imm : Nat) (dst a : VecReg) (b : VecOperand)
+  /-- comiss, whose flags are an unsigned comparison's, and ucomiss. -/
+  | floatFlags (signals : Bool) (f : Fp.Format) (a : VecReg) (b : VecOperand)
+  /-- `rounding` overrides MXCSR's. -/
+  | convert (source target : Fp.Element) (rounding : Option Fp.Rounding) (dst : VecOperand)
+      (src : VecOperand)
+  /-- cvtss2sd and cvtsd2ss. -/
+  | convertScalar (source target : Fp.Format) (dst a : VecReg) (b : VecOperand)
+  | fromInteger (target : Fp.Format) (w : Width) (dst a : VecReg) (src : Operand)
+  | toInteger (source : Fp.Format) (w : Width) (rounding : Option Fp.Rounding) (dst : Reg)
+      (src : VecOperand)
   /-- vzeroupper, or vzeroall. -/
   | zero (all : Bool)
 deriving DecidableEq, Repr

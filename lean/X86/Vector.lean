@@ -199,9 +199,9 @@ def Op.eval (op : Op) (lane : Nat) (a b : Lane) : Lane :=
   | .shiftBytes left count => if left then b <<< (8 * count) else b >>> (8 * count)
   | .shiftEach kind n => zipElements n (fun x y => shift kind x y.toNat) a b
 
-/-- `op` on each lane of a 256-bit vector. -/
-def Op.eval256 (op : Op) (a b : BitVec 256) : BitVec 256 :=
-  op.eval 1 (element 128 a 1) (element 128 b 1) ++ op.eval 0 (element 128 a 0) (element 128 b 0)
+/-- `op` on each of the first `lanes` lanes. -/
+def Op.evalLanes (op : Op) (lanes : Nat) (a b : BitVec w) : BitVec w :=
+  build w 128 lanes fun i => op.eval i (element 128 a i) (element 128 b i)
 
 /-- Each element of `b` whose sign is set in `mask`, and `a` elsewhere. -/
 def blendBySign (n : Nat) (a b mask : BitVec w) : BitVec w :=
@@ -212,7 +212,7 @@ def signs (n count : Nat) (a : BitVec w) : BitVec 64 :=
   build 64 1 count fun i => BitVec.ofBool (element n a i).msb
 
 /-- vperm2f128: a lane chosen among the four, or zero. -/
-def chooseLane (a b : BitVec 256) (control : Nat) : Lane :=
+def chooseLane (a b : BitVec w) (control : Nat) : Lane :=
   if control.testBit 3 then 0
   else element 128 (if control.testBit 1 then b else a) (control &&& 1)
 

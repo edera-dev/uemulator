@@ -24,6 +24,7 @@ from hwcorpus import (AF, CF, DF, MODE_COMPAT32, MODE_USER64, OF, OUT, OVERRIDE_
 from opcode_space import (LOCK, MAP_0F, MAP_0F38, MAP_0F3A, MAP_1BYTE, Disassembler, evex_space,
                           exists, legacy_space, survey, vex_space)
 import sweep
+import vector
 
 PROGRAMS = "programs"
 FLAG_NAMES = [("CF", CF), ("PF", PF), ("AF", AF), ("ZF", ZF), ("SF", SF), ("OF", OF)]
@@ -274,6 +275,12 @@ def corpus_forms():
     forms = {mode: collections.defaultdict(Covered) for mode in MODE_NAMES}
     disassemblers = {mode: Disassembler(mode) for mode in MODE_NAMES}
     for category, data in data_files():
+        if data[:4] == vector.MAGIC:
+            for _name, code, compat, cases in vector.rows_in(data):
+                mode = MODE_COMPAT32 if compat else MODE_USER64
+                covered = forms[mode][form_of(code, mode)]
+                covered.categories[category] += cases
+                covered.compared |= sum(flag for _flag_name, flag in FLAG_NAMES)
         if not is_corpus(data):
             continue
         seen_programs = set()

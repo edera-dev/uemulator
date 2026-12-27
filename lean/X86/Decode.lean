@@ -533,13 +533,118 @@ def shiftGroup (op digit count : Nat) : Option Vec.Op :=
   | 0x73, 7 => some (.shiftBytes true count)
   | _, _ => none
 
+/-- The operations of the 0F map that have packed and scalar forms in both precisions. -/
+def floatOp : Nat → Option Fp.Op
+  | 0x51 => some .sqrt | 0x58 => some .add | 0x59 => some .mul | 0x5c => some .sub
+  | 0x5d => some .minimum | 0x5e => some .div | 0x5f => some .maximum
+  | _ => none
+
+/-- The low digit of a multiply-add's opcode: whether the product is negated, what happens to the
+addend, and whether it is scalar. -/
+def fmaOp : Nat → Option (Bool × Fp.Addend × Bool)
+  | 0x6 => some (false, .evenMinus, false) | 0x7 => some (false, .oddMinus, false)
+  | 0x8 => some (false, .plus, false) | 0x9 => some (false, .plus, true)
+  | 0xa => some (false, .minus, false) | 0xb => some (false, .minus, true)
+  | 0xc => some (true, .plus, false) | 0xd => some (true, .plus, true)
+  | 0xe => some (true, .minus, false) | 0xf => some (true, .minus, true)
+  | _ => none
+
+/-- Floating-point arithmetic, comparisons and conversions, or `none` for another opcode. -/
+def float (v : VecContext) (map op : Nat) (name : String) : Dec (Option Insn) := do
+  let packed (insn : VecInsn) : Dec (Option Insn) := return some (.vector v.form insn)
+  -- a scalar instruction ignores VEX.L
+  let scalar (insn : VecInsn) : Dec (Option Insn) :=
+    return some (.vector { v.form with bytes := 16 } insn)
+  let twoOperands : Dec Unit := if v.vex ∧ !v.sourceUnused then undefined else pure ()
+  let first (m : ModRM) : VecReg := if v.vex then vecReg v.source else vecReg m.reg
+  let f := if v.pp % 2 = 0 then Fp.single else Fp.double
+  let isScalar := v.pp ≥ 2
+  let arithmetic (op : Fp.Op) (f : Fp.Format) (isScalar : Bool) (m : ModRM) : Dec (Option Insn) :=
+    let insn := VecInsn.float op f isScalar (vecReg m.reg) (first m) (vecRm m)
+    if isScalar then scalar insn else packed insn
+  if map = 1 then
+    if let some operation := floatOp op then
+      if op = 0x51 ∧ !isScalar then twoOperands
+      return ← arithmetic operation f isScalar (← v.modrm)
+  if map = 2 ∧ v.pp = 1 ∧ v.vex ∧ (op >>> 4 = 9 ∨ op >>> 4 = 0xa ∨ op >>> 4 = 0xb) then
+    if let some (negateProduct, addend, isScalar) := fmaOp (op &&& 15) then
+      let order := if op >>> 4 = 9 then Fp.FmaOrder.o132 else if op >>> 4 = 0xa then .o213 else .o231
+      return ← arithmetic (.fma order negateProduct addend)
+        (if v.wide then Fp.double else Fp.single) isScalar (← v.modrm)
+  let int32 := Fp.Element.integer true 32
+  let toVector (source target : Fp.Element) (rounding : Option Fp.Rounding := none) :
+      Dec (Option Insn) := do
+    twoOperands
+    let m ← v.modrm
+    packed (.convert source target rounding (.reg (vecReg m.reg)) (vecRm m))
+  match map, v.pp, op with
+  | 1, _, 0xc2 =>
+    let m ← v.modrm
+    let code := (← byte) % (if v.vex then 32 else 8)
+    arithmetic (.compare code) f isScalar m
+  | 1, 1, 0xd0 | 1, 3, 0xd0 =>
+    arithmetic .addSub (if v.pp = 1 then Fp.double else Fp.single) false (← v.modrm)
+  | 1, 1, 0x7c | 1, 3, 0x7c | 1, 1, 0x7d | 1, 3, 0x7d =>
+    let m ← v.modrm
+    packed (.floatHorizontal (op = 0x7d) (if v.pp = 1 then Fp.double else Fp.single) (vecReg m.reg)
+      (first m) (vecRm m))
+  | 1, 0, 0x2e | 1, 1, 0x2e | 1, 0, 0x2f | 1, 1, 0x2f =>
+    twoOperands
+    let m ← v.modrm
+    scalar (.floatFlags (op = 0x2f) f (vecReg m.reg) (vecRm m))
+  | 1, 0, 0x5a => toVector (.float Fp.single) (.float Fp.double)
+  | 1, 1, 0x5a => toVector (.float Fp.double) (.float Fp.single)
+  | 1, _, 0x5a =>
+    let m ← v.modrm
+    scalar (.convertScalar f (if v.pp = 2 then Fp.double else Fp.single) (vecReg m.reg) (first m)
+      (vecRm m))
+  | 1, 0, 0x5b => toVector int32 (.float Fp.single)
+  | 1, 1, 0x5b => toVector (.float Fp.single) int32
+  | 1, 2, 0x5b => toVector (.float Fp.single) int32 (some .towardZero)
+  | 1, 1, 0xe6 => toVector (.float Fp.double) int32 (some .towardZero)
+  | 1, 2, 0xe6 => toVector int32 (.float Fp.double)
+  | 1, 3, 0xe6 => toVector (.float Fp.double) int32
+  | 1, 2, 0x2a | 1, 3, 0x2a =>
+    let m ← v.modrm
+    scalar (.fromInteger f v.generalWidth (vecReg m.reg) (first m) (generalRm m))
+  | 1, 2, 0x2c | 1, 3, 0x2c | 1, 2, 0x2d | 1, 3, 0x2d =>
+    twoOperands
+    let m ← v.modrm
+    scalar (.toInteger f v.generalWidth (if op = 0x2c then some .towardZero else none) (reg4 m.reg)
+      (vecRm m))
+  | 2, 1, 0x13 =>
+    if !v.vex then unmodelled name
+    if v.wide then undefined
+    toVector (.float Fp.half) (.float Fp.single)
+  | 3, 1, 0x1d =>
+    if !v.vex then unmodelled name
+    if v.wide then undefined
+    twoOperands
+    let m ← v.modrm
+    let imm ← byte
+    packed (.convert (.float Fp.single) (.float Fp.half)
+      (if imm.testBit 2 then none else some (.ofCode imm)) (vecRm m) (.reg (vecReg m.reg)))
+  | 3, 1, 0x08 | 3, 1, 0x09 | 3, 1, 0x0a | 3, 1, 0x0b =>
+    let isScalar := op ≥ 0x0a
+    if !isScalar then twoOperands
+    let m ← v.modrm
+    arithmetic (.round (← byte)) (if op % 2 = 0 then Fp.single else Fp.double) isScalar m
+  | 3, 1, 0x40 | 3, 1, 0x41 =>
+    if op = 0x41 ∧ v.long then undefined
+    let m ← v.modrm
+    packed (.dotProduct (if op = 0x40 then Fp.single else Fp.double) (← byte) (vecReg m.reg)
+      (first m) (vecRm m))
+  | _, _, _ => return none
+
 /-- The vector instructions of maps 0F (1), 0F38 (2) and 0F3A (3), legacy and VEX. The mandatory
 prefix of a legacy one is not checked against #UD: another prefix is another instruction, or not
 modelled. -/
 def vector (v : VecContext) (map op : Nat) : Dec Insn := do
   let name := if v.vex then s!"vex {map} {hex2 op}"
     else s!"opcode 0f{["", "", "38", "3a"][map]!}{hex2 op}"
-  let done (insn : VecInsn) : Dec Insn := return .vector v.form insn
+  -- movss and movsd ignore VEX.L
+  let form := if map = 1 ∧ (op = 0x10 ∨ op = 0x11) ∧ v.pp ≥ 2 then { v.form with bytes := 16 } else v.form
+  let done (insn : VecInsn) : Dec Insn := return .vector form insn
   -- VEX.vvvv has to be all ones where it names nothing
   let twoOperands : Dec Unit := if v.vex ∧ !v.sourceUnused then undefined else pure ()
   let only128 : Dec Unit := if v.long then undefined else pure ()
@@ -568,6 +673,7 @@ def vector (v : VecContext) (map op : Nat) : Dec Insn := do
       twoOperands
       let m ← v.modrm
       return ← done (.extend (op >>> 4 = 2) narrow broad (vecReg m.reg) (vecRm m))
+  if let some decoded ← float v map op name then return decoded
   match map, v.pp, op with
   -- movups, movupd, movaps, movapd, movdqa and movdqu
   | 1, 0, 0x10 | 1, 1, 0x10 | 1, 0, 0x28 | 1, 1, 0x28 | 1, 1, 0x6f | 1, 2, 0x6f =>
@@ -589,7 +695,6 @@ def vector (v : VecContext) (map op : Nat) : Dec Insn := do
     done (.load bytes (op = 0x2a) (vecReg m.reg) (.mem (← vecMemOnly m)))
   -- movss and movsd: a load clears the rest of the lane, a move between registers keeps it
   | 1, 2, 0x10 | 1, 3, 0x10 | 1, 2, 0x11 | 1, 3, 0x11 =>
-    if v.long then unmodelled "movss with VEX.L"
     let m ← v.modrm
     let n := if v.pp = 2 then 32 else 64
     match m.rm, op with
