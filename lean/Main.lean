@@ -9,13 +9,17 @@ model on every case.
 tables, about N executions of each, or all of those with fewer than 2^32 inputs. A table whose
 results were not kept takes a whole block at least, and one whose blocks are too large for a quick
 look runs only with `--full`.
+`hwcorpus opcodes DIR [--show N]`: the model's decoder on every encoding of the opcode maps.
+`hwcorpus traces DIR [--show N] [CATEGORY...]`: the model on every recorded transition.
 -/
 
 open HwCorpus
 
 def usage : String :=
   "usage: hwcorpus counts DIR | hwcorpus check DIR [--fuel N] [--show N] [CATEGORY...]
-       hwcorpus tables DIR [--full] [--executions N] [--show N] [PREFIX...]"
+       hwcorpus tables DIR [--full] [--executions N] [--show N] [PREFIX...]
+       hwcorpus opcodes DIR [--show N]
+       hwcorpus traces DIR [--show N] [CATEGORY...]"
 
 def corpusFiles (dir : System.FilePath) : IO (Array (String × ByteArray)) := do
   let entries := (← dir.readDir).filter (·.path.extension == some "bin")
@@ -271,6 +275,69 @@ def tables (dir : System.FilePath) (o : Options) : IO UInt32 := do
       for message in messages.toList.take o.show' do IO.println message
     return if messages.isEmpty then 0 else 1
 
+def traces (dir : System.FilePath) (o : Options) : IO UInt32 := do
+  let file ← IO.FS.readBinFile (dir / "traces.bin")
+  match parseTraces file with
+  | .error message => IO.eprintln message; return 1
+  | .ok all =>
+    let mut groups : Std.TreeMap String (Array Trace) compare := {}
+    for t in all do
+      if o.categories.isEmpty || o.categories.contains t.category then
+        groups := groups.insert t.category ((groups.getD t.category #[]).push t)
+    if groups.isEmpty then IO.eprintln "no traces"; return 1
+    let mut total := Array.replicate 8 0
+    let mut reasons : Tally := {}
+    let mut disputed : Tally := {}
+    let mut messages := #[]
+    IO.println (row "steps of" ["traces", "steps", "passed", "failed", "unspecified",
+      "not modelled", "skips", "whole"])
+    for (category, traces) in groups do
+      match Corpus.parse (← IO.FS.readBinFile (dir / s!"{category}.bin")) with
+      | .error message => IO.eprintln s!"{category}: {message}"; return 1
+      | .ok corpus =>
+        let mut counts := Array.replicate 8 0
+        let tasks := traces.map fun t => Task.spawn fun () => match corpus.cases[t.case]? with
+          | some case => t.replay file case corpus.blobs[case.blob]!
+          | none => { failed := 1, messages := #[s!"{category}: no case {t.case}"] }
+        for task in tasks do
+          let r := task.get
+          counts := Array.zipWith (· + ·) counts #[1, r.passed + r.failed + r.unspecified
+            + r.notModelled, r.passed, r.failed, r.unspecified, r.notModelled, r.skips, r.ends]
+          reasons := r.reasons.foldl (·.count ·) reasons
+          disputed := r.disputed.foldl (·.count ·) disputed
+          messages := messages ++ r.messages
+        IO.println (row category (counts.toList.map toString))
+        (← IO.getStdout).flush
+        total := Array.zipWith (· + ·) total counts
+    IO.println (row "total" (total.toList.map toString))
+    for (title, t) in [("why steps were not checked", reasons),
+        ("flags compared by the corpus that the manuals leave undefined", disputed)] do
+      unless t.isEmpty do
+        IO.println s!"\n{title}"
+        for (key, n) in largest t o.show' do IO.println s!"{padLeft 7 (toString n)}  {key}"
+    unless messages.isEmpty do
+      IO.println s!"\n{messages.size} failures"
+      for message in messages.toList.take o.show' do IO.println message
+    return if messages.isEmpty then 0 else 1
+
+def opcodes (dir : System.FilePath) (o : Options) : IO UInt32 := do
+  let mut tasks := #[]
+  for space in ["legacy", "vex", "evex"] do
+    for (long, bits) in [(true, "64"), (false, "32")] do
+      let bytes ← IO.FS.readBinFile (dir / s!"opcodes_{space}{bits}.bin")
+      match OpcodeMap.outcomes bytes with
+      | .error message => IO.eprintln s!"{space}{bits}: {message}"; return 1
+      | .ok runs =>
+        tasks := tasks.push (space ++ bits, Task.spawn fun () => OpcodeMap.check space long runs)
+  let mut messages := #[]
+  IO.println (row "encodings" ["agreed", "wrong", "not modelled", "not compared"])
+  for (name, task) in tasks do
+    let t := task.get
+    IO.println (row name ([t.agreed, t.wrong.size, t.notModelled, t.notCompared].map toString))
+    messages := messages ++ t.wrong.map (s!"{name} {·}")
+  for message in messages.toList.take o.show' do IO.println message
+  return if messages.isEmpty then 0 else 1
+
 def main : List String → IO UInt32
   | ["counts", dir] => counts dir
   | "check" :: dir :: options => match parseOptions options {} with
@@ -278,5 +345,11 @@ def main : List String → IO UInt32
     | .error message => do IO.eprintln message; return 2
   | "tables" :: dir :: options => match parseOptions options {} with
     | .ok o => tables dir o
+    | .error message => do IO.eprintln message; return 2
+  | "opcodes" :: dir :: options => match parseOptions options {} with
+    | .ok o => opcodes dir o
+    | .error message => do IO.eprintln message; return 2
+  | "traces" :: dir :: options => match parseOptions options {} with
+    | .ok o => traces dir o
     | .error message => do IO.eprintln message; return 2
   | _ => do IO.eprintln usage; return 2

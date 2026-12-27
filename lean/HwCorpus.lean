@@ -5,3 +5,6 @@ import HwCorpus.Integrity
 import HwCorpus.Replay
 import HwCorpus.Tables
 import HwCorpus.TableReplay
+import HwCorpus.Traces
+import HwCorpus.TraceReplay
+import HwCorpus.OpcodeMap

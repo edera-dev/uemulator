@@ -48,22 +48,11 @@ Two categories were made for this, and also run at full speed like every other: 
 
 **Not recorded.** `syscall`: what follows it is the kernel's. Two loads of ss in a row, where only the first is sure to hold off the trap. The transcendentals and approximations the other categories leave out. A step's order of accesses, and stores that change nothing.
 
-**The format.** Little-endian. A *varint* has seven bits in each byte, lowest first, and bit 7 set in all but the last. A *signed* varint is `2n` for n and `2n - 1` for -n. The file is `HWT1`; u8 and that many category names (u8 length, bytes); u32 number of traces; then per trace: u8 category, u32 case number in `data/<category>.bin`, u64 the first eight bytes of the SHA-256 of what the case starts from (its blob, u32 entry, u64 seed, u8 number of overrides, and those), u8 how it ended (0 not at an end, 1 before the final `hlt`, 2 with a fault), u32 number of records, u32 their length in bytes, and the records. The state before the first record is the case's (`derive_state` in `runner.c`), with TF and IF set, rip at `0x1000200` + entry, selectors 0x33 for cs (0x23 in 32-bit code), 0x2b for ss, and 0 for the rest (0x2b for ds and es in 32-bit code). A record changes that state:
-
-| part | present if bit of the first byte | content |
-|---|---|---|
-| | 0 (0x01) | no content: this is a *skip* of several steps, not a transition |
-| rip | always | signed varint, added to rip |
-| general registers | 1 (0x02) | varint mask of the changed ones, then per register a signed varint, added to it |
-| RFLAGS | 2 (0x04) | varint, exclusive-ored |
-| memory | 3 (0x08) | varint number of runs, each a varint address, varint length and the bytes |
-| extended state | 4 (0x10) | u8 of parts, then those present, in this order: MXCSR (bit 0: varint, exclusive-ored); k registers (bit 1: u8 mask, a varint value each); zmm (bit 2: varint mask, then for each a u8 mask of its 8-byte lanes and those); x87 (bit 3: u16 control word, u16 status word, u8 abridged tag word, u8 mask of physical registers and 10 bytes each); selectors (bit 4: u8 mask in the order es, cs, ss, ds, fs, gs and a u16 each) |
-| undefined | 5 (0x20) | varint: RFLAGS bits 0-15, FSW bits from bit 16, bit 31 for the whole result |
-| fault | 6 (0x40) | u8 vector, varint error code, and for a page fault varint CR2 |
-
-After applying a record, set TF. The instruction's bytes are in memory at rip.
+**The format** is in the [spec](../spec/hardware-corpus-format.md), under "Single-step traces".
 
 **The replay** (`cpu/hwcorpus/trace.rs`) runs each step on the interpreter with TF set, where the emulator's #DB has to come when the hardware's did, and on the JIT with TF clear in blocks of one instruction (`Cpu::test_block_insns`). Not on the JIT: `pushf`, `popf`, `iret`, loads of ss and repeated string instructions, which TF changes. A whole trace also has to end in the state its case ended in at full speed, a check of the recorder alone.
+
+The Lean model runs them too (`lean/HwCorpus/TraceReplay.lean`, below).
 
     python3 hack/hwcorpus/traces.py                          # record the committed file
     python3 hack/hwcorpus/traces.py --check                  # and compare instead of writing
@@ -251,9 +240,13 @@ The model covers the general-register instructions in 64-bit and 32-bit user cod
 | state, x87, undefined_state, approx_forms | 1921 | 10 | 0 | 0 | 1911 | 0 |
 | all | 48152 | 39598 | 0 | 34 | 7759 | 761 |
 
-With `--fuel 300000`, in a run from before the model had floating point, 942 of the compiled programs run to their end and match, 379 reach an instruction the model does not have (mostly floating point and EVEX), and 74 are longer still.
+With `--fuel 300000` 1347 of the 1540 compiled programs run to their end and match, 72 reach an x87 instruction, 120 are longer still and one is unspecified; that run takes a quarter of an hour.
 
 **The tables** are the stronger evidence for each operation. The model reproduces 864 of the 903, 812 of them over every input: 104.2 million executions with no difference but for 168 the model leaves open, scans of zero, in ten minutes (`lean.sh --full`). The other 52, of 2^32 inputs and more, were replayed on some blocks each. Not run are the 37 of x87 and two of `bf16` conversions, which the model does not have. In the default mode `lean.sh` takes a sample of each table and leaves out 139 whose results were not kept and whose blocks are large.
+
+**The traces** say where an instruction of a longer case goes wrong, which its end does not. `hwcorpus traces` runs the model on each of the 22,487 steps, from the processor's state before it, and compares the whole state after it: 19,661 pass, none fail, 11 are scans of zero and 2,815 are instructions the model does not have, nearly all x87. For the 167 traces that reach the end of a `stepping` case without `pushf`, adding up the records gives the state the case ended in at full speed. Changing one field of a record (a register, rip, a flag, MXCSR, an opmask, a vector, a byte of memory, a vector or error code, CR2, the x87 words, tags and a register, the fingerprint) made the run fail each time. It does not notice a change to a step the model does not run, nor to RFLAGS bit 1, which is always set.
+
+**The opcode maps**: the decoder says #UD exactly where the processor did, in all six, for the 440,498 encodings it decides. The others are opcodes it does not know, defined or not, which it calls not modelled and never #UD; 2,444 encodings the maps do not compare.
 
 A flag the manuals leave undefined is `none` in the model, not a value. Of the 34 unspecified cases 24 are scans of zero, whose destination the SDM long left undefined, 8 double shifts past the width and one a `bswap` of 16 bits; the last is a call to a non-canonical address. Corrupting one byte of a record (a register, RFLAGS, MXCSR, rip, a memory run, a hash, the seed) made exactly that case fail or contradict its seed, each time. So did breaking the model: with masked elements zeroed instead of kept 208 of the 1390 `avx512` cases fail, with zeroing taken for merging 207, and without embedded rounding 47; an MMX model that leaves the tags alone fails 196 of the 302 `mmx` cases.
 

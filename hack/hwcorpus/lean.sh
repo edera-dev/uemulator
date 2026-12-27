@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the Lean package in lean/ (which checks its proofs), compares its reading of the corpus
-# with the Python one, and runs its model on every case and on a sample of every operation table,
-# or with --full on whole tables. Other arguments go to `hwcorpus check`:
+# with the Python one, and runs its model on every case, on a sample of every operation table (or
+# with --full on whole tables), on every single-step trace and its decoder on the opcode maps. Other arguments go to `hwcorpus check`:
 #
 #     hack/hwcorpus/lean.sh [--full] [--fuel N] [--show N] [CATEGORY...]
 #
@@ -46,4 +46,8 @@ status=0
 "$hwcorpus" check "$data" "$@" || status=1
 echo
 "$hwcorpus" tables "$data" $full || status=1
+echo
+"$hwcorpus" traces "$data" || status=1
+echo
+"$hwcorpus" opcodes "$data" || status=1
 exit $status

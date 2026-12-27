@@ -45,6 +45,9 @@ structure Expected where
   regions : Array Region
   /-- Only for a page fault. -/
   cr2 : Option UInt64
+  /-- Selectors of cs, ss, ds, es, fs and gs, and the bases of fs and gs: only for a case that starts
+  with segments of its own. -/
+  segments : Option (Array UInt16 × Array UInt64)
 
 structure Case where
   name : String
@@ -135,7 +138,7 @@ def readRegion : Reader Region := do
     runs := runs.push { offset, bytes }
   return { base, size, hash, runs := some runs }
 
-def readExpected : Reader Expected := do
+def readExpected (segmented : Bool) : Reader Expected := do
   let stop ← match ← u8 with
     | 0 => pure .halted
     | 1 => pure .fault
@@ -154,7 +157,8 @@ def readExpected : Reader Expected := do
   let opmask ← present (← u8).toUInt64 8 u64
   let regions ← repeated (← u8).toNat readRegion
   let cr2 ← if stop == .fault && vector == pageFaultVector then some <$> u64 else pure none
-  return { stop, vector, errorCode, rip, gpr, rflags, mxcsr, x87, zmm, opmask, regions, cr2 }
+  let segments ← if segmented then pure (some (← repeated 6 u16, ← repeated 2 u64)) else pure none
+  return { stop, vector, errorCode, rip, gpr, rflags, mxcsr, x87, zmm, opmask, regions, cr2, segments }
 
 def readCase (blobs : Nat) : Reader Case := do
   let name ← text (← u16).toNat
@@ -167,7 +171,7 @@ def readCase (blobs : Nat) : Reader Case := do
   let flagsMask ← u32
   let size ← nat32
   let start ← get
-  let expected ← readExpected
+  let expected ← readExpected (overrides.any (·.register == segmentsRegister))
   if (← get) ≠ start + size then fail s!"{name}: the record is not {size} bytes"
   return { name, source, blob, entry, seed, overrides, flagsMask, expected }
 
