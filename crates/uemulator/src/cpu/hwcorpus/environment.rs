@@ -32,6 +32,8 @@ const USER_CS: u16 = 0x33;
 /// recorder's process did not have.
 pub(super) const GDT_LINEAR: u64 = 0xffff_8000_0000_0000 + GDT_BASE;
 const GDT_LIMIT: u16 = 127;
+/// Where in the GDT's page a segmented case's LDT is (`segment_state`).
+pub(super) const LDT_OFFSET: u64 = 0x800;
 const RING_3: u8 = 3;
 
 const FLAT_LIMIT: u32 = 0xf_ffff;

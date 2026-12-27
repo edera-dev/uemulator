@@ -1045,6 +1045,9 @@ impl Cpu {
         access: AccessKind,
         supervisor: bool,
     ) -> ExecResult<u64> {
+        if self.checks_segment && !supervisor && access != AccessKind::Exec {
+            self.check_within_segment(linear, 1, access == AccessKind::Write)?;
+        }
         // Outside long mode linear addresses are 32 bits wide: the upper half is dropped rather
         // than checked, so callers may pass an unmasked 64-bit register sum.
         let linear = if self.efer & EFER_LMA == 0 {
@@ -1915,6 +1918,9 @@ impl Cpu {
         if self.debug.watch_accesses {
             self.watch_access(linear, size as u64, false);
         }
+        if self.checks_segment {
+            self.check_within_segment(linear, size as u64, false)?;
+        }
         let user = self.cpl == USER_CPL && !supervisor;
         let entry = &self.tlb[tlb_data_index(tlb_slot(linear, user))];
         // `translate` tells which entries are not for `supervisor` accesses.
@@ -1958,6 +1964,9 @@ impl Cpu {
     fn mem_write(&mut self, linear: u64, size: u8, val: u64, supervisor: bool) -> ExecResult<()> {
         if self.debug.watch_accesses {
             self.watch_access(linear, size as u64, true);
+        }
+        if self.checks_segment {
+            self.check_within_segment(linear, size as u64, true)?;
         }
         let user = self.cpl == USER_CPL && !supervisor;
         let entry = &self.tlb[tlb_data_index(tlb_slot(linear, user))];
@@ -2063,6 +2072,9 @@ impl Cpu {
     /// more than one `write` does calls it first: a store that faults has written nothing, and CR2
     /// is the first byte that could not be reached.
     pub(super) fn probe(&mut self, linear: u64, bytes: u64, access: AccessKind) -> ExecResult<()> {
+        if self.checks_segment {
+            self.check_within_segment(linear, bytes, access == AccessKind::Write)?;
+        }
         self.translate(linear, access, false)?;
         let last_page = linear.wrapping_add(bytes - 1) & !PAGE_OFFSET_MASK;
         let mut page = linear & !PAGE_OFFSET_MASK;
@@ -2172,6 +2184,9 @@ impl Cpu {
     }
 
     pub fn read128(&mut self, linear: u64) -> ExecResult<u128> {
+        if self.checks_segment {
+            self.check_within_segment(linear, WIDE_ACCESS_BYTES as u64, false)?;
+        }
         if self.is_wide_access(linear) {
             let pa = self.translate(linear, AccessKind::Read, false)?;
             // The guest address is aligned; the host's is too only if the RAM starts aligned.
@@ -2187,6 +2202,9 @@ impl Cpu {
     }
 
     pub fn write128(&mut self, linear: u64, v: u128) -> ExecResult<()> {
+        if self.checks_segment {
+            self.check_within_segment(linear, WIDE_ACCESS_BYTES as u64, true)?;
+        }
         // Probe both pages first: the stores below must not start if the second one faults.
         // The probe uses the page base, like a straddling `write`, so CR2 agrees.
         let pa = self.translate(linear, AccessKind::Write, false)?;

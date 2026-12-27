@@ -24,8 +24,11 @@ import categories_misc
 import categories_undefined
 import categories_undefined_state
 import categories_user
+import code16
 import opcode_map
 import programs
+import segment_state
+import segments
 import smc_categories
 import sweep
 import trace_cases
@@ -47,8 +50,18 @@ GROUPED = {
     **smc_categories.CATEGORIES,
     **sweep.CATEGORIES,
     **trace_cases.CATEGORIES,
+    **segments.CATEGORIES,
+    **code16.CATEGORIES,
 }
 CATEGORIES.update(GROUPED)
+# Cases per test, where one per instruction form would make a thousand short ones.
+CASES_PER_TEST = {name: 100 for name in (*segments.CATEGORIES, *code16.CATEGORIES)}
+
+
+def grouping(name):
+    return CASES_PER_TEST.get(name, name in GROUPED)
+
+
 # Not a category: the map of which encodings exist (opcode_map.py).
 OPCODE_MAP = "opcode_map"
 
@@ -64,21 +77,23 @@ def main():
             continue
         doc, generate = CATEGORIES[name]
         if tests_only:
-            write_tests(name, case_names(name), doc, name in GROUPED)
+            write_tests(name, case_names(name), doc, grouping(name))
             continue
         cases, blobs = generate()
         unique_names(cases, name in GROUPED)
         assemble(cases)
         run_on_host(cases, blobs)
-        if name in sweep.CATEGORIES:
+        if name in sweep.CATEGORIES or name in code16.CATEGORIES:
             cases = [case for case in cases if not sweep.unwanted(case)]
+        if name in segments.CATEGORIES:
+            segment_state.mark_uncompared(cases)
         stops = {}
         for case in cases:
             kind = case.expected[0]
             stops[kind] = stops.get(kind, 0) + 1
             if kind == 2:
                 sys.exit(f"{case.name} timed out on the host: {case.asm}")
-        write_corpus(name, cases, blobs, doc, name in GROUPED)
+        write_corpus(name, cases, blobs, doc, grouping(name))
         print(f"{name}: {len(cases)} cases (halted {stops.get(0, 0)}, faulted {stops.get(1, 0)})")
 
 
