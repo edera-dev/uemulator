@@ -305,8 +305,11 @@ impl Join {
         /// A proof can be said with any of the names whose values share its atom, so their number
         /// may double with every name. To leave some out is safe: it allows less.
         const MOST_CANDIDATES: usize = 512;
-        /// By then every name is given, and what the names are proven of only gets less.
-        const SETTLED: usize = 2 * PLACES;
+        /// Of proofs that differ in the constant alone, those nearest 0 stay. In a loop that adds 8
+        /// to a register each round makes another of its name, 8 less than the last one, and with
+        /// a constant in it on the way in they all hold. One would do for the accesses
+        /// (`PROOF_REACH`), the others are for the ways that prove a different one.
+        const MOST_CONSTANTS: usize = 8;
         let name = |place: Place| atom(Origin::Merge, pc, place);
         let first = self.ways.values().next().expect("a join has a way there");
         let mut values = first.values;
@@ -328,12 +331,15 @@ impl Join {
                         break;
                     }
                     let proof = candidates[at];
-                    // Adding `times * (name - mine)`, which is 0.
-                    let times = mine.terms().iter().find_map(|&(atom, coefficient)| {
-                        let term = proof.terms().iter().find(|term| term.0 == atom)?;
-                        (term.1.checked_rem(coefficient)? == 0).then(|| term.1 / coefficient)
-                    });
-                    if let Some(times) = times {
+                    // Adding `times * (name - mine)`, which is 0. Each atom they share may say
+                    // another `times`: rbx + 8 * rbp with rbp = rbx + 8 * rsp has rbx 9 times.
+                    for &(atom, coefficient) in mine.terms() {
+                        let shared = proof.terms().iter().find(|term| term.0 == atom);
+                        let Some(times) = shared.and_then(|term| {
+                            (term.1.checked_rem(coefficient)? == 0).then(|| term.1 / coefficient)
+                        }) else {
+                            continue;
+                        };
                         let rest = proof.add(&mine, times.wrapping_neg());
                         let renamed = rest.add(&Form::of(name(place)), times);
                         // The values of a loop's names are often of each other: with a copy for
@@ -348,9 +354,6 @@ impl Join {
         }
         proofs.sort_by_key(Form::order);
         proofs.dedup();
-        if self.changes > SETTLED {
-            proofs.retain(|proof| self.state.has_proof(proof));
-        }
         // However they were found, only what every way proves with its own values for the names is
         // true here. All names at once: in a loop those values can have the name's last ones in
         // them.
@@ -373,6 +376,16 @@ impl Join {
                     !there.is_unknown() && way.proves(&there)
                 })
         });
+        proofs.sort_by_key(|proof| (proof.terms, proof.constant.unsigned_abs(), proof.constant));
+        let mut alike = (None, 0);
+        proofs.retain(|proof| {
+            if alike.0 != Some(proof.terms) {
+                alike = (Some(proof.terms), 0);
+            }
+            alike.1 += 1;
+            alike.1 <= MOST_CONSTANTS
+        });
+        proofs.sort_by_key(Form::order);
         let state = State {
             values,
             proofs,
@@ -1305,6 +1318,31 @@ mod tests {
             assert_eq!(compiled.fault_sites.len(), 2);
         });
         assert_eq!(accesses, 2);
+    }
+
+    /// rbx is in the address twice, itself and in rbp, and the join behind the first store names
+    /// rbp.
+    #[test]
+    fn one_check_covers_both_stores_through_registers_made_of_each_other() {
+        // jle over the push; push rbp; mov rbp, rsp; lea rbp, [rbx + rbp * 8];
+        // mov [rbx + rbp * 8 + 0x52], r14; mov [rbx + rbp * 8 + 0xd0], rcx; hlt
+        let stores: &[u8] = &[
+            0x7e, 0x01, 0x55, 0x48, 0x89, 0xe5, 0x48, 0x8d, 0x2c, 0xeb, 0x4c, 0x89, 0x74, 0xeb,
+            0x52, 0x48, 0x89, 0x8c, 0xeb, 0xd0, 0, 0, 0, 0xf4,
+        ];
+        assert_eq!(check_damaged(stores, |_| {}), 3);
+    }
+
+    /// The later rounds of the loop come with a constant rsp, which has a name in the joins.
+    #[test]
+    fn one_check_covers_the_accesses_through_a_constant_with_a_name() {
+        // again: mov r15d, [r8 - 0x30]; pop r15; vmovdqu [rsp + 0x28], ymm1; jns over the mov;
+        // mov esp, 0x40015fd8; jno again; hlt
+        let stores: &[u8] = &[
+            0x45, 0x8b, 0x78, 0xd0, 0x41, 0x5f, 0xc4, 0xe1, 0x7e, 0x7f, 0x4c, 0x24, 0x28, 0x79,
+            0x05, 0xbc, 0xd8, 0x5f, 1, 0x40, 0x71, 0xea, 0xf4,
+        ];
+        assert!(check_damaged(stores, |_| {}) >= 2);
     }
 
     #[test]
