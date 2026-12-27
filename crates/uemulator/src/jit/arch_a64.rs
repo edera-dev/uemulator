@@ -156,7 +156,7 @@ const _: () = assert!(ICOUNT == FRAME_POINTER);
 /// 16-byte aligned frame: fp/lr, then the callee-saved registers the blocks use. Those are x19 and
 /// x20 (`CPU`, `TLB_BASE`), x21 (`PAGE_BASE`) and x22..x28 (guest registers), then the slots
 /// below.
-const FRAME_SIZE: i32 = 400;
+pub(super) const FRAME_SIZE: i32 = 400;
 const SAVE_X21: u32 = 88;
 /// The jump cache of the vCPU running the block, which the run loop passes to the trampoline: the
 /// code (and so the chain stub) is shared by every vCPU, the cache is not.
