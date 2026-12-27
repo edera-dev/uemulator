@@ -213,6 +213,32 @@ const ROUNDED: Computation = Computation {
     output: b"SBC2B12A17836607F\n",
 };
 
+/// `CHECKSUM` for the JIT. The x87 instructions make three helper calls a round, so with all code
+/// in the host MMU's VM it takes 30 million exits, a minute or more: there it runs fewer rounds, and
+/// the interpreter says what they come to.
+#[cfg(feature = "jit")]
+fn checksum_under_the_jit() -> Computation {
+    use crate::testkit::{fewer_rounds, test_host_mmu_mode};
+    const ROUNDS_IN_THE_VM: u32 = 500_000;
+    /// The immediate of `mov r8d, 10000000`.
+    const ROUNDS_AT: core::ops::Range<usize> = 32..36;
+    if test_host_mmu_mode() != crate::HostMmuMode::On {
+        return CHECKSUM;
+    }
+    let mut kernel = CHECKSUM_GUEST;
+    assert_eq!(kernel[ROUNDS_AT], 10_000_000u32.to_le_bytes());
+    let rounds = ROUNDS_IN_THE_VM / fewer_rounds() as u32;
+    kernel[ROUNDS_AT].copy_from_slice(&rounds.to_le_bytes());
+    let kernel = Box::leak(Box::new(kernel));
+    let reference = run(config(kernel, JitMode::Off), None);
+    assert_eq!(reference.exit, ExitReason::Shutdown);
+    let output: [u8; CHECKSUM_OUTPUT_BYTES] = reference.output.try_into().expect("its output");
+    Computation {
+        kernel,
+        output: Box::leak(Box::new(output)),
+    }
+}
+
 fn assert_uninterrupted_result(guest: Computation, jit: JitMode) {
     let run = run(config(guest.kernel, jit), None);
     assert_eq!(run.exit, ExitReason::Shutdown, "{jit:?}");
@@ -237,7 +263,7 @@ fn the_rounded_guest_prints_its_known_result() {
 #[test]
 fn the_checksum_guest_prints_its_known_result_under_the_jit() {
     let _turn = crate::jit::serialize_jit_tests();
-    assert_uninterrupted_result(CHECKSUM, JitMode::Auto);
+    assert_uninterrupted_result(checksum_under_the_jit(), JitMode::Auto);
     assert_uninterrupted_result(ROUNDED, JitMode::Auto);
 }
 
@@ -265,7 +291,7 @@ fn a_machine_suspended_mid_computation_resumes_to_the_result_an_uninterrupted_on
 #[test]
 fn a_machine_suspended_mid_computation_under_the_jit_resumes_to_the_same_result() {
     let _turn = crate::jit::serialize_jit_tests();
-    suspend_and_resume_mid_computation(CHECKSUM, JitMode::Auto);
+    suspend_and_resume_mid_computation(checksum_under_the_jit(), JitMode::Auto);
 }
 
 /// `Cpu::mxcsr` lacks the flags raised since the host's floating point was armed: a snapshot
@@ -282,14 +308,12 @@ fn a_suspend_in_a_rounded_float_loop_keeps_the_sticky_flags_and_the_rounding_mod
 #[cfg(feature = "jit")]
 fn resume_with_the_other_engine(taken: JitMode, resumed: JitMode) {
     let _turn = crate::jit::serialize_jit_tests();
-    let (snapshot, mut whole) = suspend_mid_checksum(config(&CHECKSUM_GUEST, taken));
-    let (after, _) = resume(config(&CHECKSUM_GUEST, resumed), snapshot);
+    let guest = checksum_under_the_jit();
+    let (snapshot, mut whole) = suspend_mid_checksum(config(guest.kernel, taken));
+    let (after, _) = resume(config(guest.kernel, resumed), snapshot);
     assert_eq!(after.exit, ExitReason::Shutdown);
     whole.extend_from_slice(&after.output);
-    assert_eq!(
-        whole, EXPECTED_CHECKSUM_OUTPUT,
-        "{taken:?} then {resumed:?}"
-    );
+    assert_eq!(whole, guest.output, "{taken:?} then {resumed:?}");
 }
 
 #[cfg(feature = "jit")]
@@ -751,7 +775,7 @@ fn checkpoints_leave_an_interpreted_computation_alone_and_its_chain_resumes_it()
 #[cfg(feature = "jit")]
 #[test]
 fn checkpoints_leave_a_jit_computation_alone_and_its_chain_resumes_it() {
-    checkpoint_a_computation(CHECKSUM, JitMode::Auto, 1, SmpMode::Auto);
+    checkpoint_a_computation(checksum_under_the_jit(), JitMode::Auto, 1, SmpMode::Auto);
 }
 
 #[cfg(feature = "jit")]
@@ -774,7 +798,7 @@ fn checkpoints_leave_a_threaded_computation_alone_and_its_chain_resumes_it() {
 #[cfg(feature = "jit")]
 #[test]
 fn checkpoints_leave_a_threaded_jit_computation_alone_and_its_chain_resumes_it() {
-    checkpoint_a_computation(CHECKSUM, JitMode::Auto, 2, SmpMode::Threads);
+    checkpoint_a_computation(checksum_under_the_jit(), JitMode::Auto, 2, SmpMode::Threads);
 }
 
 /// A chain whose pieces do not fit together is refused before anything runs.
@@ -1036,10 +1060,12 @@ fn a_suspend_saves_the_persistent_cache_and_the_resumed_machine_reuses_it() {
         return;
     }
     const CACHE_BYTES: usize = 16 << 20;
+    // Blocks of the direct tier are not kept, whatever the other tests run on.
+    let on_the_soft_tier =
+        || config(&CHECKSUM_GUEST, JitMode::On).host_mmu(crate::HostMmuMode::Off);
     let store = MemoryJitCacheStore::new();
-    let (snapshot, before) = suspend_mid_checksum(
-        config(&CHECKSUM_GUEST, JitMode::On).jit_cache(store.clone(), CACHE_BYTES),
-    );
+    let (snapshot, before) =
+        suspend_mid_checksum(on_the_soft_tier().jit_cache(store.clone(), CACHE_BYTES));
     assert!(
         store.image().is_some(),
         "the suspend did not save the cache"
@@ -1051,7 +1077,7 @@ fn a_suspend_saves_the_persistent_cache_and_the_resumed_machine_reuses_it() {
     ];
     for (case, resumed_store) in resumed_stores.into_iter().enumerate() {
         let mut machine = EmulatedMachine::new(
-            config(&CHECKSUM_GUEST, JitMode::On)
+            on_the_soft_tier()
                 .jit_cache(resumed_store, CACHE_BYTES)
                 .resume_from(MemorySnapshot::new(snapshot.clone())),
         )
