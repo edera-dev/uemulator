@@ -885,14 +885,13 @@ impl Jit {
             let segment_offset = segment * SEGMENT_SIZE;
             let prologue = arch::prologue(base + segment_offset as u64);
             exec_mem.write_bytes(segment_offset, &prologue.code);
-            let align = |length: usize| (length + HEADER_ALIGN - 1) & !(HEADER_ALIGN - 1);
-            blocks_start = align(prologue.code.len());
+            blocks_start = prologue.code.len().next_multiple_of(HEADER_ALIGN);
             #[cfg(host_mmu)]
             {
                 let offset = segment_offset + blocks_start;
                 let prologue = arch::direct_prologue(base + offset as u64);
                 exec_mem.write_bytes(offset, &prologue.code);
-                blocks_start = align(blocks_start + prologue.code.len());
+                blocks_start = (blocks_start + prologue.code.len()).next_multiple_of(HEADER_ALIGN);
                 direct.push(DirectSegment {
                     addrs: arch::direct_addrs(&prologue, chaining),
                     prologue: base + offset as u64,
@@ -1590,8 +1589,12 @@ impl Jit {
                         }))
                         .collect::<Vec<_>>(),
                 );
+                #[cfg(all(test, host_mmu))]
+                let direct = tag & HOST_MMU_CODE_TAG != 0;
+                #[cfg(all(test, not(host_mmu)))]
+                let direct = false;
                 #[cfg(test)]
-                if !crosses_page && tag & HOST_MMU_CODE_TAG == 0 {
+                if !crosses_page && !direct {
                     check_relocations(
                         &shared,
                         segment,

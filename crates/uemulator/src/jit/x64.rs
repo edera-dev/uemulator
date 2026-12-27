@@ -485,7 +485,7 @@ impl Mem {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, host_mmu))]
     pub fn displacement(self) -> i32 {
         self.disp
     }
