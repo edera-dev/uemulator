@@ -60,6 +60,7 @@ mod sweep_evex32;
 mod sweep_vex;
 mod sweep_vex32;
 mod system;
+mod tables;
 mod undefined;
 mod undefined_state;
 mod x87;

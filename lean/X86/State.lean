@@ -11,6 +11,8 @@ namespace X86
 
 abbrev Address := BitVec 64
 abbrev Reg := Fin 16
+/-- A vector register; the modelled instructions name the first 16. -/
+abbrev VecReg := Fin 32
 
 namespace Reg
 def rax : Reg := 0
@@ -65,6 +67,8 @@ deriving Repr
 
 structure State (M : Type) where
   gpr : Vector (BitVec 64) 16
+  /-- zmm0 to zmm31, whose low parts are the xmm and ymm registers. -/
+  vec : Vector (BitVec 512) 32
   /-- During an instruction, the address of the next one. -/
   rip : Address
   flags : Flags
@@ -101,6 +105,15 @@ def getReg (width : Width) (r : Reg) : Exec M (BitVec width.bits) :=
 
 def setReg (width : Width) (r : Reg) (value : BitVec width.bits) : Exec M Unit :=
   modify (·.setReg width r value)
+
+/-- `count` bytes of memory, which `checkAccess` has allowed. -/
+def readVector [Memory M] (m : M) (a : Address) (count : Nat) : BitVec 256 :=
+  (List.range count).foldl
+    (fun r i => r ||| (Memory.read m (a + BitVec.ofNat 64 i)).setWidth 256 <<< (8 * i)) 0
+
+def writeVector [Memory M] (m : M) (a : Address) (value : BitVec 256) (count : Nat) : M :=
+  (List.range count).foldl
+    (fun m i => Memory.write m (a + BitVec.ofNat 64 i) (value.extractLsb' (8 * i) 8)) m
 
 def getFlags : Exec M Flags := return (← get).flags
 def setFlags (f : Flags) : Exec M Unit := modify ({ · with flags := f })

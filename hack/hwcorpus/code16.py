@@ -12,7 +12,7 @@ from opcode_space import (FILL, INVALID_OPCODE, LOCK, MAP_0F, MAP_0F38, MAP_1BYT
                           exists, legacy_space, probe, vex_prefix, vex_space)
 from categories_misc import fcw
 from categories_vec import mxcsr
-from segment_state import (CODE16, CODE_PAGE, DATA, DOWN_READ_WRITE, EXECUTE_READ, RAX, RBP, RBX, RCX,
+from segment_state import (CODE16, CODE_PAGE, DATA, DOWN_READ_WRITE, EXECUTE_READ, NOT_COMPARED, RAX, RBP, RBX, RCX,
                            RDI, READ_WRITE, RSI, RSP, STACK, descriptor, ldt, segment_overrides, thinned)
 import sweep
 
@@ -215,6 +215,19 @@ class Instruction16:
             self.registers[RDI] = self.register_value(WINDOW + rng.below(0x400))
 
 
+OVERLONG_SHIFT = "the result of a double shift by more than the width of its operand is undefined"
+
+
+def shift_result(name, e, code, seed, overrides):
+    """(flags mask, whether the result is undefined) of a shift or rotate. sweep.py's masks take the
+    operand for a 32-bit one without 66, which here has it."""
+    bits = 8 if e.map == MAP_1BYTE and not e.op & 1 else 32 if b"\x66" in e.pp else 16
+    rcx = overrides[RCX] if RCX in overrides else sweep.initial_registers(seed)[RCX]
+    count = sweep.shift_count(e, code, rcx)
+    return (ARITH | DF) & ~sweep.undefined_after_shift(name, bits, count), \
+        name in ("shld", "shrd") and count > bits
+
+
 def finish16(t, size, rng, disassemble):
     e, form = t.form.first, t.form
     immediate = size - len(t.code)
@@ -241,9 +254,16 @@ def finish16(t, size, rng, disassemble):
         overrides[OVERRIDE_MXCSR] = mxcsr(rng)
     if sweep.is_x87(e):
         overrides[OVERRIDE_FCW] = fcw(rng)
-    case = Case(form.name, "\n".join(lines), rng.next(), overrides, sweep.flags_mask(form))
+    seed, undefined = rng.next(), False
+    if form.name in sweep.SHIFTS:
+        mask, undefined = shift_result(form.name, e, code, seed, overrides)
+    else:
+        mask = sweep.flags_mask(form, code, seed, overrides)
+    case = Case(form.name, "\n".join(lines), seed, overrides, mask)
     if text:
         case.source = "\n".join(lines[1:]).replace(f"{sweep.bytes_line(code)} # ", "")
+    if undefined:
+        case.source = f"{NOT_COMPARED}{OVERLONG_SHIFT}\n{case.source or case.asm}"
     return case
 
 

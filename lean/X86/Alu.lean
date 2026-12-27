@@ -212,4 +212,22 @@ def crc32Byte (crc : BitVec 32) (byte : BitVec 8) : BitVec 32 :=
     (fun c _ => if c.getLsbD 0 then c >>> 1 ^^^ 0x82f63b78#32 else c >>> 1)
     (crc ^^^ byte.setWidth 32)
 
+/-- daa and das on al: the result and the flags. The low digit's borrow in das counts as CF though
+no digit above it is adjusted. -/
+def decimalAdjust (f : Flags) (subtract : Bool) (al : BitVec 8) (carry half : Bool) :
+    BitVec 8 × Flags :=
+  let low := (al &&& 0xf).toNat > 9 || half
+  let high := al.toNat > 0x99 || carry
+  let by' : BitVec 8 := (if low then 6 else 0) + (if high then 0x60 else 0)
+  let r := if subtract then al - by' else al + by'
+  let borrowed := subtract && low && al.toNat < 6
+  (r, withResult { f with cf := some (high || borrowed), af := some low, of := none } r)
+
+/-- aaa and aas on ax. -/
+def asciiAdjust (f : Flags) (subtract : Bool) (ax : BitVec 16) (half : Bool) : BitVec 16 × Flags :=
+  let adjust := (ax &&& 0xf).toNat > 9 || half
+  let r := if !adjust then ax else if subtract then ax - 0x106 else ax + 0x106
+  (r &&& 0xff0f, { f with cf := some adjust, af := some adjust
+                          of := none, sf := none, zf := none, pf := none })
+
 end X86.Alu

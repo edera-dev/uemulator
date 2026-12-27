@@ -50,13 +50,13 @@ def main():
         cases = sweep.sweep(space(), mode, options.seed, options.repeats,
                             lambda forms: [form for form in forms if only.match(form.name)])
         record(cases)
-        cases = [case for case in cases if not sweep.up_to_the_processor(case)]
+        cases = [case for case in cases if not sweep.unwanted(case)]
     elif options.space in code16.CATEGORIES:
         cases, _blobs = code16.code16_cases(
             options.seed, options.repeats, lambda forms: [form for form in forms if only.match(form.name)],
             most=None)
         record(cases)
-        cases = [case for case in cases if not sweep.up_to_the_processor(case)]
+        cases = [case for case in cases if not sweep.unwanted(case)]
     elif options.space in segments.CATEGORIES:
         cases, _blobs = segments.segment_cases(options.seed, most=None)
         cases = [case for case in cases if only.match(case.name)]
