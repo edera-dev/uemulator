@@ -17,20 +17,57 @@ from hwcorpus import (Case, assemble, run_on_host, write_corpus, write_tests, ca
                       unique_names, Reject,
                       CODE_BASE, SCRATCH, STACK_TOP, GPR_INDEX, ARITH, DF, CF, PF, AF, ZF,
                       SF, OF, SZP, OVERRIDE_MXCSR, OVERRIDE_FCW, OVERRIDE_RFLAGS)
+import categories_approx_forms
 import categories_int
 import categories_vec
 import categories_misc
+import categories_undefined
+import categories_undefined_state
 import categories_user
+import code16
+import compiled
+import float_sequences
 import opcode_map
 import programs
+import sequences
+import segment_state
+import segments
+import smc_categories
 import sweep
+import trace_cases
 
 CATEGORIES = {}
-for module in (categories_int, categories_vec, categories_misc, programs):
+for module in (
+        categories_int,
+        categories_vec,
+        categories_misc,
+        programs,
+):
     CATEGORIES.update(module.CATEGORIES)
 # Categories with a test per instruction form rather than per case.
-GROUPED = {**categories_user.CATEGORIES, **sweep.CATEGORIES}
+GROUPED = {
+    **categories_approx_forms.CATEGORIES,
+    **categories_undefined.CATEGORIES,
+    **categories_undefined_state.CATEGORIES,
+    **categories_user.CATEGORIES,
+    **compiled.CATEGORIES,
+    **float_sequences.CATEGORIES,
+    **sequences.CATEGORIES,
+    **smc_categories.CATEGORIES,
+    **sweep.CATEGORIES,
+    **trace_cases.CATEGORIES,
+    **segments.CATEGORIES,
+    **code16.CATEGORIES,
+}
 CATEGORIES.update(GROUPED)
+# Cases per test, where one per instruction form would make a thousand short ones.
+CASES_PER_TEST = {name: 100 for name in (*segments.CATEGORIES, *code16.CATEGORIES)}
+
+
+def grouping(name):
+    return CASES_PER_TEST.get(name, name in GROUPED)
+
+
 # Not a category: the map of which encodings exist (opcode_map.py).
 OPCODE_MAP = "opcode_map"
 
@@ -46,21 +83,23 @@ def main():
             continue
         doc, generate = CATEGORIES[name]
         if tests_only:
-            write_tests(name, case_names(name), doc, name in GROUPED)
+            write_tests(name, case_names(name), doc, grouping(name))
             continue
         cases, blobs = generate()
-        unique_names(cases)
+        unique_names(cases, name in GROUPED)
         assemble(cases)
         run_on_host(cases, blobs)
-        if name in sweep.CATEGORIES:
-            cases = [case for case in cases if not sweep.up_to_the_processor(case)]
+        if name in sweep.CATEGORIES or name in code16.CATEGORIES:
+            cases = [case for case in cases if not sweep.unwanted(case)]
+        if name in segments.CATEGORIES:
+            segment_state.mark_uncompared(cases)
         stops = {}
         for case in cases:
             kind = case.expected[0]
             stops[kind] = stops.get(kind, 0) + 1
             if kind == 2:
                 sys.exit(f"{case.name} timed out on the host: {case.asm}")
-        write_corpus(name, cases, blobs, doc, name in GROUPED)
+        write_corpus(name, cases, blobs, doc, grouping(name))
         print(f"{name}: {len(cases)} cases (halted {stops.get(0, 0)}, faulted {stops.get(1, 0)})")
 
 

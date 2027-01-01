@@ -126,15 +126,21 @@ const ROUND_TOWARD_ZERO: u32 = 3;
 /// #XM, raised for an unmasked SIMD floating-point exception when CR4.OSXMMEXCPT is set.
 const VECTOR_SIMD_FLOATING_POINT: u8 = 19;
 
+/// From the exception flags of one stage of an instruction to the next one's in `FpEnv::flags`.
+const FLAG_STAGE_SHIFT: u32 = 8;
+
 /// Rounding mode, DAZ/FTZ and the exception flags one instruction raises. The flags are merged
 /// into MXCSR (and checked against the masks) by `Cpu::fp_commit` only after every lane is done,
 /// so an unmasked exception leaves the destination untouched.
+#[derive(Clone, Copy)]
 struct FpEnv {
     rounding: u32,
     denormals_are_zero: bool,
     flush_to_zero: bool,
     underflow_masked: bool,
     overflow_masked: bool,
+    /// The exceptions raised, as MXCSR has them. dpps and dppd, which compute in stages, keep the
+    /// later stages' in the bytes above (`FLAG_STAGE_SHIFT`).
     flags: u32,
     /// MXCSR already holds the precision flag and masks it, the steady state of float-heavy code:
     /// whether this instruction is inexact cannot change MXCSR or raise anything, so the host
@@ -983,10 +989,27 @@ fn soft_convert_float(env: &mut FpEnv, from: Format, to: Format, bits: u64) -> u
 /// instructions never touch MXCSR flags and always treat subnormal inputs and tiny results as
 /// zero, which a scratch environment with DAZ and FTZ forced on reproduces.
 fn reciprocal(format: Format, bits: u64, square_root: bool) -> u64 {
+    nearest_reciprocal(format, bits, square_root, true, true)
+}
+
+/// vrcp14 and vrsqrt14, whose bound is 2^-14. Unlike the older ones they follow MXCSR.DAZ and FTZ;
+/// the rounding mode and the flags are not involved either.
+fn reciprocal_14(env: &FpEnv, format: Format, bits: u64, square_root: bool) -> u64 {
+    let (daz, ftz) = (env.denormals_are_zero, env.flush_to_zero);
+    nearest_reciprocal(format, bits, square_root, daz, ftz)
+}
+
+fn nearest_reciprocal(
+    format: Format,
+    bits: u64,
+    square_root: bool,
+    denormals_are_zero: bool,
+    flush_to_zero: bool,
+) -> u64 {
     let mut scratch = FpEnv {
         rounding: ROUND_NEAREST_EVEN,
-        denormals_are_zero: true,
-        flush_to_zero: true,
+        denormals_are_zero,
+        flush_to_zero,
         underflow_masked: true,
         overflow_masked: true,
         flags: 0,
@@ -1102,6 +1125,15 @@ impl Cpu {
     }
 
     fn commit_fp_flags(&mut self, raised: u32) -> ExecResult<()> {
+        let mut stages = raised;
+        while stages >> FLAG_STAGE_SHIFT != 0 {
+            self.commit_fp_stage(stages & MXCSR_EXCEPTION_FLAGS)?;
+            stages >>= FLAG_STAGE_SHIFT;
+        }
+        self.commit_fp_stage(stages)
+    }
+
+    fn commit_fp_stage(&mut self, raised: u32) -> ExecResult<()> {
         let enabled = !(self.mxcsr >> MXCSR_MASK_SHIFT) & MXCSR_EXCEPTION_FLAGS;
         // An unmasked pre-computation exception (invalid, denormal, divide-by-zero) stops the
         // instruction before any result is rounded, so no post-computation flag (overflow,
@@ -1131,6 +1163,14 @@ impl Cpu {
         self.mxcsr & MXCSR_MISALIGNED_MASK != 0
     }
 
+    /// maskmovq and maskmovdqu store bytes, but their alignment check is for 8 whichever of them
+    /// are selected.
+    fn check_masked_move_alignment(&self, i: &Insn) -> ExecResult<()> {
+        const CHECKED_ALIGNMENT: u64 = 8;
+        let linear = self.linear_address(i, self.gpr[GPR_RDI] & address_mask(i))?;
+        self.check_alignment(linear, CHECKED_ALIGNMENT)
+    }
+
     fn mmx_enter(&mut self) {
         self.fsw &= !FSW_TOP_MASK;
         self.ftw = ALL_X87_REGISTERS_VALID;
@@ -1148,10 +1188,11 @@ impl Cpu {
     }
 
     /// The MMX instructions (see `mmx_form`). Gating: CR0.EM is #UD and CR0.TS is #NM; CR4.OSFXSR
-    /// only matters for the forms that also touch an xmm register. Any of them except emms puts
-    /// the x87 stack in MMX state (TOP = 0, every tag valid) and a write to mmN also fills the
-    /// register's sign/exponent field with ones. Memory operands are read before any state
-    /// changes, so a fault leaves the machine as it was.
+    /// only matters for the forms that also touch an xmm register. An unmasked x87 exception that
+    /// is pending is #MF, as for a waiting x87 instruction. Any of them except emms puts
+    /// the x87 stack in MMX state (TOP = 0, every tag valid; emms clears TOP too, but tags all
+    /// empty) and a write to mmN also fills the register's sign/exponent field with ones. Memory
+    /// operands are read before any state changes, so a fault leaves the machine as it was.
     fn mmx(&mut self, i: &Insn, next: u64, opcode: u8, prefix: Prefix) -> ExecResult<()> {
         if matches!(opcode, 0x2a | 0x2c | 0x2d | 0xd6) {
             self.sse_gate()?;
@@ -1160,6 +1201,12 @@ impl Cpu {
                 return Err(Exception::invalid_opcode());
             }
             self.fpu_check()?;
+        }
+        // An x87 exception an earlier instruction left pending is reported here as by a waiting
+        // x87 one, before the operand is read. cvtpi2ps and cvtpi2pd from memory touch no mm
+        // register and are not MMX in that respect.
+        if opcode != 0x2a || i.md == MODRM_MOD_REGISTER {
+            self.x87_pending_check()?;
         }
         let reg = i.reg;
         let rm = i.rm;
@@ -1269,6 +1316,7 @@ impl Cpu {
             0xf7 => {
                 let data = self.mm_get(reg);
                 let selector = self.mm_get(rm);
+                self.check_masked_move_alignment(i)?;
                 // A byte that cannot be stored faults before any is.
                 for k in 0..MMX_QWORD_BYTES as u64 {
                     if (selector >> (8 * k + 7)) & 1 != 0 {
@@ -1424,6 +1472,9 @@ impl Cpu {
                 return Err(Exception::invalid_opcode());
             }
             self.fpu_check()?;
+            self.x87_pending_check()?;
+            // Like every MMX instruction it also clears TOP (SDM vol. 3, 13.2).
+            self.fsw &= !FSW_TOP_MASK;
             self.ftw = 0;
             return Ok(true);
         }
@@ -1855,6 +1906,7 @@ impl Cpu {
             0xf7 => {
                 let data = dst;
                 let selector = self.xmm[rm_reg];
+                self.check_masked_move_alignment(i)?;
                 // A byte that cannot be stored faults before any is.
                 for k in 0..16u64 {
                     if (selector >> (8 * k + 7)) & 1 != 0 {
@@ -11566,7 +11618,7 @@ mod tests {
     }
 
     #[test]
-    fn emms_is_the_only_mmx_instruction_that_empties_the_tags_and_keeps_top() {
+    fn emms_is_the_only_mmx_instruction_that_empties_the_tags() {
         let mut rig = Rig::new();
         rig.reset();
         rig.h.cpu.fsw = (5 << 11) | FSW_INVALID_OPERATION;
@@ -11574,9 +11626,8 @@ mod tests {
         assert_eq!(rig.exec("emms"), Stop::Halted);
         assert_eq!(rig.h.cpu.ftw, ALL_TAGS_EMPTY);
         assert_eq!(
-            rig.h.cpu.fsw,
-            (5 << 11) | FSW_INVALID_OPERATION,
-            "emms leaves TOP and the status word"
+            rig.h.cpu.fsw, FSW_INVALID_OPERATION,
+            "TOP cleared, other FSW bits kept"
         );
     }
 

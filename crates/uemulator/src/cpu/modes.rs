@@ -290,6 +290,32 @@ impl Cpu {
         Ok(())
     }
 
+    /// Checks the `bytes` at `linear` against the segment of the operand `linear_address` last
+    /// formed, if they are part of that operand. The x87 and vector instructions make their
+    /// accesses a piece at a time and know only the linear address.
+    pub(crate) fn check_within_segment(
+        &self,
+        linear: u64,
+        bytes: u64,
+        write: bool,
+    ) -> ExecResult<()> {
+        // xsave has the largest operand, less than this.
+        const OPERAND_BYTES_MAX: u64 = 0x4000;
+        let Some((index, offset)) = self.pending_operand.get() else {
+            return Ok(());
+        };
+        let index = index as usize;
+        let start = self.seg[index].base.wrapping_add(offset);
+        let displacement = linear.wrapping_sub(start) & LINEAR_MASK_32;
+        if displacement >= OPERAND_BYTES_MAX {
+            return Ok(());
+        }
+        let first = offset + displacement;
+        self.segment_access(index, first, 1, write)?;
+        self.segment_access(index, first + bytes - 1, 1, write)?;
+        Ok(())
+    }
+
     /// Linear address of the instruction at `rip`, faulting (#GP(0)) if it lies beyond the CS limit.
     pub(crate) fn fetch_linear(&self) -> ExecResult<u64> {
         if self.is_long64() {

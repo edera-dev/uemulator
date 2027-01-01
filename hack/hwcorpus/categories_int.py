@@ -528,7 +528,9 @@ def bmi_cases():
             lines.append(f"mov qword ptr [r15 + {0x200 + 8 * w}], r8")
             lines.append("mov r10, r9")
         cases.append(Case("mulx_adx_row", "\n".join(lines), rng.next(),
-                          {BASE_INDEX: SCRATCH + rng.below(0x100) * 8}))
+                          {BASE_INDEX: SCRATCH + rng.below(0x100) * 8},
+                          # the xor leaves AF undefined, and nothing after it sets AF
+                          (ARITH & ~AF) | DF))
     return cases, []
 
 

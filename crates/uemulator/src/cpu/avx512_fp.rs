@@ -146,6 +146,7 @@ fn get_exponent(env: &mut FpEnv, format: Format, bits: u64) -> u64 {
 
 /// vgetmant: the mantissa of `bits` normalised to the interval and sign `control` selects.
 fn get_mantissa(env: &mut FpEnv, format: Format, bits: u64, control: u8) -> u64 {
+    let before = env.flags;
     let value = unpack(env, format, bits);
     let interval = control & GETMANT_INTERVAL_MASK;
     let sign_control = control >> GETMANT_SIGN_SHIFT & GETMANT_SIGN_MASK;
@@ -159,6 +160,8 @@ fn get_mantissa(env: &mut FpEnv, format: Format, bits: u64, control: u8) -> u64 
     }
     // Sign controls 1x turn a negative input (other than -0) into the indefinite.
     if sign_control & SIGN_NEGATIVE_INVALID != 0 && value.sign && value.kind != Kind::Zero {
+        // Invalid hides the denormal operand (SDM vol. 1 table 4-11).
+        env.flags = before;
         return invalid(env, format);
     }
     let sign = sign_control & SIGN_CLEAR == 0 && value.sign;
@@ -204,6 +207,14 @@ fn scale_float(env: &mut FpEnv, format: Format, a: u64, b: u64) -> u64 {
         env.flags = before;
         if x.kind == Kind::SignalingNan || y.kind == Kind::SignalingNan {
             env.flags |= FLAG_INVALID;
+        }
+        // An infinite count wins over a quiet NaN: "VSCALEFPD/SD/PS/SS Special Cases" (SDM).
+        if x.kind == Kind::QuietNan && y.kind == Kind::Infinity {
+            return if y.sign {
+                format.zero(false)
+            } else {
+                format.infinity(false)
+            };
         }
         let chosen = if x.is_nan() { &x } else { &y };
         return chosen.bits | format.quiet_bit();
@@ -320,7 +331,10 @@ fn reduce_element(env: &mut FpEnv, format: Format, bits: u64, immediate: u8) -> 
     if immediate & RNDSCALE_USE_MXCSR == 0 {
         env.rounding = (immediate & RNDSCALE_MODE_MASK) as u32;
     }
+    // It cannot raise underflow, so FTZ flushes whatever MXCSR's underflow mask is.
+    let underflow_masked = core::mem::replace(&mut env.underflow_masked, true);
     let difference = arithmetic(env, format, Arithmetic::Subtract, bits, rounded);
+    env.underflow_masked = underflow_masked;
     env.rounding = mxcsr_rounding;
     let reported = if immediate & RNDSCALE_SUPPRESS_PRECISION != 0 {
         FLAG_INVALID
@@ -542,14 +556,19 @@ impl Cpu {
                     next,
                     OpShape::elementwise(element).unary(),
                     format,
-                    move |_, _, b, _| reciprocal(format, b, square_root),
+                    move |env, _, b, _| reciprocal_14(env, format, b, square_root),
                 )?;
             }
             (OPCODE_MAP_0F38, 0x4d | 0x4f, P66) => {
                 let square_root = opcode == 0x4f;
-                self.fp_scalar(i, next, format, Rounding::None, false, move |_, _, b, _| {
-                    reciprocal(format, b, square_root)
-                })?;
+                self.fp_scalar(
+                    i,
+                    next,
+                    format,
+                    Rounding::None,
+                    false,
+                    move |env, _, b, _| reciprocal_14(env, format, b, square_root),
+                )?;
             }
             (OPCODE_MAP_0F38, 0x42, P66) => {
                 let mut shape = OpShape::elementwise(element).unary();
@@ -691,7 +710,10 @@ impl Cpu {
                 let scalar = opcode == 0x67;
                 self.classify_to_mask(i, next, format, scalar, selector)?;
             }
-            (OPCODE_MAP_0F38, 0x13, P66) if !wide => self.convert_half_to_single(i, next)?,
+            (OPCODE_MAP_0F38, 0x13, P66) if !wide => {
+                // Exempt from alignment checks even when it reads 8 bytes (class E11).
+                self.unchecked_alignment(|cpu| cpu.convert_half_to_single(i, next))?
+            }
             (OPCODE_MAP_0F3A, 0x1d, P66) if !wide => self.convert_single_to_half(i, next)?,
             _ => return self.exec_evex_bfloat16(i, next, map, opcode, prefix, wide),
         }
@@ -766,7 +788,7 @@ impl Cpu {
             bytes: source_element,
             element: source_element,
             broadcast: false,
-            suppress: None,
+            suppress: self.fault_suppression(i),
         };
         let b = self.fetch_rm(i, next, shape)?[0] as u64 & size_mask(source_element);
         let first = self.zmm(i.vex_v as usize)[0];
@@ -806,7 +828,7 @@ impl Cpu {
                 bytes: element,
                 element,
                 broadcast: false,
-                suppress: None,
+                suppress: self.fault_suppression(i),
             }
         } else {
             RmShape {
@@ -906,7 +928,7 @@ impl Cpu {
                 bytes: element,
                 element,
                 broadcast: false,
-                suppress: None,
+                suppress: self.fault_suppression(i),
             };
             let op3 = self.fetch_rm(i, next, shape)?[0] as u64 & size_mask(element);
             let op2 = self.zmm(i.vex_v as usize)[0] as u64 & size_mask(element);

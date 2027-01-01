@@ -1,6 +1,6 @@
 // Runs hardware-corpus cases on the host CPU and records what the hardware did, so the
 // emulator's interpreter and JIT can be checked against real silicon rather than against each
-// other. gen.py drives it; the record format is read by crates/uemulator/src/hwcorpus/mod.rs.
+// other. gen.py drives it; the record format is docs/spec/hardware-corpus-format.md.
 //
 // Every case runs at the guest addresses the test harness uses (code at CODE_BASE, data at
 // SCRATCH, stack below STACK_TOP), so pointers left in registers compare equal. The initial
@@ -8,13 +8,18 @@
 // below and `State::derive` there): change one, change both.
 //
 // Input on stdin, repeated until EOF:
-//   u32 code_len, code bytes (placed at CODE_BASE), u32 entry offset, u64 seed,
+//   u32 code_len, code bytes (placed at CODE_BASE; none if code_len is SAME_CODE, which means those
+//   of the case before), u32 entry offset, u64 seed,
 //   u8 override count, (u8 register, u64 value) per override.
 // Output on stdout per case: u32 length, then the expected-state record.
 //
 // `runner --probe` reads the same input but resets only the first page of code between cases
 // and prints just u8 stop, u8 vector, u64 rip for each: enough to map which encodings exist,
 // fast enough to ask about hundreds of thousands of them (opcode_space.py).
+//
+// `runner --quick` writes the same records with 0 for the hash of a region whose runs are all there,
+// and clears only the first QUICK_CODE_BYTES of code between cases: the hashes are most of the time
+// of a short case. For programs that are replayed and thrown away (sequences.py).
 #define _GNU_SOURCE
 #include <cpuid.h>
 #include <setjmp.h>
@@ -40,6 +45,9 @@
 #define STACK_WINDOW 0x10000ull
 #define MAX_RUN_BYTES 4096
 #define PROBE_CODE_BYTES 4096
+#define QUICK_CODE_BYTES 0x10000
+#define INT3 0xcc
+#define SAME_CODE 0xffffffffu
 
 #define OVERRIDE_RFLAGS 16
 #define OVERRIDE_MXCSR 17
@@ -48,7 +56,15 @@
 // the same), 2 in 32-bit compatibility mode.
 #define OVERRIDE_MODE 19
 #define MODE_COMPAT32 2
-
+// Segmented cases (segments.h): the starting selectors and the LDT.
+#define OVERRIDE_SELECTORS 20
+#define OVERRIDE_FS_GS 21
+#define OVERRIDE_LDT 22
+// 40 to 49 say what the replay must not compare; they mean nothing here.
+#define FIRST_LABEL_OVERRIDE 40
+#define LAST_LABEL_OVERRIDE 49
+// Where to map the code a second time, for cases that store to it through another address.
+#define OVERRIDE_CODE_ALIAS 60
 
 #define PAGE_FAULT_VECTOR 14
 
@@ -64,6 +80,9 @@ struct entry_state {
     uint64_t k[8];
     uint64_t target;
     uint64_t compat32;
+    // cs, ss, ds, es, fs, gs of a segmented case; `segmented` is 0 for every other one.
+    uint16_t selectors[6];
+    uint32_t segmented;
 } __attribute__((aligned(64)));
 
 _Static_assert(__builtin_offsetof(struct entry_state, rflags) == 128, "layout");
@@ -72,8 +91,12 @@ _Static_assert(__builtin_offsetof(struct entry_state, zmm) == 704, "layout");
 _Static_assert(__builtin_offsetof(struct entry_state, k) == 2752, "layout");
 _Static_assert(__builtin_offsetof(struct entry_state, target) == 2816, "layout");
 _Static_assert(__builtin_offsetof(struct entry_state, compat32) == 2824, "layout");
+_Static_assert(__builtin_offsetof(struct entry_state, selectors) == 2832, "layout");
+_Static_assert(__builtin_offsetof(struct entry_state, segmented) == 2844, "layout");
 
 void hw_enter(struct entry_state *state) __attribute__((noreturn));
+
+#include "segments.h"
 
 static uint64_t rng;
 static uint64_t next(void) {
@@ -90,8 +113,10 @@ static const uint64_t BOUNDARIES[16] = {
     0xffffffff00000000ull, 0x8000000000000001ull, 0x8080808080808080ull, 0x0101010101010101ull,
 };
 
+// Each draw is its own statement: C leaves the order of two calls in one expression open, and the
+// format (docs/spec/hardware-corpus-format.md) does not.
 static uint64_t interesting(void) {
-    uint64_t pick = next() % 16;
+    uint64_t pick = next() % 16, boundary;
     switch (pick) {
     case 0: return 0;
     case 1: return 1;
@@ -100,7 +125,9 @@ static uint64_t interesting(void) {
     case 4: return next() & 0xffff;
     case 5: return next() & 0xffffffff;
     case 6: return BOUNDARIES[next() % 16];
-    case 7: return BOUNDARIES[next() % 16] + (next() % 3) - 1;
+    case 7:
+        boundary = BOUNDARIES[next() % 16];
+        return boundary + (next() % 3) - 1;
     case 8: return (uint64_t)((int64_t)(next() % 512) - 256);
     default: return next();
     }
@@ -121,9 +148,11 @@ static const uint64_t DOUBLES[16] = {
 };
 
 static uint64_t vector_lane(void) {
-    uint64_t pick = next() % 8;
+    uint64_t pick = next() % 8, low;
     switch (pick) {
-    case 4: return (uint64_t)SINGLES[next() % 32] | (uint64_t)SINGLES[next() % 32] << 32;
+    case 4:
+        low = SINGLES[next() % 32];
+        return low | (uint64_t)SINGLES[next() % 32] << 32;
     case 5: return DOUBLES[next() % 16];
     case 6: return next() & 0x00ff00ff00ff00ffull;
     case 7: return interesting();
@@ -177,11 +206,13 @@ static uint64_t host_fs_base;
 // make every misaligned access of memcpy raise #AC), the segment registers and their bases.
 // Runs first in the handler, which must not touch thread-local data before it.
 static inline __attribute__((always_inline)) void restore_host_state(void) {
+    capture_segments();
     __asm__ volatile("pushfq\n andq $~0x40000, (%%rsp)\n popfq\n"
+                     "movl %3, %%ss\n"
                      "movl %0, %%ds\n movl %0, %%es\n movl %0, %%fs\n movl %0, %%gs\n"
                      "wrfsbase %1\n wrgsbase %2\n"
                      :
-                     : "r"(0), "r"(host_fs_base), "r"(0ull)
+                     : "r"(0), "r"(host_fs_base), "r"(0ull), "r"(USER_DS)
                      : "memory", "cc");
 }
 
@@ -206,19 +237,26 @@ static uint64_t fnv(const uint8_t *bytes, size_t len) {
     return hash;
 }
 
+static int quick;
+
 // Hash of the final region plus the runs that differ from the initial contents, or no runs
 // (count 0xffffffff) when more than MAX_RUN_BYTES changed.
 static void region(uint64_t base, const uint8_t *now, const uint8_t *before, size_t len,
                    uint8_t **cursor) {
     uint32_t len32 = len;
-    uint64_t hash = fnv(now, len);
+    uint64_t hash = quick ? 0 : fnv(now, len);
     out(&base, 8, cursor);
     out(&len32, 4, cursor);
+    uint8_t *hash_at = *cursor;
     out(&hash, 8, cursor);
     uint8_t *count_at = *cursor;
     uint32_t count = 0, total = 0;
     out(&count, 4, cursor);
     for (size_t i = 0; i < len;) {
+        if (i + 8 <= len && !memcmp(now + i, before + i, 8)) {
+            i += 8;
+            continue;
+        }
         if (now[i] == before[i]) {
             i++;
             continue;
@@ -250,6 +288,10 @@ static void region(uint64_t base, const uint8_t *now, const uint8_t *before, siz
         i = end;
     }
     memcpy(count_at, &count, 4);
+    if (quick && count == 0xffffffff) {
+        hash = fnv(now, len);
+        memcpy(hash_at, &hash, 8);
+    }
 }
 
 static uint8_t record[1 << 20];
@@ -260,6 +302,7 @@ static int read_exact(void *buffer, size_t len) {
 
 int main(int argc, char **argv) {
     int probe = argc > 1 && !strcmp(argv[1], "--probe");
+    quick = argc > 1 && !strcmp(argv[1], "--quick");
     __asm__ volatile("rdfsbase %0" : "=r"(host_fs_base));
     // The hash State::derive's test in the Rust module pins, so the two derivations agree.
     if (argc > 1 && !strcmp(argv[1], "--derive-hash")) {
@@ -280,8 +323,13 @@ int main(int argc, char **argv) {
     hi16_zmm_offset = ebx;
     if (xsave_size > sizeof cap.xsave) abort();
 
+    int code_file = memfd_create("code", MFD_CLOEXEC);
+    if (code_file < 0 || ftruncate(code_file, CODE_MAP)) {
+        perror("memfd");
+        return 1;
+    }
     uint8_t *code = mmap((void *)CODE_PAGE, CODE_MAP, PROT_READ | PROT_WRITE | PROT_EXEC,
-                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+                         MAP_SHARED | MAP_FIXED_NOREPLACE, code_file, 0);
     uint8_t *scratch = mmap((void *)SCRATCH, SCRATCH_BYTES, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     uint8_t *stack = mmap((void *)STACK_MAP, STACK_MAP_BYTES, PROT_READ | PROT_WRITE,
@@ -297,19 +345,22 @@ int main(int argc, char **argv) {
     struct sigaction action = {0};
     action.sa_sigaction = on_signal;
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    int signals[] = {SIGSEGV, SIGFPE, SIGILL, SIGTRAP, SIGBUS, SIGALRM};
+    int signals[] = {SIGSEGV, SIGFPE, SIGILL, SIGTRAP, SIGBUS, SIGPROF};
     for (unsigned i = 0; i < sizeof signals / sizeof *signals; i++)
         sigaction(signals[i], &action, NULL);
 
     static uint8_t blob[CODE_MAP];
     static struct entry_state first;
     int derived = 0;
-    uint32_t code_len;
+    uint32_t code_len, last_code_len = 0;
     while (read_exact(&code_len, 4)) {
         uint32_t entry_offset;
         uint64_t seed;
         uint8_t overrides;
-        if (code_len > CODE_MAP - (CODE_BASE - CODE_PAGE) || !read_exact(blob, code_len) ||
+        int same = code_len == SAME_CODE;
+        if (same) code_len = last_code_len;
+        last_code_len = code_len;
+        if (code_len > CODE_MAP - (CODE_BASE - CODE_PAGE) || (!same && !read_exact(blob, code_len)) ||
             !read_exact(&entry_offset, 4) || !read_exact(&seed, 8) || !read_exact(&overrides, 1))
             return 2;
         // Every probe starts from the first one's state; deriving it is most of a case's time.
@@ -317,6 +368,7 @@ int main(int argc, char **argv) {
         else entry = first;
         if (!derived) first = entry;
         derived = 1;
+        volatile uint64_t alias = 0; // read after the longjmp back
         for (int i = 0; i < overrides; i++) {
             uint8_t reg;
             uint64_t value;
@@ -326,37 +378,55 @@ int main(int argc, char **argv) {
             else if (reg == OVERRIDE_MXCSR) memcpy(entry.fx + 24, &value, 4);
             else if (reg == OVERRIDE_FCW) memcpy(entry.fx + 0, &value, 2);
             else if (reg == OVERRIDE_MODE) entry.compat32 = value == MODE_COMPAT32;
-            else return 3;
+            else if (reg >= OVERRIDE_SELECTORS && reg < OVERRIDE_LDT + CASE_LDT_ENTRIES)
+                segment_override(&entry, reg, value);
+            else if (reg == OVERRIDE_CODE_ALIAS) alias = value;
+            else if (reg < FIRST_LABEL_OVERRIDE || reg > LAST_LABEL_OVERRIDE) return 3;
         }
+        if (entry.segmented) install_ldt();
         struct entry_state initial = entry;
-        memset(code, 0, probe ? PROBE_CODE_BYTES : CODE_MAP);
+        // A segmented probe that branches backwards would run through zeroes (add [bx+si], al) and
+        // around again for ever; int3 ends it.
+        memset(code, probe && entry.segmented ? INT3 : 0,
+               probe ? PROBE_CODE_BYTES : quick ? QUICK_CODE_BYTES : CODE_MAP);
         memcpy(code + (CODE_BASE - CODE_PAGE), blob, code_len);
         memcpy(initial_code, blob, code_len);
         if (!probe) {
             memcpy(scratch, initial_scratch, SCRATCH_BYTES);
             memset(stack, 0, STACK_MAP_BYTES);
         }
-        entry.target = CODE_BASE + entry_offset;
+        entry.target = CODE_BASE + entry_offset - code_base(&entry, entry.selectors[0]);
         __builtin___clear_cache((char *)code, (char *)code + CODE_MAP);
+
+        if (alias && mmap((void *)alias, CODE_MAP, PROT_READ | PROT_WRITE | PROT_EXEC,
+                          MAP_SHARED | MAP_FIXED_NOREPLACE, code_file, 0) != (void *)alias) {
+            perror("alias");
+            return 1;
+        }
 
         memset(&cap, 0, sizeof cap);
         if (!sigsetjmp(back, 1)) {
+            // CPU time, so that a busy host does not look like a runaway case.
             struct itimerval timer = {.it_value = {.tv_sec = 2}};
-            setitimer(ITIMER_REAL, &timer, NULL);
+            setitimer(ITIMER_PROF, &timer, NULL);
             hw_enter(&entry);
         }
         struct itimerval off = {0};
-        setitimer(ITIMER_REAL, &off, NULL);
+        setitimer(ITIMER_PROF, &off, NULL);
+        if (alias) munmap((void *)alias, CODE_MAP);
 
         uint8_t *cursor = record;
         uint64_t rip = cap.gregs[REG_RIP];
+        uint64_t cs_base = code_base(&entry, cap.gregs[REG_CSGSFS]);
+        uint64_t linear_rip = cs_base ? (uint32_t)(rip + cs_base) : rip;
         uint8_t stop, vector = cap.gregs[REG_TRAPNO];
         uint32_t error_code = cap.gregs[REG_ERR];
-        if (cap.signal == SIGSEGV && vector == 13 && rip >= CODE_BASE &&
-            rip < CODE_PAGE + CODE_MAP && code[rip - CODE_PAGE] == 0xf4) {
+        if (cap.signal == SIGSEGV && vector == 13 && linear_rip >= CODE_BASE &&
+            linear_rip < CODE_PAGE + CODE_MAP && code[linear_rip - CODE_PAGE] == 0xf4) {
             stop = 0;
+            linear_rip += 1;
             rip += 1; // the emulator retires hlt; the host faulted on it
-        } else if (cap.signal == SIGALRM) {
+        } else if (cap.signal == SIGPROF) {
             stop = 2;
         } else {
             stop = 1;
@@ -364,7 +434,7 @@ int main(int argc, char **argv) {
         if (probe) {
             fwrite(&stop, 1, 1, stdout);
             fwrite(&vector, 1, 1, stdout);
-            fwrite(&rip, 8, 1, stdout);
+            fwrite(&linear_rip, 8, 1, stdout);
             continue;
         }
         out(&stop, 1, &cursor);
@@ -441,6 +511,7 @@ int main(int argc, char **argv) {
                zero_stack, STACK_WINDOW, &cursor);
         region(CODE_BASE, code + (CODE_BASE - CODE_PAGE), initial_code, code_len, &cursor);
         if (stop == 1 && vector == PAGE_FAULT_VECTOR) out(&cap.gregs[REG_CR2], 8, &cursor);
+        if (entry.segmented) out_segments(cap.gregs[REG_CSGSFS], &cursor);
 
         uint32_t len = cursor - record;
         fwrite(&len, 4, 1, stdout);

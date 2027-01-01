@@ -9,7 +9,7 @@ from hwcorpus import (Case, Rng, AF, ARITH, CF, DF, MODE_COMPAT32, MODE_USER64, 
                       OVERRIDE_MODE, OVERRIDE_MXCSR, OVERRIDE_RFLAGS, PF, SCRATCH, SF, ZF, stop_of)
 from opcode_space import (FILL, INVALID_OPCODE, LOCK, MAP_0F, MAP_0F38, MAP_0F3A, MAP_1BYTE, MAP_BYTES,
                           PRIVILEGED_MOVES, VSIB_OPCODES, Disassembler, evex_prefix, evex_space,
-                          exists, legacy_space, probe, survey, vex_prefix, vex_space)
+                          encode_probe, exists, legacy_space, probe, survey, vex_prefix, vex_space)
 from categories_misc import FSW_IGNORE_SHIFT, C0, C1, C2, C3, fcw
 from categories_vec import mxcsr
 
@@ -51,11 +51,9 @@ NOT_ON_AMD = re.compile(
     r"v?u?comish|v.*(ph|sh)$|v.*(ph|sh)2.*|v.*2(ph|sh)x?|vfc?m(add|ul)csh|vfc?m(add|ul)cph|vmovw|"
     r"wrmsrns|enclu|encls|enclv|sysret.*|sysexit.*|getsec)")
 
-SHIFT_FLAGS = AF | OF | CF
 UNDEFINED_FLAGS = {
     "and": AF, "or": AF, "xor": AF, "test": AF,
-    "shl": SHIFT_FLAGS, "sal6": SHIFT_FLAGS, "test1": AF, "sal": SHIFT_FLAGS, "shr": SHIFT_FLAGS, "sar": SHIFT_FLAGS,
-    "shld": SHIFT_FLAGS, "shrd": SHIFT_FLAGS, "rol": OF, "ror": OF, "rcl": OF, "rcr": OF,
+    "test1": AF,
     "mul": SF | ZF | PF | AF, "imul": SF | ZF | PF | AF, "div": ARITH, "idiv": ARITH,
     "bt": OF | SF | AF | PF, "bts": OF | SF | AF | PF, "btr": OF | SF | AF | PF,
     "btc": OF | SF | AF | PF, "bsf": ARITH & ~ZF, "bsr": ARITH & ~ZF,
@@ -118,7 +116,9 @@ class Form:
 
     def __init__(self, first, name):
         self.first, self.name = first, name
+        self.key = first.key()
         self.regs, self.rms = set(), set()
+        self.encodings = {}  # one per ModRM.reg
         self.mask_optional = self.zero_allowed = False
 
 
@@ -133,6 +133,7 @@ def forms_of(encodings):
         if form is None:
             form = forms[e.key() + (name,)] = Form(e, name)
         form.regs.add(e.reg)
+        form.encodings.setdefault(e.reg, e)
         form.rms.add(e.rm)
         form.zero_allowed |= bool(e.zero)
     return list(forms.values())
@@ -294,6 +295,7 @@ class Instruction:
 
 
 EMMS = 0x77
+OP_ENTER = 0xC8
 # bt, bts, btr and btc with a register offset, which reaches outside the operand
 BIT_STRINGS = (0xA3, 0xAB, 0xB3, 0xBB)
 
@@ -340,14 +342,74 @@ def is_x87(e):
     return e.space == "legacy" and e.map == MAP_1BYTE and 0xD8 <= e.op <= 0xDF
 
 
-def flags_mask(form):
+SHIFTS = ("shl", "sal6", "sal", "shr", "sar", "rol", "ror", "rcl", "rcr", "shld", "shrd")
+
+
+def operand_bits(e):
+    if e.map == MAP_1BYTE and not e.op & 1:
+        return 8
+    return 64 if e.w else 16 if b"\x66" in e.pp else 32
+
+
+def shift_count(e, code, case_rcx):
+    """The masked count of a shift or rotate, whose encoding is `code`."""
+    if e.map == MAP_1BYTE and e.op in (0xC0, 0xC1) or e.map == MAP_0F and e.op in (0xA4, 0xAC):
+        count = code[-1]
+    elif e.map == MAP_1BYTE and e.op in (0xD0, 0xD1):
+        count = 1
+    else:
+        count = case_rcx & 0xFF
+    return count & (63 if e.w else 31)
+
+
+def undefined_after_shift(name, bits, count):
+    """The flags a shift or rotate by a masked count leaves undefined (SDM vol. 2, SAL/SAR/SHL/SHR,
+    RCL/RCR/ROL/ROR, SHLD and SHRD)."""
+    if count == 0:
+        return 0
+    undefined = 0 if count == 1 else OF
+    if name[0] == "r":
+        return undefined
+    if name in ("shld", "shrd"):
+        return undefined | AF if count <= bits else ARITH
+    return undefined | AF | (CF if name != "sar" and count >= bits else 0)
+
+
+def flags_mask(form, code, seed, overrides):
     e = form.first
+    name = form.name.removeprefix("lock_")
     mask = ARITH | DF
-    mask &= ~UNDEFINED_FLAGS.get(form.name.rstrip("bwlq") if form.name not in UNDEFINED_FLAGS
-                                 else form.name, 0)
+    if name in SHIFTS:
+        rcx = overrides[RCX] if RCX in overrides else initial_registers(seed)[RCX]
+        mask &= ~undefined_after_shift(name, operand_bits(e), shift_count(e, code, rcx))
+    else:
+        mask &= ~UNDEFINED_FLAGS.get(name if name in UNDEFINED_FLAGS else name.rstrip("bwlq"), 0)
     if is_x87(e) and not C_DEFINED.match(form.name):
         mask |= C_UNDEFINED << FSW_IGNORE_SHIFT
     return mask
+
+
+BOUNDARIES = (0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF,
+              0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0x100000000, 0xFFFFFFFF00000000,
+              0x8000000000000001, 0x8080808080808080, 0x0101010101010101)
+
+
+def initial_registers(seed):
+    """The general registers a seed gives (docs/spec/hardware-corpus-format.md), but for rsp."""
+    rng = Rng(seed)
+
+    def integer():
+        pick = rng.below(16)
+        if pick < 3:
+            return (0, 1, -1)[pick]
+        if pick < 6:
+            return rng.next() & (0xFF, 0xFFFF, 0xFFFFFFFF)[pick - 3]
+        if pick < 8:
+            boundary = BOUNDARIES[rng.below(16)]
+            return boundary if pick == 6 else boundary + rng.below(3) - 1
+        return rng.below(512) - 256 if pick == 8 else rng.next()
+
+    return [integer() % 2**64 for _ in range(16)]
 
 
 def bytes_line(code):
@@ -356,9 +418,99 @@ def bytes_line(code):
 
 def sweep(space, mode, seed, repeats, select=lambda forms: forms):
     """`repeats` cases of each form of `space` that `select` keeps."""
-    rng = Rng(seed)
     disassemble = Disassembler(mode)
     forms = select(forms_of(survey(space, mode)))
+    cases = make_cases(forms, mode, Rng(seed), repeats, disassemble)
+    second = make_cases(second_pass_forms(forms, cases, mode, disassemble), mode,
+                        Rng(seed ^ SECOND_PASS), repeats, disassemble, careful=True)
+    for case in cases:
+        case.replaced = needs_second_pass(case, mode)
+    return cases + second
+
+
+# The first pass gives some forms no useful case. Its draws are one sequence, so it still makes those
+# cases, for the sake of the committed cases after them, and they keep their numbers in the names
+# until `unwanted` drops them; the second pass replaces them.
+SECOND_PASS = 0x2ED
+LOCK_ALONE = "lock"
+LOCK_BYTE = 0xF0
+# Legacy instructions that use the stack, but for the control flow and leave, which loads esp.
+STACK_1BYTE = {0x06, 0x07, 0x0E, 0x16, 0x17, 0x1E, 0x1F, *range(0x50, 0x62), 0x68, 0x6A, 0x9C, OP_ENTER}
+STACK_0F = {0xA0, 0xA1, 0xA8, 0xA9}
+SEGMENT_PUSHES = {(MAP_1BYTE, op) for op in (0x06, 0x0E, 0x16, 0x1E)} | {(MAP_0F, 0xA0), (MAP_0F, 0xA8)}
+SEGMENT_POPS = {(MAP_1BYTE, 0x07), (MAP_1BYTE, 0x17), (MAP_1BYTE, 0x1F), (MAP_0F, 0xA1), (MAP_0F, 0xA9)}
+
+
+def uses_stack(e, reg):
+    if e.space != "legacy":
+        return False
+    return (e.map == MAP_1BYTE and (e.op in STACK_1BYTE or (e.op, reg & 7) in ((0x8F, 0), (0xFF, 6))) or
+            e.map == MAP_0F and e.op in STACK_0F)
+
+
+def unnamed_immediate(e, reg):
+    """The immediate bytes of the instructions LLVM does not name: shl /6 and test /1, and vpalignr
+    with W1 among map 0F3A."""
+    if e.space != "legacy":
+        return int(e.map == MAP_0F3A)
+    if e.map != MAP_1BYTE:
+        return 0
+    if e.op in (0xC0, 0xC1) and reg & 7 == 6 or e.op == 0xF6 and reg & 7 == 1:
+        return 1
+    return min(operand_bits(e) // 8, 4) if e.op == 0xF7 and reg & 7 == 1 else 0
+
+
+def undefined_result(t, code, seed, overrides):
+    """shld and shrd by more than the width."""
+    if t.form.name.removeprefix("lock_") not in ("shld", "shrd"):
+        return False
+    rcx = overrides[RCX] if RCX in overrides else initial_registers(seed)[RCX]
+    return shift_count(t.form.first, code, rcx) > operand_bits(t.form.first)
+
+
+def needs_second_pass(case, mode):
+    """Whether the first pass gets a case wrong: LLVM takes `lock` for an instruction of its own, so
+    every locked instruction of an opcode is one form, without its immediate; an unnamed instruction
+    whose probe faulted has no immediate either; esp is random in 32-bit code; and the result of a
+    double shift by more than the width is undefined."""
+    e = case.form.first
+    return (case.form.name == LOCK_ALONE or case.lost_immediate or case.undefined_result or
+            mode == MODE_COMPAT32 and uses_stack(e, case.reg))
+
+
+def second_pass_forms(forms, cases, mode, disassemble):
+    """The forms of the cases that need a second pass, the locked ones by what is locked, and the x87
+    memory forms that share an opcode and a mnemonic with one that has a case."""
+    made, again = {}, set()
+    for case in cases:
+        made.setdefault(id(case.form), set()).add(case.reg & 7)
+        if needs_second_pass(case, mode):
+            again.add(id(case.form))
+    result = []
+    for form in forms:
+        e = form.first
+        if id(form) in again:
+            for reg in sorted(form.regs):
+                name = form.name
+                if name == LOCK_ALONE:
+                    text, _size = disassemble(encode_probe(form.encodings[reg], mode)[1:] + FILL)
+                    name = f"lock_{mnemonic_of(text)}"
+                split = next((s for s in result if (s.key, s.name) == (form.key, name)), None)
+                if split is None:
+                    split = Form(form.encodings[reg], name)
+                    split.zero_allowed, split.rms = form.zero_allowed, form.rms
+                    result.append(split)
+                split.regs.add(reg)
+        elif is_x87(e) and e.memory:
+            for reg in sorted(form.regs - made[id(form)]):
+                split = Form(form.encodings[reg], form.name)
+                split.regs, split.rms = {reg}, form.rms
+                result.append(split)
+    return result
+
+
+def make_cases(forms, mode, rng, repeats, disassemble, careful=False):
+    """The cases of one pass. `careful`: the second one, which knows what LLVM does not."""
     # (form, wanted count, cases made); random operands an instruction rejects are drawn again
     pending = [(form, repeats) for form in forms]
     made = {id(form): [] for form, _count in pending}
@@ -374,19 +526,27 @@ def sweep(space, mode, seed, repeats, select=lambda forms: forms):
             if stop == 1 and vector == INVALID_OPCODE:
                 continue
             text, size = disassemble(t.code + FILL)
-            if text is None:
+            if careful and t.code[0] == LOCK_BYTE:
+                text, size = disassemble(t.code[1:] + FILL)
+                text, size = f"lock {text}", size + 1
+            if careful and text is None:
+                size = len(t.code) + unnamed_immediate(t.form.first, t.reg)
+            elif text is None:
                 # a fault leaves rip at the instruction; LLVM knows all that take an immediate
                 size = rip - 1 if stop == 0 else len(t.code)
-            if t.form.first.text and mnemonic_of(text) != t.form.name:
+            if t.form.first.text and mnemonic_of(text) != t.form.name.removeprefix("lock_"):
                 continue
-            made[id(t.form)].append(finish(t, text, size, rng, mode, disassemble))
+            case = finish(t, text, size, rng, mode, disassemble, careful)
+            if careful and case.undefined_result:
+                continue
+            made[id(t.form)].append(case)
         pending = [(form, count) for form, count in pending if len(made[id(form)]) < count]
     for form, count in pending:
         print(f"  no operands found for {form.name} ({form.first.code.hex()})")
     return [case for form in forms for case in made[id(form)]]
 
 
-def finish(t, text, size, rng, mode, disassemble):
+def finish(t, text, size, rng, mode, disassemble, careful):
     """The Case for an instruction the host accepted: a random immediate, the setup its operands
     need and the starting state."""
     e, form = t.form.first, t.form
@@ -404,6 +564,8 @@ def finish(t, text, size, rng, mode, disassemble):
         if immediate > 0:
             code += (value % (1 << 8 * immediate)).to_bytes(immediate, "little")
     text, _size = disassemble(code)
+    if careful and code[0] == LOCK_BYTE:
+        text = f"lock {disassemble(code[1:])[0]}"
     lines = ([".code32"] if mode == MODE_COMPAT32 else []) + t.setup
     if is_x87(e):
         for _ in range(rng.below(4)):
@@ -415,6 +577,13 @@ def finish(t, text, size, rng, mode, disassemble):
     overrides = dict(t.overrides)
     overrides[OVERRIDE_MODE] = mode
     if mode == MODE_COMPAT32:
+        if careful and uses_stack(e, t.reg):
+            # Random bytes to pop, but null selectors, and room for enter's frame. A 32-bit push of a
+            # selector lands on zeros: Intel's processors write only 16 bits (SDM vol. 2, PUSH), AMD's
+            # all 32, zero-extended.
+            zeroed = (e.map, e.op) in SEGMENT_POPS | SEGMENT_PUSHES or e.op == OP_ENTER
+            overrides[RSP] = (STACK_FRAME if zeroed else WINDOW) + 4 * rng.below(0x100)
+            overrides.setdefault(RBP, STACK_FRAME)
         # An interrupt that arrives during the case returns with rsp[63:32] cleared.
         overrides[RSP] = overrides.get(RSP, rng.next()) & 0xFFFFFFFF
     overrides[OVERRIDE_RFLAGS] = rng.next() & ARITH
@@ -428,8 +597,11 @@ def finish(t, text, size, rng, mode, disassemble):
         element = ".quad" if e.op & 1 else ".long"
         count = 8 if e.op & 1 else 16
         lines += ["hlt", ".balign 64", "{L}mask:", f".rept {count}", f"{element} 0x3ff", ".endr"]
-    case = Case(form.name, "\n".join(lines), rng.next(), overrides, flags_mask(form))
-    case.form = form
+    seed = rng.next()
+    case = Case(form.name, "\n".join(lines), seed, overrides, flags_mask(form, code, seed, overrides))
+    case.form, case.reg = form, t.reg
+    case.lost_immediate = text is None and len(code) - len(t.code) != unnamed_immediate(e, t.reg)
+    case.undefined_result = undefined_result(t, code, seed, overrides)
     if text:
         # The bytes are in the case's blob.
         case.source = case.asm.replace(f"{bytes_line(code)} # ", "")
@@ -456,12 +628,13 @@ SPACES = {
 }
 
 
-def up_to_the_processor(case):
-    """Whether what the host did is not architectural, so that a sweep drops the case."""
+def unwanted(case):
+    """Whether a sweep drops the recorded case: the second pass replaced it, or what the host did is
+    not architectural."""
     # Intel enters MMX state before the #XM of an unmasked exception; the SDM has only the order
     # in which the checks are made.
     to_mmx = case.name.startswith(("cvtps2pi", "cvttps2pi", "cvtpd2pi", "cvttpd2pi"))
-    return page_fault(case) or to_mmx and stop_of(case) == (STOP_FAULT, SIMD_EXCEPTION)
+    return getattr(case, "replaced", False) or page_fault(case) or to_mmx and stop_of(case) == (STOP_FAULT, SIMD_EXCEPTION)
 
 
 def page_fault(case):

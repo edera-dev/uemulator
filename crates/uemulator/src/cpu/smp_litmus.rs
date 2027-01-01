@@ -192,6 +192,11 @@ const WIDE_STORE_ALIGNED: &[u8] = &[
     0x66, 0x48, 0x0f, 0x6e, 0xc1, 0x66, 0x0f, 0x6c, 0xc0, 0x66, 0x0f, 0x7f, 0x83, 0x80, 0x00, 0x00,
     0x00,
 ];
+// movq xmm0, rcx; punpcklqdq xmm0, xmm0; vmovdqa64 [rbx + 0x80], xmm0
+const WIDE_STORE_EVEX: &[u8] = &[
+    0x66, 0x48, 0x0f, 0x6e, 0xc1, 0x66, 0x0f, 0x6c, 0xc0, 0x62, 0xf1, 0xfd, 0x08, 0x7f, 0x83, 0x80,
+    0x00, 0x00, 0x00,
+];
 // vmovq xmm0, rcx; vpbroadcastq ymm0, xmm0; vmovdqa [rbx + 0x80], ymm0
 const WIDE_STORE_YMM: &[u8] = &[
     0xc4, 0xe1, 0xf9, 0x6e, 0xc1, 0xc4, 0xe2, 0x7d, 0x59, 0xc0, 0xc5, 0xfd, 0x7f, 0x83, 0x80, 0x00,
@@ -453,7 +458,7 @@ fn run(threads: &[Thread], jit: bool) -> ThreadRun {
         jit,
         |cpu| {
             cpu.cr4 |= sys::CR4_OSFXSR | sys::CR4_OSXSAVE;
-            cpu.xcr0 = xsave::XCR0_X87 | xsave::XCR0_SSE | xsave::XCR0_AVX;
+            cpu.xcr0 = xsave::XCR0_SUPPORTED;
             for index in 1..threads.len() {
                 place(cpu, CODES + index as u64 * CODE_BYTES, &code(index));
             }
@@ -1048,6 +1053,7 @@ fn aligned_sixteen_bytes_are_stored_and_loaded_at_once() {
     const STORES: Fragments = &[
         ("aligned", WIDE_STORE_ALIGNED),
         ("ymm", WIDE_STORE_YMM),
+        ("evex", WIDE_STORE_EVEX),
         ("cmpxchg16b", WIDE_STORE_EXCHANGED),
     ];
     const LOADS: Fragments = &[

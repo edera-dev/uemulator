@@ -217,8 +217,12 @@ impl Cpu {
             if i.addr32 {
                 address &= 0xffff_ffff;
             }
-            let linear = self.linear_address(i, address)?;
-            match self.read(linear, element_bytes as u8) {
+            // The elements are exempt from alignment checks.
+            let outcome = self.unchecked_alignment(|cpu| {
+                let linear = cpu.linear_address(i, address)?;
+                cpu.read(linear, element_bytes as u8)
+            });
+            match outcome {
                 Ok(value) => {
                     let element_mask = ((1u128 << (element_bytes * 8)) - 1) << shift;
                     dest[half] = (dest[half] & !element_mask) | ((value as u128) << shift);
@@ -755,32 +759,23 @@ impl Cpu {
                     source >> shift & 1 != 0
                 };
                 if matches!(opcode, 0x2c | 0x2d | 0x8c) {
-                    let mut halves = [0u128; 2];
-                    for k in 0..count {
-                        if active(k) {
-                            let value = self
-                                .read(address + (k * element_bytes) as u64, element_bytes as u8)?;
-                            halves[k * element_bytes / LANE_BYTES] |=
-                                (value as u128) << ((k * element_bytes % LANE_BYTES) * 8);
+                    let halves = self.unchecked_alignment(|cpu| {
+                        let mut halves = [0u128; 2];
+                        for k in 0..count {
+                            if active(k) {
+                                let at = address.wrapping_add((k * element_bytes) as u64);
+                                let value = cpu.read(at, element_bytes as u8)?;
+                                halves[k * element_bytes / LANE_BYTES] |=
+                                    (value as u128) << ((k * element_bytes % LANE_BYTES) * 8);
+                            }
                         }
-                    }
+                        Ok(halves)
+                    })?;
                     self.set_vector(reg, halves[0], halves[1], l);
                 } else {
-                    for k in 0..count {
-                        if active(k) {
-                            let source = if k * element_bytes < LANE_BYTES {
-                                self.xmm[reg]
-                            } else {
-                                self.ymm_hi[reg]
-                            };
-                            let value = (source >> ((k * element_bytes % LANE_BYTES) * 8)) as u64;
-                            self.write(
-                                address + (k * element_bytes) as u64,
-                                element_bytes as u8,
-                                value,
-                            )?;
-                        }
-                    }
+                    let selected = (0..count).fold(0, |all, k| all | (active(k) as u64) << k);
+                    let source = [self.xmm[reg], self.ymm_hi[reg], 0, 0];
+                    self.store_vector(address, &source, operand_bytes, element_bytes, selected)?;
                 }
             }
             // gathers (VSIB addressing)
@@ -793,7 +788,8 @@ impl Cpu {
                 self.exec_fma(i, next)?;
             }
             (OPCODE_MAP_0F38, 0x13, P66) | (OPCODE_MAP_0F3A, 0x1d, P66) => {
-                self.exec_f16c(i, next)?;
+                // Exempt from alignment checks even when it moves 8 bytes (class 11).
+                self.unchecked_alignment(|cpu| cpu.exec_f16c(i, next))?;
             }
             // AVX-VNNI: the VEX forms of vpdpbusd(s)/vpdpwssd(s), W0 only, the destination as
             // accumulator; the arithmetic is shared with the EVEX (AVX512_VNNI) forms

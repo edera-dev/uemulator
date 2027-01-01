@@ -755,11 +755,13 @@ const DOT_OUTPUT_MASK: u8 = 0xf;
 
 /// dpps/dppd: imm8 bits 7:4 pick which products take part, bits 3:0 which result lanes receive the
 /// sum (the others are zeroed). The sum is `(p0 + p1) + (p2 + p3)` with unselected products as
-/// +0.0, the order the SDM pseudocode gives.
+/// +0.0, the order the SDM pseudocode gives. The multiplications and each round of additions are
+/// separate stages in `fp.flags`: an unmasked exception in one keeps the next from running.
 fn dot_product(fp: &mut FpEnv, double: bool, dst: u128, src: u128, selector: u8) -> u128 {
     let format = if double { DOUBLE } else { SINGLE };
     let product_mask = selector >> DOT_PRODUCT_MASK_SHIFT;
-    let output_mask = selector & DOT_OUTPUT_MASK;
+    // dppd has two lanes, and ignores the other two bits.
+    let output_mask = selector & DOT_OUTPUT_MASK & ((1 << format.lanes()) - 1);
     let mut products = [format.zero(false); 4];
     for (lane, product) in products.iter_mut().enumerate().take(format.lanes()) {
         if (product_mask >> lane) & 1 != 0 {
@@ -772,16 +774,20 @@ fn dot_product(fp: &mut FpEnv, double: bool, dst: u128, src: u128, selector: u8)
             );
         }
     }
-    let mut add = |a: u64, b: u64| arithmetic(fp, format, Arithmetic::Add, a, b);
+    let multiplied = fp.flags;
+    fp.flags = 0;
+    let mut added = *fp;
+    let mut summed = *fp;
+    let add = |fp: &mut FpEnv, a: u64, b: u64| arithmetic(fp, format, Arithmetic::Add, a, b);
     // Hardware adds the products to shuffles of themselves, so every lane has the same sum but,
     // of several NaNs, keeps the one its own operand order puts first.
     let mut sum_for = |lane: usize| {
         if double {
-            return add(products[lane], products[lane ^ 1]);
+            return add(&mut added, products[lane], products[lane ^ 1]);
         }
-        let own = add(products[lane ^ 1], products[lane]);
-        let other = add(products[lane ^ 3], products[lane ^ 2]);
-        add(own, other)
+        let own = add(&mut added, products[lane ^ 1], products[lane]);
+        let other = add(&mut added, products[lane ^ 3], products[lane ^ 2]);
+        add(&mut summed, own, other)
     };
     let mut result = 0;
     for lane in 0..format.lanes() {
@@ -793,6 +799,8 @@ fn dot_product(fp: &mut FpEnv, double: bool, dst: u128, src: u128, selector: u8)
         // The exceptions are raised all the same.
         sum_for(0);
     }
+    fp.flags =
+        multiplied | added.flags << FLAG_STAGE_SHIFT | summed.flags << (2 * FLAG_STAGE_SHIFT);
     result
 }
 
@@ -894,15 +902,22 @@ impl Cpu {
             } else {
                 u64::MAX
             };
+        let source = self.linear_address(i, self.effective_address(i, next))?;
+        let mut data = [0u64; (BYTES / CHUNK as u64) as usize];
+        self.unchecked_alignment(|cpu| {
+            for (k, word) in data.iter_mut().enumerate() {
+                *word = cpu.read(source.wrapping_add(k as u64 * CHUNK as u64), CHUNK)?;
+            }
+            Ok(())
+        })?;
+        // Hardware reports what is wrong with the source before a misaligned destination.
         if !offset.is_multiple_of(BYTES) {
             return Err(Exception::general_protection(0));
         }
         let destination = self.segment_access(SEG_ES, offset, BYTES as u8, true)?;
-        let source = self.linear_address(i, self.effective_address(i, next))?;
-        let mut data = [0u64; (BYTES / CHUNK as u64) as usize];
-        for (k, word) in data.iter_mut().enumerate() {
-            *word = self.read(source + k as u64 * CHUNK as u64, CHUNK)?;
-        }
+        // ES is checked; the stores below are not part of the source operand, whose segment
+        // `pending_operand` still names.
+        self.pending_operand.set(None);
         // The SDM makes the 64-byte store a single write, and no host has a 64-byte atomic
         // store for ordinary memory (aarch64's ST64B is for device memory and optional, wasm32
         // stops at 8 bytes). With the other vCPUs stopped, they see none of it or all of it.
@@ -1309,14 +1324,15 @@ impl Cpu {
     }
 
     /// The MMX-register forms of SSSE3: `mm, mm/m64` (palignr also takes an imm8). The enable
-    /// rules are MMX's (CR0.EM #UD, CR0.TS #NM, CR4.OSFXSR irrelevant), the memory operand has no
-    /// alignment rule, and the result puts the x87 unit in MMX state, as every MMX instruction
-    /// does (`Cpu::mmx`).
+    /// rules are MMX's (CR0.EM #UD, CR0.TS #NM, a pending x87 exception #MF, CR4.OSFXSR
+    /// irrelevant), the memory operand has no alignment rule, and the result puts the x87 unit in
+    /// MMX state, as every MMX instruction does (`Cpu::mmx`).
     fn ssse3_mmx(&mut self, i: &Insn, next: u64, map: u16, opcode: u8) -> ExecResult<()> {
         if self.cr0 & CR0_EM != 0 {
             return Err(Exception::invalid_opcode());
         }
         self.fpu_check()?;
+        self.x87_pending_check()?;
         let source = if i.md == MODRM_MOD_REGISTER {
             self.mm_get(i.rm)
         } else {

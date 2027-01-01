@@ -27,8 +27,17 @@ OVERRIDE_RFLAGS = 16
 OVERRIDE_MXCSR = 17
 OVERRIDE_FCW = 18
 OVERRIDE_MODE = 19
+# Labels only the replay reads: a general register whose value is undefined, and which of its bits.
+OVERRIDE_UNDEFINED_REGISTER = 40
+OVERRIDE_UNDEFINED_BITS = 41
+# And the registers, a bit each, that another processor may leave differently.
+OVERRIDE_PROCESSOR_REGISTERS = 42
+OVERRIDE_CODE_ALIAS = 60
 MODE_USER64 = 1
 MODE_COMPAT32 = 2
+
+# In place of a code length: the code of the case before (runner.c).
+SAME_CODE = 0xFFFFFFFF
 
 GPR = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
@@ -165,24 +174,31 @@ def assemble(cases, extra_flags=()):
 def runner_path():
     os.makedirs(BUILD, exist_ok=True)
     binary = os.path.join(BUILD, "runner")
-    sources = [os.path.join(HERE, "runner.c"), os.path.join(HERE, "enter.S")]
+    sources = [os.path.join(HERE, "runner.c"), os.path.join(HERE, "enter.S"),
+               os.path.join(HERE, "segments.h")]
     if not os.path.exists(binary) or any(
             os.path.getmtime(s) > os.path.getmtime(binary) for s in sources):
         subprocess.run(["gcc", "-O2", "-mfsgsbase", "-fno-stack-protector", "-Wall", "-Wextra", "-fPIE", "-pie", "-mavx512f",
-                        "-o", binary, *sources], check=True)
+                        "-o", binary, *sources[:2]], check=True)
     return binary
 
 
-def run_on_host(cases, blobs):
-    """Runs every case on the host CPU and stores the hardware's final state in case.expected."""
+def run_on_host(cases, blobs, *arguments):
+    """Runs every case on the host CPU and stores the hardware's final state in case.expected.
+    `arguments` go to the runner."""
     jobs = bytearray()
+    before = None
     for case in cases:
-        code = blobs[case.blob] if case.blob is not None else case.code
-        jobs += struct.pack("<I", len(code)) + code
+        if case.blob is not None and case.blob == before:
+            jobs += struct.pack("<I", SAME_CODE)
+        else:
+            code = blobs[case.blob] if case.blob is not None else case.code
+            jobs += struct.pack("<I", len(code)) + code
+        before = case.blob
         jobs += struct.pack("<IQB", case.entry, case.seed, len(case.overrides))
         for reg, value in sorted(case.overrides.items()):
             jobs += struct.pack("<BQ", reg, value & (2**64 - 1))
-    result = subprocess.run([runner_path()], input=bytes(jobs), capture_output=True)
+    result = subprocess.run([runner_path(), *arguments], input=bytes(jobs), capture_output=True)
     if result.returncode != 0:
         sys.exit(f"runner failed ({result.returncode}): {result.stderr.decode()}")
     data = result.stdout
@@ -229,6 +245,9 @@ def corpus_bytes(cases, blobs):
 
 def write_corpus(category, cases, blobs, doc, grouped=False):
     """Writes data/<category>.bin and the module of tests over it."""
+    import provenance  # which imports this module
+
+    provenance.claim([f"{category}.bin"])
     os.makedirs(os.path.join(OUT, "data"), exist_ok=True)
     with open(os.path.join(OUT, "data", f"{category}.bin"), "wb") as f:
         f.write(corpus_bytes(cases, blobs))
@@ -281,9 +300,21 @@ def case_names(category):
     return names
 
 
+def merged(tests, least):
+    """`tests` with neighbours joined until each has at least `least` cases."""
+    groups = [[]]
+    for test in tests:
+        if sum(count for _, _, count in groups[-1]) >= least:
+            groups.append([])
+        groups[-1].append(test)
+    return [(group[0][0] if len(group) == 1 else f"{group[0][0]}_to_{group[-1][0]}", group[0][1],
+             sum(count for _, _, count in group)) for group in groups]
+
+
 def write_tests(category, names, doc, grouped=False):
     """Writes <category>.rs: one test per case, or with `grouped` per run of cases whose names
-    differ only in their number, ignored when known_failures.txt lists it."""
+    differ only in their number, ignored when known_failures.txt lists it. `grouped` above 1 puts
+    neighbouring runs together until a test has that many cases: a test is a process under nextest."""
     known = known_failures()
     lines = [
         f"//! {doc}",
@@ -306,6 +337,8 @@ def write_tests(category, names, doc, grouped=False):
             count = len(list(run))
             tests.append((base, first, count))
             first += count
+        if grouped > 1:
+            tests = merged(tests, grouped)
     for name, index, count in tests:
         lines.append("#[test]")
         reason = known.get(f"{category}::{name}")
@@ -324,12 +357,13 @@ def write_tests(category, names, doc, grouped=False):
 RUST_KEYWORDS = ("in", "loop")
 
 
-def unique_names(cases):
+def unique_names(cases, grouped=True):
+    """Numbers the cases of each name. `grouped`: the bare name will be a test's too."""
     seen = {}
     for case in cases:
         base = re.sub(r"[^a-z0-9_]", "_", case.name.lower())
         base = re.sub(r"_+", "_", base).strip("_")
-        if base in RUST_KEYWORDS:
+        if grouped and base in RUST_KEYWORDS:
             base += "_instruction"
         count = seen.get(base, 0)
         seen[base] = count + 1

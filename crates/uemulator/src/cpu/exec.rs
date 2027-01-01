@@ -405,19 +405,24 @@ impl Cpu {
         a
     }
 
-    /// Segment-relative offset `a` to a linear address: the base and limit of the segment the
-    /// instruction names (override prefix, else SS for `bp`/`esp`-based operands, else DS). In
-    /// 64-bit mode only FS and GS have a base; ES/CS/SS/DS overrides are ignored. The limit is
-    /// checked for the first byte only, so an access that starts inside the limit and ends past
-    /// it is not caught.
-    pub fn linear_address(&self, i: &Insn, a: u64) -> ExecResult<u64> {
-        let seg = if i.seg != NO_SEG {
+    /// The segment of the memory operand, as an index into `Cpu::seg`.
+    pub fn operand_segment(i: &Insn) -> usize {
+        if i.seg != NO_SEG {
             i.seg as usize
         } else if i.ss_default {
             SEG_SS
         } else {
             SEG_DS
-        };
+        }
+    }
+
+    /// Segment-relative offset `a` to a linear address: the base and limit of the segment the
+    /// instruction names (override prefix, else SS for `bp`/`esp`-based operands, else DS). In
+    /// 64-bit mode only FS and GS have a base; ES/CS/SS/DS overrides are ignored. The limit is
+    /// checked for the first byte only: the accesses check the rest (`check_operand_extent`,
+    /// `check_within_segment`).
+    pub fn linear_address(&self, i: &Insn, a: u64) -> ExecResult<u64> {
+        let seg = Self::operand_segment(i);
         if !self.is_long64() {
             self.pending_operand.set(Some((seg as u8, a)));
         }
@@ -538,6 +543,7 @@ impl Cpu {
     fn locked_load(&mut self, linear: u64, size: u8) -> ExecResult<u64> {
         self.check_operand_extent(size, true)?;
         if self.debug.watch_accesses {
+            self.check_alignment(linear, size as u64)?;
             self.watch_access(linear, size as u64, true);
         }
         if (linear & PAGE_OFFSET_MASK) + size as u64 > PAGE_SIZE {
@@ -1351,8 +1357,9 @@ impl Cpu {
                 }
                 // cmps: flags of [rsi] - [rdi]
                 0xa6 | 0xa7 => {
-                    let a = self.read(src, size)?;
+                    // In this order on hardware: with both absent, CR2 is rdi's.
                     let b = self.read(dst, size)?;
+                    let a = self.read(src, size)?;
                     self.set_lazy_flags(
                         LazyFlagsOp::Sub,
                         size,
@@ -1605,6 +1612,7 @@ impl Cpu {
     /// `0x1xx`.
     pub fn exec(&mut self, i: &Insn) -> ExecResult<()> {
         let result = self.exec_instruction(i);
+        self.checks_segment = false;
         self.forget_ac_translations();
         result
     }
@@ -1662,6 +1670,7 @@ impl Cpu {
             if self.exec_legacy(i, next)? {
                 return Ok(());
             }
+            self.checks_segment = true;
         }
         if i.vex {
             return self.exec_vex(i, next);
@@ -1725,7 +1734,7 @@ impl Cpu {
             // movsxd
             0x63 => {
                 let loc = self.modrm_location(i, next)?;
-                let v = self.load_operand(loc, 4, i)?;
+                let v = self.load_operand(loc, osz.min(4), i)?;
                 if osz == 8 {
                     self.gpr[i.reg as usize] = v as u32 as i32 as i64 as u64;
                 } else {
@@ -2021,8 +2030,13 @@ impl Cpu {
                     sp = sp.wrapping_sub(width);
                     self.write_stack(sp, size, frame_pointer)?;
                 }
-                self.gpr[GPR_RBP] = frame_pointer;
-                self.gpr[GPR_RSP] = sp.wrapping_sub(i.imm as u64);
+                // Nothing is stored there, but the new top of the stack must be writable (SDM
+                // vol. 2, ENTER: #PF).
+                let top = sp.wrapping_sub(i.imm as u64);
+                self.check_stack_store(top, size)?;
+                // With a 66 prefix only BP is written, like what `leave` pops.
+                self.write_gpr(GPR_RBP as u8, size, true, frame_pointer);
+                self.gpr[GPR_RSP] = top;
             }
             // leave: GPR_RSP is only committed after the load of GPR_RBP succeeded. With a 66
             // prefix it pops a word into BP and leaves the rest of RBP alone.
@@ -2196,6 +2210,10 @@ impl Cpu {
             // group 4/5: inc, dec, call, jmp, push
             0xfe | 0xff => {
                 let size = if op == 0xfe { 1 } else { osz };
+                // Before the operand's segment is checked: #UD, not #GP.
+                if i.reg & 7 > if op == 0xfe { GROUP5_DEC } else { GROUP5_PUSH } {
+                    return Err(self.unimplemented_opcode(i));
+                }
                 let loc = self.modrm_location(i, next)?;
                 match i.reg & 7 {
                     GROUP5_INC | GROUP5_DEC => {
@@ -2556,8 +2574,10 @@ impl Cpu {
                     return Err(Exception::invalid_opcode());
                 }
                 let loc = self.modrm_location(i, next)?;
-                let v = self.read_gpr(i.reg, osz, true);
-                self.store_operand(loc, osz, i, v)?;
+                // There is no 16-bit form: 16-bit code stores 32 bits too.
+                let size = osz.max(4);
+                let v = self.read_gpr(i.reg, size, true);
+                self.store_operand(loc, size, i, v)?;
             }
             // cmpxchg8b m64 / cmpxchg16b m128 (group 9 /1 without / with REX.W)
             0x1c7 => {
@@ -2577,10 +2597,11 @@ impl Cpu {
                 // xrstors /3, xsavec /4, xsaves /5
                 if i.md != 3 && matches!(i.reg & 7, 3..=5) && i.rep == 0 {
                     let a = self.linear_address(i, self.effective_address(i, next))?;
+                    let wide = i.opsize == 8;
                     match i.reg & 7 {
-                        3 => self.xrstors(a)?,
-                        4 => self.xsavec(a)?,
-                        _ => self.xsaves(a)?,
+                        3 => self.xrstors(a, wide)?,
+                        4 => self.xsavec(a, wide)?,
+                        _ => self.xsaves(a, wide)?,
                     }
                     self.rip = next;
                     return Ok(());
