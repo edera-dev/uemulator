@@ -98,6 +98,23 @@ fn a_devices_page_is_never_mapped() {
 }
 const HARNESS_END: u64 = crate::testkit::HARNESS_RAM_BYTES as u64;
 
+/// A guest that rewrites a leaf without invalidating it, to a page that is not RAM, gets no
+/// mapping out of the soft TLB's stale read-only entry; to another RAM page, it gets that page.
+#[test]
+fn a_leaf_rewritten_without_invalidation_does_not_map_a_page_outside_ram() {
+    let (mut h, tables) = guest(FULL);
+    assert!(h.cpu.host_mmu_map(VA, READ));
+    set_leaf(&mut h, &tables, VA, HARNESS_END | USED);
+    assert!(!h.cpu.host_mmu_map(VA, WRITE));
+    assert_eq!(mapping(&h.cpu, VA), None);
+
+    let (mut h, tables) = guest(FULL);
+    assert!(h.cpu.host_mmu_map(VA, READ));
+    set_leaf(&mut h, &tables, VA, NEW_PA | USED);
+    assert!(h.cpu.host_mmu_map(VA, WRITE));
+    assert_eq!(mapping(&h.cpu, VA), Some((NEW_PA, true)));
+}
+
 #[test]
 fn neighbours_come_along_with_the_rights_they_already_have() {
     let (mut h, mut tables) = guest(FULL);

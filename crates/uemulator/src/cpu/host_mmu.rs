@@ -162,7 +162,16 @@ impl Cpu {
             .into_iter()
             .map(|index| self.tlb[index])
             .find(|entry| entry.reads(page));
-        let Some(writable) = entry.map(|entry| entry.writes(page)) else {
+        // An entry that an older walk filled only speaks for the walk just made if it names the
+        // same RAM page: a guest that rewrote the entry without invalidating gets no mapping of
+        // the new physical page (maybe outside RAM, where the emulator's own memory sits).
+        let writable = entry
+            .filter(|entry| {
+                entry.addend.wrapping_add(page) == self.ram_base.wrapping_add(page_pa)
+                    && self.ram.contains(page_pa, PAGE_BYTES)
+            })
+            .map(|entry| entry.writes(page));
+        let Some(writable) = writable else {
             // Not even what an older translation of the page let through.
             self.host_mmu_forget_page(linear);
             return false;
