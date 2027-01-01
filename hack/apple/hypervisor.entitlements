@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Hypervisor.framework: the host MMU VM (docs/plans/53-host-mmu-vm.md). -->
+	<key>com.apple.security.hypervisor</key>
+	<true/>
+	<!-- MAP_JIT, should the binary be signed with the hardened runtime. -->
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+</dict>
+</plist>

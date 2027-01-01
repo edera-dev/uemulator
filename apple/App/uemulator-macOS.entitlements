@@ -7,6 +7,9 @@
 	<!-- MAP_JIT under the hardened runtime: the library's aarch64 and x86_64 JITs (sys.rs). -->
 	<key>com.apple.security.cs.allow-jit</key>
 	<true/>
+	<!-- Hypervisor.framework: the native engine's host MMU VM (docs/plans/53-host-mmu-vm.md). -->
+	<key>com.apple.security.hypervisor</key>
+	<true/>
 	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
 	<!-- A machine keeps its CD as a security-scoped bookmark (MachineStore.bookmark). -->

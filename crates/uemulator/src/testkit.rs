@@ -16,7 +16,8 @@ use crate::console::ConsoleHandle;
 use crate::cpu::Cpu;
 use crate::cpu::exception::Exception;
 use crate::dev::DevConfig;
-use crate::machine::{ClockMode, EmulatedMachine, ExitReason, JitMode, MachineConfig};
+use crate::machine::{ClockMode, EmulatedMachine, ExitReason, HostMmuMode, JitMode, MachineConfig};
+use crate::ram::GuestRam;
 
 pub(crate) const RAX: usize = 0;
 pub(crate) const RCX: usize = 1;
@@ -163,7 +164,7 @@ impl Harness {
     }
 
     pub fn with_devices(code: &[u8], devices: DevConfig) -> Self {
-        let mut ram = vec![0u8; HARNESS_RAM_BYTES];
+        let mut ram = harness_ram();
         let state: BootState =
             boot::load(&mut ram, &fake_bzimage(code), None, "").expect("fake kernel must load");
         let console = ConsoleHandle::default();
@@ -212,7 +213,7 @@ impl Harness {
     /// interpreted.
     pub fn enable_jit(&mut self) -> bool {
         self._jit_turn = Some(crate::jit::serialize_jit_tests());
-        self.cpu.jit = crate::jit::Jit::new(true).map(Box::new);
+        give_jit(&mut self.cpu);
         self.cpu.jit.is_some()
     }
 
@@ -424,6 +425,9 @@ pub(crate) struct MachineRun {
     pub exit: ExitReason,
     /// The persistent translation cache's counters, with `MachineConfig::jit_cache`.
     pub jit_cache: Option<crate::JitCacheStats>,
+    /// How often its vCPUs entered the host MMU's VM.
+    #[cfg(host_mmu)]
+    pub host_mmu_runs: u64,
 }
 
 impl MachineRun {
@@ -442,8 +446,14 @@ pub(crate) fn run_machine(
     limit: Duration,
     configure: impl FnOnce(MachineConfig) -> MachineConfig,
 ) -> MachineRun {
+    // `On` without the JIT is a line in the log, which is not what the tests of either are about.
+    let host_mmu = match jit {
+        JitMode::Off => HostMmuMode::Off,
+        _ => test_host_mmu_mode(),
+    };
     let config = configure(
         MachineConfig::new()
+            .host_mmu(host_mmu)
             // Tests are deterministic and never wait out a guest timer, and the device layout is
             // exactly what a test configures; one that wants the host clock or the entropy
             // device asks for it in `configure`.
@@ -482,6 +492,8 @@ pub(crate) fn run_machine(
         console_output,
         exit,
         jit_cache: machine.jit_cache().map(|cache| cache.stats()),
+        #[cfg(host_mmu)]
+        host_mmu_runs: machine.host_mmu_runs(),
     }
 }
 
@@ -512,12 +524,79 @@ impl SmpRun {
 /// `ExitReason::Stopped`).
 const SMP_WATCHDOG: Duration = Duration::from_secs(30);
 
+/// How many times fewer rounds the tests that repeat something thousands of times are to run:
+/// `UEMULATOR_TEST_FEWER_ROUNDS=N`, for a VM whose exits are emulated, where a round that takes
+/// one costs a thousand times what it does elsewhere.
+pub(crate) fn fewer_rounds() -> u64 {
+    std::env::var("UEMULATOR_TEST_FEWER_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1)
+}
+
+/// `SMP_WATCHDOG`, or much longer where each exit of a VM may itself be emulated
+/// (`hack/host-mmu/kvm-rig.sh`).
+fn smp_watchdog() -> Duration {
+    const NESTED_SLOWDOWN: u32 = 10;
+    match test_host_mmu_mode() {
+        HostMmuMode::On => SMP_WATCHDOG * NESTED_SLOWDOWN,
+        _ => SMP_WATCHDOG,
+    }
+}
+
 /// Runs `code` (as the bootstrap processor's 64-bit snippet, like `Harness`) on a machine with
 /// `cpus` vCPUs until it exits. `setup` may place more code and data in RAM first, typically a
 /// real-mode trampoline for the others. With `jit` the vCPUs run the host JIT where they can
 /// (64-bit code); a host without one runs the interpreter either way.
 pub(crate) fn run_smp(code: &[u8], cpus: usize, jit: bool, setup: impl FnOnce(&mut Cpu)) -> SmpRun {
     run_smp_with(code, cpus, jit, setup, |_| {})
+}
+
+/// Zeroed RAM for a small guest. It starts a host page, as a machine's does, so that the host MMU
+/// can map it.
+pub(crate) fn harness_ram() -> GuestRam {
+    GuestRam::zeroed(HARNESS_RAM_BYTES).expect("memory for a test guest")
+}
+
+/// The JIT for a vCPU that a test makes by itself, in the mode of `test_host_mmu_mode`.
+pub(crate) fn give_jit(cpu: &mut Cpu) {
+    cpu.jit = crate::jit::Jit::new(true).map(Box::new);
+    #[cfg(host_mmu)]
+    {
+        cpu.host_mmu_policy =
+            crate::jit::host_mmu::Policy::new(test_host_mmu_mode(), Default::default());
+    }
+}
+
+/// `UEMULATOR_TEST_HOST_MMU=on` runs what the tests run on the JIT in the VM wherever it can
+/// (`docs/plans/53-host-mmu-vm.md`), the whole differential corpus with it; so do `refuse` and
+/// `refuse-odd` (`refuses_host_mapping`). Without it the tests never touch the hypervisor.
+pub(crate) fn test_host_mmu_mode() -> HostMmuMode {
+    match std::env::var("UEMULATOR_TEST_HOST_MMU").as_deref() {
+        Ok("on" | "refuse" | "refuse-odd") => HostMmuMode::On,
+        _ => HostMmuMode::Off,
+    }
+}
+
+/// Whether the VM is not to get the page of `linear`, so that every access to it that runs
+/// directly faults and takes its slow path: with `UEMULATOR_TEST_HOST_MMU=refuse` no page, with
+/// `refuse-odd` every other one, for accesses that lie in two. The results must be the same.
+#[cfg(host_mmu)]
+pub(crate) fn refuses_host_mapping(linear: u64) -> bool {
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("UEMULATOR_TEST_HOST_MMU").ok());
+    match mode.as_deref() {
+        Some("refuse") => true,
+        Some("refuse-odd") => linear >> crate::cpu::PAGE_SHIFT & 1 == 1,
+        _ => false,
+    }
+}
+
+/// With `UEMULATOR_TEST_REQUIRE_HOST_MMU=1` a VM that cannot be had fails the test: else the tests
+/// that are there for the direct tier would pass on the soft one.
+pub(crate) fn missing_host_mmu(why: &str) {
+    let required = std::env::var("UEMULATOR_TEST_REQUIRE_HOST_MMU").as_deref() == Ok("1");
+    assert!(!required, "no host MMU: {why}");
 }
 
 /// `run_smp` with `run_threads_with`'s `prepare`.
@@ -528,7 +607,7 @@ pub(crate) fn run_smp_with(
     setup: impl FnOnce(&mut Cpu),
     prepare: impl FnOnce(&mut [Cpu]),
 ) -> SmpRun {
-    let mut ram = vec![0u8; HARNESS_RAM_BYTES];
+    let mut ram = harness_ram();
     let state: BootState =
         boot::load(&mut ram, &fake_bzimage(code), None, "").expect("fake kernel must load");
     let stop = Arc::new(AtomicBool::new(false));
@@ -546,7 +625,7 @@ pub(crate) fn run_smp_with(
     cpu.gpr[RSP] = STACK_TOP;
     let jit_turn = jit.then(crate::jit::serialize_jit_tests);
     if jit {
-        cpu.jit = crate::jit::Jit::new(true).map(Box::new);
+        give_jit(&mut cpu);
     }
     setup(&mut cpu);
     let mut cpus = crate::cpu::smp::secondary_cpus(cpu);
@@ -556,7 +635,7 @@ pub(crate) fn run_smp_with(
     let watchdog = {
         let finished = finished.clone();
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + SMP_WATCHDOG;
+            let deadline = std::time::Instant::now() + smp_watchdog();
             while std::time::Instant::now() < deadline {
                 if finished.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
@@ -623,7 +702,7 @@ pub(crate) fn run_threads_with(
     setup: impl FnOnce(&mut Cpu),
     prepare: impl FnOnce(&mut [Cpu]),
 ) -> ThreadRun {
-    let mut ram = vec![0u8; HARNESS_RAM_BYTES];
+    let mut ram = harness_ram();
     let state: BootState =
         boot::load(&mut ram, &fake_bzimage(code), None, "").expect("fake kernel must load");
     let stop = Arc::new(AtomicBool::new(false));
@@ -642,14 +721,14 @@ pub(crate) fn run_threads_with(
     cpu.wall_clock = Some(crate::cpu::WallClock::new(crate::cpu::std_host_clock()));
     let jit_turn = jit.then(crate::jit::serialize_jit_tests);
     if jit {
-        cpu.jit = crate::jit::Jit::new(true).map(Box::new);
+        give_jit(&mut cpu);
     }
     setup(&mut cpu);
     let finished = Arc::new(AtomicBool::new(false));
     let watchdog = {
         let finished = finished.clone();
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + SMP_WATCHDOG;
+            let deadline = std::time::Instant::now() + smp_watchdog();
             while std::time::Instant::now() < deadline {
                 if finished.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
@@ -697,7 +776,7 @@ mod tests {
         let image = fake_bzimage(&ADD_SNIPPET);
         let header = SetupHeader::parse(&image).unwrap();
         assert!(header.relocatable);
-        let mut ram = vec![0u8; HARNESS_RAM_BYTES];
+        let mut ram = harness_ram();
         let state = boot::load(&mut ram, &image, None, "console=ttyS0").unwrap();
         assert_eq!(state.rip, CODE_BASE);
         assert_eq!(

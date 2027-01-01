@@ -9,9 +9,12 @@ use std::time::{Duration, Instant};
 
 /// Generous: only a hung guest should ever hit it.
 const GENEROUS_LIMIT: Duration = Duration::from_secs(20);
-/// Short watchdog for guests that never exit on their own (the watchdog stops them).
-const WATCHDOG_LIMIT: Duration = Duration::from_millis(100);
 const MIB: usize = 1 << 20;
+
+/// Short watchdog for guests that never exit on their own (the watchdog stops them).
+fn watchdog_limit() -> Duration {
+    Duration::from_millis(100) * crate::testkit::fewer_rounds() as u32
+}
 
 const SERIAL_PORT_SETUP: [u8; 4] = [0x66, 0xba, 0xf8, 0x03]; // mov dx, 0x3f8
 /// mov al, 0xfe; out 0x64, al; hlt: the keyboard controller reset command.
@@ -54,7 +57,7 @@ fn run_guest(code: &[u8], jit: JitMode) -> crate::testkit::MachineRun {
 }
 
 fn run_spinning(code: &[u8], jit: JitMode) -> crate::testkit::MachineRun {
-    run_machine(fake_bzimage(code), jit, WATCHDOG_LIMIT, |config| config)
+    run_machine(fake_bzimage(code), jit, watchdog_limit(), |config| config)
 }
 
 fn new_machine(code: &[u8]) -> EmulatedMachine {
@@ -2641,7 +2644,7 @@ mod clock {
             let run = run_machine(
                 fake_bzimage(&PRINT_THEN_STI_HALT),
                 JitMode::Off,
-                WATCHDOG_LIMIT,
+                watchdog_limit(),
                 |config| config.clock(clock),
             );
             assert_eq!(run.exit, ExitReason::Stopped, "{clock:?}");
@@ -3238,7 +3241,7 @@ mod uefi_firmware {
                     .uefi_firmware(image(&STORE_AND_PRINT))
                     .key_value_store(store)
             },
-            WATCHDOG_LIMIT,
+            watchdog_limit(),
         );
         assert!(result.text().starts_with("UvUv"), "{:?}", result.text());
     }
@@ -3440,7 +3443,7 @@ mod cpus {
         let run = run_machine(
             fake_bzimage(&start_every_cpu(4, 2)),
             JitMode::Off,
-            WATCHDOG_LIMIT,
+            watchdog_limit(),
             |config| config.cpus(4).smt(false),
         );
         assert_eq!(run.text(), "", "{:?}", run.exit);
@@ -3458,7 +3461,7 @@ mod cpus {
         let run = run_machine(
             fake_bzimage(&PRINT_CET_SS),
             JitMode::Off,
-            WATCHDOG_LIMIT,
+            watchdog_limit(),
             |config| config,
         );
         assert_eq!(run.text(), "1", "{:?}", run.exit);
@@ -3520,7 +3523,7 @@ mod cpus {
         let run = run_machine(
             fake_bzimage(&start_the_second_cpu()),
             JitMode::Off,
-            WATCHDOG_LIMIT,
+            watchdog_limit(),
             |config| config,
         );
         assert_eq!(run.text(), "");
@@ -4091,4 +4094,31 @@ mod pci_passthrough {
             assert!(error.to_string().contains("passthrough"), "{error}");
         }
     }
+}
+
+/// `HostMmuMode::On` that cannot take effect says so before the machine starts; `Auto` does not.
+#[test]
+fn a_host_mmu_the_configuration_keeps_out_is_reported() {
+    let config = || {
+        MachineConfig::new()
+            .kernel(fake_bzimage(&SPIN))
+            .host_mmu(HostMmuMode::On)
+    };
+    let reason = |config: MachineConfig| {
+        let machine = EmulatedMachine::new(config).unwrap();
+        machine.host_mmu_unavailable().unwrap_or_default()
+    };
+    if !cfg!(host_mmu) {
+        assert!(reason(config()).contains("this build"));
+        return;
+    }
+    assert!(reason(config().jit(JitMode::Off)).contains("JIT is off"));
+    assert!(reason(config().verify_jit(true)).contains("verified"));
+    assert!(reason(config().gdb_stub(true)).contains("debugger"));
+    let take_turns = "take turns";
+    assert!(reason(config().cpus(2).smp(SmpMode::Timeshare)).contains(take_turns));
+    assert!(reason(config().cpus(2).clock(ClockMode::Virtual)).contains(take_turns));
+    assert!(!reason(config().cpus(2)).contains(take_turns));
+    let auto = config().jit(JitMode::Off).host_mmu(HostMmuMode::Auto);
+    assert_eq!(reason(auto), "");
 }

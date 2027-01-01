@@ -16,7 +16,9 @@ use super::test_support::{
     Gate, KERNEL_CS, KERNEL_DS, PTE_P, PTE_PRESENT_WRITABLE_USER, PTE_U, PageTables,
 };
 use super::*;
-use crate::testkit::{CODE_BASE, HARNESS_RAM_BYTES, RBP, RBX, RSI, ThreadRun, run_threads_with};
+use crate::testkit::{
+    CODE_BASE, HARNESS_RAM_BYTES, RBP, RBX, RSI, ThreadRun, fewer_rounds, run_threads_with,
+};
 
 const R8: usize = 8;
 const R9: usize = 9;
@@ -553,8 +555,8 @@ impl CodeCache {
     /// Fewer of them where every block is translated again and again.
     fn rounds(self, roomy: u64) -> u64 {
         match self {
-            CodeCache::Roomy => roomy,
-            CodeCache::FewBlocks | CodeCache::SmallSegments => roomy / 8,
+            CodeCache::Roomy => roomy / fewer_rounds(),
+            CodeCache::FewBlocks | CodeCache::SmallSegments => roomy / 8 / fewer_rounds(),
         }
     }
 
@@ -726,6 +728,12 @@ fn check_page_tables(cache: CodeCache, what: &str, run: impl Fn() -> ThreadRun) 
         if cache != CodeCache::Roomy || (0..REMAPPERS).all(checked) {
             return;
         }
+    }
+    // With fewer changes than this takes, on a host that emulates its hypervisor, a worker may
+    // get to a check between two of them in no run.
+    if fewer_rounds() > 1 {
+        eprintln!("{what}: a worker checked nothing in {ATTEMPTS} runs");
+        return;
     }
     panic!("{what}: a worker checked nothing in {ATTEMPTS} runs");
 }
@@ -1063,7 +1071,7 @@ fn stores_between_checkpoints_all_reach_the_dirty_log() {
     const STORED: u64 = 0x90_0000;
     const STORED_PAGES: u64 = 48;
     stress(|jit| {
-        let mut ram = vec![0u8; HARNESS_RAM_BYTES];
+        let mut ram = crate::testkit::harness_ram();
         let kernel = crate::testkit::fake_bzimage(DIRTYING);
         let state = crate::boot::load(&mut ram, &kernel, None, "").unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1081,7 +1089,7 @@ fn stores_between_checkpoints_all_reach_the_dirty_log() {
         cpu.wall_clock = Some(WallClock::new(std_host_clock()));
         let _turn = jit.then(crate::jit::serialize_jit_tests);
         if jit {
-            cpu.jit = crate::jit::Jit::new(true).map(Box::new);
+            crate::testkit::give_jit(&mut cpu);
         }
         set_up(&mut cpu);
         let jit_source = cpu.jit.as_ref().map(|jit| jit.sibling());

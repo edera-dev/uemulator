@@ -22,8 +22,8 @@ const RSP: u8 = 4;
 const STACK_SLOT: i64 = 8;
 const GENERAL_REGISTER_BYTES: u8 = 8;
 /// `Insn::rep` of an F3 and of an F2 prefix.
-const REPE: u8 = 1;
-const REPNE: u8 = 2;
+pub(super) const REPE: u8 = 1;
+pub(super) const REPNE: u8 = 2;
 
 /// The most bytes one probe is made for. A range that straddles two pages misses and its accesses
 /// probe one by one out of line, which costs more than never having merged them: that happens to
@@ -103,15 +103,15 @@ impl GuestAddress {
 
 /// The access an instruction makes to its memory operand.
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct OperandAccess {
-    size: u8,
+pub(super) struct OperandAccess {
+    pub size: u8,
     loads: bool,
-    stores: bool,
+    pub stores: bool,
 }
 
 /// What the lowerings that go through `Gen::load_operand` and `Gen::store_operand` access. A form
 /// missing here only ends up with a probe of its own.
-fn operand_access(insn: &Insn) -> Option<OperandAccess> {
+pub(super) fn operand_access(insn: &Insn) -> Option<OperandAccess> {
     if !insn.has_modrm || insn.md == MODRM_MOD_REGISTER || insn.lock || insn.evex {
         return None;
     }
@@ -216,7 +216,7 @@ fn is_vector_only(insn: &Insn) -> bool {
 }
 
 /// The guest general registers `insn` writes, as a mask, or `None` for one not listed.
-fn written_registers(insn: &Insn) -> Option<u16> {
+pub(super) fn written_registers(insn: &Insn) -> Option<u16> {
     if is_vector_only(insn) {
         return Some(0);
     }

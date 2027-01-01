@@ -1637,6 +1637,23 @@ mod tests {
     }
 
     #[test]
+    fn a_boot_overrides_the_saved_host_mmu_mode_for_that_run_only() {
+        use crate::args::HostMmuArg;
+        let home = TempDir::new("machines-host-mmu");
+        create_machine(home.path(), &["--host-mmu", "off"]);
+        let machine = load(home.path(), "m").unwrap();
+        assert_eq!(machine.settings.host_mmu, Some(HostMmuArg::Off));
+        let (hardware, linux, remove) = boot_args(&["--host-mmu", "on"]);
+        let run = boot_settings(&machine, &hardware, &linux, &remove).unwrap();
+        assert_eq!(run.host_mmu, Some(HostMmuArg::On));
+        let saved = || load(home.path(), "m").unwrap().settings.host_mmu;
+        assert_eq!(saved(), Some(HostMmuArg::Off));
+        let (hardware, linux, remove) = edit_args(&["--host-mmu", "auto"]);
+        edit(home.path(), "m", &hardware, &linux, &remove, None, None).unwrap();
+        assert_eq!(saved(), Some(HostMmuArg::Auto));
+    }
+
+    #[test]
     fn edit_of_a_missing_machine_says_how_to_create_it() {
         let home = TempDir::new("machines-edit-missing");
         let (hardware, linux, remove) = edit_args(&[]);

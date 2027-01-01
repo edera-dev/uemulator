@@ -8,8 +8,10 @@ name = "uemulator"
 path = "src/main.rs"
 
 [features]
-default = ["jit"]
+default = ["jit", "host-mmu"]
 jit = ["uemulator/jit"]
+# The JIT's code in a VM (`--host-mmu`); without it the option is accepted and does nothing.
+host-mmu = ["jit", "uemulator/host-mmu"]
 jit-stats = ["uemulator/jit-stats"]
 jit-profile = ["uemulator/jit-profile"]
 

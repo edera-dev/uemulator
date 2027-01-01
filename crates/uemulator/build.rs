@@ -5,11 +5,15 @@
 //! Also defines `cfg(jit_stats)`: the `jit-stats` feature on a host with a JIT backend, which
 //! compiles the block transition counters into generated code (`src/jit/transitions.rs`), and
 //! `cfg(jit_profile)`, the `jit-profile` feature likewise (`src/jit/profile.rs`).
+//!
+//! And `cfg(host_mmu)`: the `host-mmu` feature on a host with a hypervisor interface the library
+//! has a backend for (`src/jit/host_mmu/`).
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(freestanding)");
     println!("cargo:rustc-check-cfg=cfg(jit_stats)");
     println!("cargo:rustc-check-cfg=cfg(jit_profile)");
+    println!("cargo:rustc-check-cfg=cfg(host_mmu)");
     build_id();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -22,6 +26,11 @@ fn main() {
     }
     if has_backend && os != "uefi" && std::env::var_os("CARGO_FEATURE_JIT_PROFILE").is_some() {
         println!("cargo:rustc-cfg=jit_profile");
+    }
+    let has_hypervisor = matches!(os.as_str(), "linux" | "macos" | "windows")
+        && matches!(arch.as_str(), "aarch64" | "x86_64");
+    if has_hypervisor && std::env::var_os("CARGO_FEATURE_HOST_MMU").is_some() {
+        println!("cargo:rustc-cfg=host_mmu");
     }
 }
 

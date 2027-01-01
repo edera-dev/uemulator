@@ -520,9 +520,13 @@ impl Gen<'_> {
         // The later rounds come with the same record pending, or with whatever their own branch
         // stored.
         self.stored_flags = None;
+        // `JoinState::fits` does not compare these, so a round must not count on any from the one
+        // before: the loop moves the registers they are about, by a constant or not. A proof
+        // kept here lets a direct block access whatever address its register has come to, bit 63
+        // set or not, which gives a guest's user code the library's memory to read and write.
+        state.translations = Default::default();
+        state.proofs = Default::default();
         self.take_checked_state(&state);
-        // `JoinState::fits` does not compare them, so a round must not count on any.
-        self.translations = Default::default();
         self.later_rounds = Some((start, state));
         // The statistics count guest instructions, not copies.
         let counted = (self.inlined, self.flag_records_skipped);

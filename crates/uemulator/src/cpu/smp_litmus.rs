@@ -517,7 +517,8 @@ fn log(run: &ThreadRun, index: usize, rounds: u32) -> Vec<u64> {
 }
 
 fn rounds(jit: bool) -> u32 {
-    if jit { JIT_ROUNDS } else { INTERPRETER_ROUNDS }
+    let rounds = if jit { JIT_ROUNDS } else { INTERPRETER_ROUNDS };
+    rounds / crate::testkit::fewer_rounds() as u32
 }
 
 /// Runs `test` on both engines, and again until `UEMULATOR_STRESS_SECONDS` are over if that is

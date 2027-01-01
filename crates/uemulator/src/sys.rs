@@ -3,6 +3,34 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+// Built for the tests of every unix host, so that something runs it: nobody but macOS uses it.
+#[cfg(all(host_mmu, any(target_os = "macos", all(test, unix))))]
+pub(crate) mod code_copy;
+
+/// `code_copy::CodeCopy` where no VM needs one: writes go to the buffer alone.
+#[cfg(not(all(host_mmu, any(target_os = "macos", all(test, unix)))))]
+mod code_copy {
+    pub(super) struct CodeCopy {
+        original: *mut u8,
+    }
+
+    impl CodeCopy {
+        pub fn new(original: *mut u8, _length: usize) -> CodeCopy {
+            CodeCopy { original }
+        }
+
+        #[inline]
+        pub fn write(&self, _offset: usize, _length: usize, write: impl Fn(*mut u8)) {
+            write(self.original);
+        }
+
+        pub fn flush(&self, _offset: usize, _length: usize) {}
+
+        pub fn flush_words(&self, _words: &[*const u32]) {}
+    }
+}
+use code_copy::CodeCopy;
+
 /// One RWX mapping that generated code is written into and executed from. Writes go through
 /// `write`/`write_bytes`, which also toggle write protection and flush the instruction cache;
 /// callers use `base()` only to compute addresses.
@@ -18,6 +46,11 @@ pub(crate) struct ExecMem {
     /// ever sees this set; a write made without the lock while another thread had a scope open
     /// would skip lifting the protection for its own thread and fault.
     writable: core::sync::atomic::AtomicBool,
+    /// Every write goes through this.
+    #[cfg(all(host_mmu, any(target_os = "macos", all(test, unix))))]
+    copy: std::sync::Arc<CodeCopy>,
+    #[cfg(not(all(host_mmu, any(target_os = "macos", all(test, unix)))))]
+    copy: CodeCopy,
 }
 
 /// Write protection lifted for the calling thread until dropped (`ExecMem::writable`).
@@ -64,6 +97,7 @@ impl WordPatches<'_> {
     fn flush(&mut self) {
         // SAFETY: `store_word` checked that the words are in the mapping.
         unsafe { flush_words(&self.patched[..self.count]) };
+        self.memory.copy.flush_words(&self.patched[..self.count]);
         self.count = 0;
     }
 }
@@ -74,6 +108,17 @@ impl Drop for WordPatches<'_> {
             self.flush();
         }
     }
+}
+
+/// Makes code written to `start..start + length` outside an `ExecMem` ready to run
+/// (`jit/host_mmu/`).
+///
+/// # Safety
+/// The bytes are mapped.
+#[cfg(host_mmu)]
+#[allow(dead_code)]
+pub(crate) unsafe fn flush_code(start: *mut u8, length: usize) {
+    unsafe { imp::flush(start, length) };
 }
 
 /// `imp::flush` for single words anywhere, with one set of barriers. An aligned word is in one
@@ -115,11 +160,13 @@ impl ExecMem {
         if memory.size() < len || memory.base().is_null() {
             return None;
         }
+        let base = memory.base();
         Some(ExecMem {
-            ptr: memory.base(),
+            ptr: base,
             len,
             supplied: Some(memory),
             writable: core::sync::atomic::AtomicBool::new(false),
+            copy: CodeCopy::new(base, len),
         })
     }
 
@@ -185,12 +232,12 @@ impl ExecMem {
             "word write at offset {offset:#x} is misaligned or outside the {}-byte mapping",
             self.len
         );
-        unsafe {
-            let target = self.ptr.add(offset) as *mut u32;
-            core::sync::atomic::AtomicU32::from_ptr(target)
-                .store(word, core::sync::atomic::Ordering::Release);
-            target
-        }
+        self.copy
+            .write(offset, core::mem::size_of::<u32>(), |base| unsafe {
+                core::sync::atomic::AtomicU32::from_ptr(base.add(offset) as *mut u32)
+                    .store(word, core::sync::atomic::Ordering::Release);
+            });
+        unsafe { self.ptr.add(offset) as *const u32 }
     }
 
     /// Replaces one aligned 64-bit word inside generated code (a cross-page link's expected host
@@ -208,12 +255,17 @@ impl ExecMem {
             self.len
         );
         unsafe {
-            let target = self.ptr.add(offset) as *mut u64;
             let _writable = self.writable();
-            core::sync::atomic::AtomicU64::from_ptr(target)
-                .store(value, core::sync::atomic::Ordering::Release);
+            self.copy
+                .write(offset, core::mem::size_of::<u64>(), |base| {
+                    core::sync::atomic::AtomicU64::from_ptr(base.add(offset) as *mut u64)
+                        .store(value, core::sync::atomic::Ordering::Release);
+                });
             #[cfg(not(target_arch = "aarch64"))]
-            imp::flush(target as *mut u8, core::mem::size_of::<u64>());
+            {
+                imp::flush(self.ptr.add(offset), core::mem::size_of::<u64>());
+                self.copy.flush(offset, core::mem::size_of::<u64>());
+            }
         }
     }
 
@@ -231,9 +283,12 @@ impl ExecMem {
         );
         unsafe {
             let writable = self.writable();
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), bytes.len());
+            self.copy.write(offset, bytes.len(), |base| {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(offset), bytes.len());
+            });
             drop(writable);
             imp::flush(self.ptr.add(offset), bytes.len());
+            self.copy.flush(offset, bytes.len());
         }
     }
 }
@@ -249,9 +304,69 @@ pub(crate) fn instruction_barrier() {
     }
 }
 
+/// Cache maintenance for new code, by instructions that Linux lets a program use.
+#[cfg(all(
+    target_arch = "aarch64",
+    any(freestanding, all(unix, not(target_vendor = "apple")))
+))]
+mod cache_maintenance {
+    /// `CTR_EL0` fields (Arm ARM D23.2.34): the smallest data and instruction cache lines as log2
+    /// of 4-byte words, and IDC/DIC, which say the clean to the point of unification or the
+    /// instruction cache invalidation is not needed for instruction-to-data coherence.
+    const CTR_IMINLINE_MASK: u64 = 0xf;
+    const CTR_DMINLINE_SHIFT: u32 = 16;
+    const CTR_DMINLINE_MASK: u64 = 0xf;
+    const CTR_IDC: u64 = 1 << 28;
+    const CTR_DIC: u64 = 1 << 29;
+    const CTR_LINE_UNIT_BYTES: usize = 4;
+
+    /// What `__clear_cache` does, which a freestanding build has no libgcc for, nor a static musl
+    /// one linked by Rust's own linker: clean the data cache to the point of unification, then
+    /// invalidate the instruction cache, by line over `start..start + len` (Arm ARM B2.4.4,
+    /// "Concurrent modification and execution of instructions"). The trailing `isb` only covers
+    /// this core; others take `instruction_barrier` before running code they did not write.
+    pub unsafe fn flush(start: *mut u8, len: usize) {
+        let ctr: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+        }
+        let start = start as usize;
+        let end = start + len;
+        if ctr & CTR_IDC == 0 {
+            let line = CTR_LINE_UNIT_BYTES << ((ctr >> CTR_DMINLINE_SHIFT) & CTR_DMINLINE_MASK);
+            let mut address = start & !(line - 1);
+            while address < end {
+                unsafe {
+                    core::arch::asm!("dc cvau, {}", in(reg) address, options(nostack, preserves_flags));
+                }
+                address += line;
+            }
+        }
+        unsafe {
+            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+        }
+        if ctr & CTR_DIC == 0 {
+            let line = CTR_LINE_UNIT_BYTES << (ctr & CTR_IMINLINE_MASK);
+            let mut address = start & !(line - 1);
+            while address < end {
+                unsafe {
+                    core::arch::asm!("ic ivau, {}", in(reg) address, options(nostack, preserves_flags));
+                }
+                address += line;
+            }
+            unsafe {
+                core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+            }
+        }
+        unsafe {
+            core::arch::asm!("isb", options(nostack, preserves_flags));
+        }
+    }
+}
+
 #[cfg(unix)]
 mod imp {
-    use super::ExecMem;
+    use super::{CodeCopy, ExecMem};
     use std::ffi::c_void;
 
     // On every Apple OS, not just macOS: the iOS device SDK's libSystem has no `__clear_cache`
@@ -259,10 +374,6 @@ mod imp {
     #[cfg(target_vendor = "apple")]
     unsafe extern "C" {
         fn sys_icache_invalidate(start: *mut c_void, len: usize);
-    }
-    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
-    unsafe extern "C" {
-        fn __clear_cache(start: *mut c_void, end: *mut c_void);
     }
 
     /// Apple Silicon only allows RWX anonymous memory mapped `MAP_JIT`; hardened-runtime
@@ -293,6 +404,7 @@ mod imp {
                     len,
                     supplied: None,
                     writable: core::sync::atomic::AtomicBool::new(false),
+                    copy: CodeCopy::new(ptr, len),
                 });
             }
             let mapping = unsafe {
@@ -313,6 +425,7 @@ mod imp {
                 len,
                 supplied: None,
                 writable: core::sync::atomic::AtomicBool::new(false),
+                copy: CodeCopy::new(mapping as *mut u8, len),
             })
         }
     }
@@ -385,7 +498,7 @@ mod imp {
         }
         #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
         unsafe {
-            __clear_cache(start as *mut c_void, start.add(len) as *mut c_void);
+            super::cache_maintenance::flush(start, len);
         }
         let _ = (start, len);
     }
@@ -406,65 +519,8 @@ mod imp {
 
     pub unsafe fn set_write_protect(_protect: bool) {}
 
-    /// `CTR_EL0` fields (Arm ARM D23.2.34): the smallest data and instruction cache lines as log2
-    /// of 4-byte words, and IDC/DIC, which say the clean to the point of unification or the
-    /// instruction cache invalidation is not needed for instruction-to-data coherence.
     #[cfg(target_arch = "aarch64")]
-    const CTR_IMINLINE_MASK: u64 = 0xf;
-    #[cfg(target_arch = "aarch64")]
-    const CTR_DMINLINE_SHIFT: u32 = 16;
-    #[cfg(target_arch = "aarch64")]
-    const CTR_DMINLINE_MASK: u64 = 0xf;
-    #[cfg(target_arch = "aarch64")]
-    const CTR_IDC: u64 = 1 << 28;
-    #[cfg(target_arch = "aarch64")]
-    const CTR_DIC: u64 = 1 << 29;
-    #[cfg(target_arch = "aarch64")]
-    const CTR_LINE_UNIT_BYTES: usize = 4;
-
-    /// What `__clear_cache` does on Linux, which a freestanding build has no libc for: clean the
-    /// data cache to the point of unification, then invalidate the instruction cache, by line
-    /// over `start..start + len` (Arm ARM B2.4.4, "Concurrent modification and execution of
-    /// instructions"). The trailing `isb` only covers this core; others take
-    /// `instruction_barrier` before running code they did not write.
-    #[cfg(target_arch = "aarch64")]
-    pub unsafe fn flush(start: *mut u8, len: usize) {
-        let ctr: u64;
-        unsafe {
-            core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
-        }
-        let start = start as usize;
-        let end = start + len;
-        if ctr & CTR_IDC == 0 {
-            let line = CTR_LINE_UNIT_BYTES << ((ctr >> CTR_DMINLINE_SHIFT) & CTR_DMINLINE_MASK);
-            let mut address = start & !(line - 1);
-            while address < end {
-                unsafe {
-                    core::arch::asm!("dc cvau, {}", in(reg) address, options(nostack, preserves_flags));
-                }
-                address += line;
-            }
-        }
-        unsafe {
-            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
-        }
-        if ctr & CTR_DIC == 0 {
-            let line = CTR_LINE_UNIT_BYTES << (ctr & CTR_IMINLINE_MASK);
-            let mut address = start & !(line - 1);
-            while address < end {
-                unsafe {
-                    core::arch::asm!("ic ivau, {}", in(reg) address, options(nostack, preserves_flags));
-                }
-                address += line;
-            }
-            unsafe {
-                core::arch::asm!("dsb ish", options(nostack, preserves_flags));
-            }
-        }
-        unsafe {
-            core::arch::asm!("isb", options(nostack, preserves_flags));
-        }
-    }
+    pub use super::cache_maintenance::flush;
 
     /// x86 instruction fetch is coherent with stores.
     #[cfg(not(target_arch = "aarch64"))]
@@ -473,7 +529,7 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use super::ExecMem;
+    use super::{CodeCopy, ExecMem};
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
@@ -498,6 +554,7 @@ mod imp {
                 len,
                 supplied: None,
                 writable: core::sync::atomic::AtomicBool::new(false),
+                copy: CodeCopy::new(mapping as *mut u8, len),
             })
         }
     }
@@ -599,6 +656,53 @@ mod tests {
 
     fn contents(mem: &ExecMem, offset: usize, len: usize) -> Vec<u8> {
         unsafe { core::slice::from_raw_parts((mem.ptr as *const u8).add(offset), len).to_vec() }
+    }
+
+    /// What a VM would run of `mem`, once it asked for it.
+    #[cfg(all(host_mmu, unix))]
+    fn copied(mem: &ExecMem) -> Vec<u8> {
+        let copy = code_copy::find(mem.base(), mem.len as u64).expect("the buffer is registered");
+        let start = copy.address_of(mem.base()).unwrap();
+        assert_ne!(start, mem.base());
+        unsafe { core::slice::from_raw_parts(start as *const u8, mem.len).to_vec() }
+    }
+
+    #[cfg(all(host_mmu, unix))]
+    #[test]
+    fn the_copy_has_every_write_made_before_and_after_it_started() {
+        let mem = ExecMem::new(3 * MAPPING_BYTES).unwrap();
+        mem.write_bytes(MAPPING_BYTES - 2, &[1, 2, 3, 4]);
+        mem.write_word(2 * MAPPING_BYTES + 8, 0x1234_5678);
+        let before = copied(&mem);
+        assert_eq!(before, contents(&mem, 0, mem.len));
+        assert_eq!(before[MAPPING_BYTES - 2..][..4], [1, 2, 3, 4]);
+        mem.write_bytes(5, &[9; 40]);
+        mem.write_u64(MAPPING_BYTES, 0x1122_3344_5566_7788);
+        let mut patches = mem.patches();
+        for index in 0..2 * PATCHES_PER_FLUSH {
+            patches.write(2 * MAPPING_BYTES + 4 * index, index as u32 + 1);
+        }
+        drop(patches);
+        mem.write_bytes(mem.len, &[]);
+        let after = copied(&mem);
+        assert_eq!(after, contents(&mem, 0, mem.len));
+        assert_eq!(after[2 * MAPPING_BYTES + 4 * PATCHES_PER_FLUSH], 21);
+    }
+
+    #[cfg(all(host_mmu, unix))]
+    #[test]
+    fn a_copy_is_found_by_any_address_of_its_buffer_while_that_lives() {
+        let mem = mapping();
+        let other = mapping();
+        let copy = code_copy::find(mem.base() + 4096, 4096).unwrap();
+        let start = copy.address_of(mem.base()).unwrap();
+        assert_eq!(copy.address_of(mem.base() + 4096), Some(start + 4096));
+        assert!(code_copy::find(mem.base() + 4096, MAPPING_BYTES as u64).is_none());
+        assert!(code_copy::find(u64::MAX, 2).is_none());
+        assert!(!std::sync::Arc::ptr_eq(
+            &copy,
+            &code_copy::find(other.base(), 1).unwrap()
+        ));
     }
 
     #[cfg(target_os = "linux")]

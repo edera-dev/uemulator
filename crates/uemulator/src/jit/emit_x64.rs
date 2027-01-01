@@ -29,7 +29,7 @@
 use crate::prelude::*;
 use core::mem::{offset_of, size_of};
 
-use super::arch::LINK_WORD_OFFSET;
+use super::arch::{HOST_BIAS, LINK_WORD_OFFSET};
 use super::blocks::{self, RegionPlan, emptied};
 use super::helpers::*;
 use super::lower::{
@@ -69,6 +69,8 @@ use crate::cpu::{
     TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
+#[cfg(all(test, host_mmu))]
+pub(crate) mod direct_check;
 mod host_float;
 mod lane_operations;
 mod lanes;
@@ -1000,6 +1002,67 @@ impl Translation {
     }
 }
 
+/// A guest address a direct block has seen with bit 63 clear, so that an access near it needs no
+/// check: anything `PROOF_REACH` away either way is still the guest's, unmapped
+/// (`host_mmu::BIAS_GUARD`) or not canonical. **This is all that keeps the guest out of the
+/// library's memory.** Fault recovery may go on in the block with a proof held, for the check was
+/// passed; the way out of a failed check may not (`AddressCheck::shared`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct AddressProof {
+    key: AddressKey,
+    /// What was tested is `key` plus this.
+    anchor: i64,
+    /// The test, as an index into `Gen::address_checks`.
+    check: usize,
+    /// What `key + anchor` is known to be a multiple of.
+    alignment: i32,
+}
+
+const PROOFS: usize = 6;
+type AddressProofs = [Option<AddressProof>; PROOFS];
+const PROOF_REACH: i64 = 1 << 31;
+#[cfg(host_mmu)]
+const _: () = assert!(PROOF_REACH as u64 <= super::host_mmu::BIAS_GUARD);
+
+impl AddressProof {
+    fn covers(&self, address: GuestAddress, size: u32) -> bool {
+        self.key == address.key
+            && address
+                .displacement
+                .checked_sub(self.anchor)
+                .is_some_and(|distance| {
+                    distance >= -PROOF_REACH && distance + size as i64 <= PROOF_REACH
+                })
+    }
+}
+
+/// A test of bit 63 (`Gen::check_address`), for `Gen::emit_direct_ways`.
+struct AddressCheck {
+    /// Where it branches when the bit is set.
+    entry: Label,
+    /// The slow path of the access that made it.
+    slow: Label,
+    address: Mem,
+    /// Later accesses rely on it. Then a failed check must leave the block for good: the slow path
+    /// does kernel-half accesses that are fine for the guest, and comes back.
+    shared: bool,
+}
+
+/// Where the block goes on when an access of a direct block faults, for `Gen::emit_direct_ways`.
+struct DirectAccess {
+    recovery: Label,
+    slow: Label,
+    address: Mem,
+}
+
+/// What has to be undone after a fault before the slow path, whose label comes last.
+enum FaultUndo {
+    /// `rep movs` and `rep stos` borrow host rdi, whose guest register is in the frame.
+    RestoreRdi(Label, Label),
+    /// `cmpxchg16b` borrows rbx, which is `CPU`, for guest rbx.
+    ExchangeRbx(Label, Label),
+}
+
 /// The out-of-line half of an access through a translation: a probe of its own, for when the slot
 /// is zero.
 struct UnmergedAccess {
@@ -1067,6 +1130,8 @@ struct Slow {
     lanes: LaneState,
     /// What it loads again before it resumes.
     resume_lanes: LaneState,
+    /// `Gen::prepaid_insns` where the path branches off.
+    prepaid_insns: u32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1453,6 +1518,12 @@ pub(crate) struct Addrs {
     pub arm_float: u64,
     /// `arch_x64::displaced_probe` for a load's probe and for a store's.
     pub displaced_probe: [u64; 2],
+    /// The blocks run in the host MMU's VM, where a guest linear address is an address
+    /// (`Gen::direct_operand`, `docs/plans/53-host-mmu-vm.md`).
+    pub direct: bool,
+    /// Where direct blocks find `OPMASK_EXPANSION`: the copy in their prologue. The VM does not map
+    /// the library's statics.
+    pub opmask_expansion: Option<u64>,
 }
 
 /// The taken side of a conditional branch before the last instruction, emitted out of line by
@@ -1497,6 +1568,7 @@ struct JoinState {
     float_armed: bool,
     vector_cache: VectorCache,
     translations: Translations,
+    proofs: AddressProofs,
 }
 
 impl JoinState {
@@ -1505,13 +1577,14 @@ impl JoinState {
     /// is decided on here too.
     fn fits(&self, other: &JoinState) -> bool {
         let &JoinState {
-            // `Gen::vector_loop` starts without these.
+            // `Gen::vector_loop` starts without these. It has to: nothing looks at them here.
             live: _,
             live_flags: _,
             stored_flags: _,
             // `Gen::emit_slows` compares it.
             pending_flags: _,
             translations: _,
+            proofs: _,
             sse_gated,
             mmx_gated,
             evex_gated,
@@ -1551,6 +1624,12 @@ impl JoinState {
                 } == met;
                 same.then_some(met)
             }),
+            proofs: core::array::from_fn(|slot| {
+                let (held, other) = (self.proofs[slot]?, other.proofs[slot]?);
+                let alignment = held.alignment.min(other.alignment);
+                let [held, other] = [held, other].map(|proof| AddressProof { alignment, ..proof });
+                (held == other).then_some(held)
+            }),
             sse_gated: self.sse_gated && other.sse_gated,
             mmx_gated: self.mmx_gated && other.mmx_gated,
             evex_gated: self.evex_gated && other.evex_gated,
@@ -1572,6 +1651,8 @@ pub(crate) struct Scratch {
     unmerged_accesses: Vec<UnmergedAccess>,
     stack_fallbacks: Vec<StackFallback>,
     displaced_probes: Vec<DisplacedProbe>,
+    address_checks: Vec<AddressCheck>,
+    direct_accesses: Vec<DirectAccess>,
     smc: Vec<(Label, u32, u64, Option<PendingFlags>, LaneState)>,
     side_exits: Vec<SideExit>,
     joins: Vec<Option<(Label, u32, bool, LaneState)>>,
@@ -1621,6 +1702,14 @@ pub(crate) struct Gen<'a> {
     full_calls: u32,
     full_calls_before_instruction: u32,
     displaced_probes: Vec<DisplacedProbe>,
+    proofs: AddressProofs,
+    /// The entry of `proofs` that a new proof replaces when all are taken.
+    oldest_proof: usize,
+    address_checks: Vec<AddressCheck>,
+    direct_accesses: Vec<DirectAccess>,
+    fault_undos: Vec<FaultUndo>,
+    /// The memory operand of the lane-engine instruction being lowered (`operand_source`).
+    vector_operand: Mem,
     /// Out-of-line `(label, insn_index, next rip)` exits taken when a store requested a block exit.
     /// With the deferred flag record and the vector lanes where it branches off.
     smc: Vec<(Label, u32, u64, Option<PendingFlags>, LaneState)>,
@@ -1817,6 +1906,8 @@ impl<'a> Gen<'a> {
             unmerged_accesses: emptied(self.unmerged_accesses),
             stack_fallbacks: emptied(self.stack_fallbacks),
             displaced_probes: emptied(self.displaced_probes),
+            address_checks: emptied(self.address_checks),
+            direct_accesses: emptied(self.direct_accesses),
             smc: emptied(self.smc),
             side_exits: emptied(self.side_exits),
             joins: emptied(self.joins),
@@ -1854,6 +1945,12 @@ impl<'a> Gen<'a> {
             full_calls: 0,
             full_calls_before_instruction: 0,
             displaced_probes: scratch.displaced_probes,
+            proofs: Default::default(),
+            oldest_proof: 0,
+            address_checks: scratch.address_checks,
+            direct_accesses: scratch.direct_accesses,
+            fault_undos: Vec::new(),
+            vector_operand: mem(ADDR, 0),
             smc: scratch.smc,
             side_exits: scratch.side_exits,
             plan: scratch.plan,
@@ -2878,8 +2975,16 @@ impl<'a> Gen<'a> {
         self.a.leave_role(outer);
         if terminal && chains_after(&self.insns[insn_index]) {
             // The instruction may have changed the privilege level, which picks the TLB half.
-            self.a
-                .write_pinned(|a| a.ld(TLB_BASE, mem(CPU, TLB_ACTIVE_BASE)));
+            let active_base = mem(CPU, TLB_ACTIVE_BASE);
+            let direct = self.addrs.direct;
+            self.a.write_pinned(|a| {
+                if direct {
+                    a.mov_imm(TLB_BASE, HOST_BIAS);
+                    a.alu_rm(XOR, TLB_BASE, active_base);
+                } else {
+                    a.ld(TLB_BASE, active_base);
+                }
+            });
             self.a.ld(OPERAND, mem(CPU, RIP));
             self.chain_exit(insn_index as u32 + 1);
         } else if terminal {
@@ -3114,6 +3219,9 @@ impl<'a> Gen<'a> {
     /// a miss, with the guest address in `ADDR`. The operand goes by `ADDR` and `ADDEND` or by a
     /// pinned guest register; clobbers those two, `SCRATCH_C` and the host flags.
     fn probe_operand(&mut self, address: OperandAddress, size: u8, kind: i32, slow: Label) -> Mem {
+        if self.addrs.direct {
+            return self.direct_operand(address, size, slow, false);
+        }
         let linear = match address {
             OperandAddress::Guest(address) => {
                 if let Some((_, offset)) = self.translated_operand(address, size, kind, slow) {
@@ -3141,7 +3249,11 @@ impl<'a> Gen<'a> {
         alignment: i32,
         slow: Label,
     ) -> Mem {
-        if let OperandAddress::Guest(address) = self.operand_address(insn, next) {
+        let operand_address = self.operand_address(insn, next);
+        if self.addrs.direct {
+            return self.direct_host_operand(insn, operand_address, size, alignment, slow);
+        }
+        if let OperandAddress::Guest(address) = operand_address {
             if let Some((translation, offset)) = self.translated_operand(address, size, kind, slow)
             {
                 let known = self.translations[translation].map_or(1, |held| held.alignment);
@@ -3162,8 +3274,289 @@ impl<'a> Gen<'a> {
             self.a.test_ri(ADDR, alignment - 1, false);
             self.a.jcc(NE, slow);
         }
-        self.host_probe(size, kind, slow);
-        mem(ADDR, 0)
+        self.host_probe(size, kind, slow)
+    }
+
+    /// `probe_operand` in a direct block: the guest's bytes where the guest has them, after a check
+    /// that the address is the guest's, if the block has not made one that covers it
+    /// (`AddressProof`). Every instruction that uses the operand is a fault site: its fault goes to
+    /// `slow`, with the guest address in `ADDR` if that is no fallback of the whole instruction.
+    /// So nothing `slow` reads may have changed by the last access, unlike in a soft block, where
+    /// all the branches to `slow` come first. With `keeps_scratch` the operand does not go by
+    /// `SCRATCH_A`.
+    fn direct_operand(
+        &mut self,
+        address: OperandAddress,
+        size: u8,
+        slow: Label,
+        keeps_scratch: bool,
+    ) -> Mem {
+        // The slow path clobbers them, and the fast one may.
+        self.live = false;
+        let outer = self.a.enter_role(Role::Probe);
+        let operand = match address {
+            OperandAddress::Computed => {
+                let operand = LinearAddress::COMPUTED.operand();
+                self.check_address(ADDR, operand, slow);
+                operand
+            }
+            OperandAddress::Guest(address) if self.relies_on_proof(address, size as u32) => {
+                self.proven_operand(address, keeps_scratch)
+            }
+            OperandAddress::Guest(address) => self.prove_address(address, slow).operand(),
+        };
+        self.a.leave_role(outer);
+        self.guarded(operand, slow)
+    }
+
+    /// `host_operand` in a direct block.
+    fn direct_host_operand(
+        &mut self,
+        insn: &Insn,
+        address: OperandAddress,
+        size: u8,
+        alignment: i32,
+        slow: Label,
+    ) -> Mem {
+        let operand = self.direct_operand(address, size, slow, true);
+        if alignment == 1 {
+            return operand;
+        }
+        let OperandAddress::Guest(address) = address else {
+            self.a.test_ri(ADDR, alignment - 1, false);
+            self.a.jcc(NE, slow);
+            return operand;
+        };
+        let proof = self
+            .proofs
+            .iter()
+            .position(|proof| proof.is_some_and(|proof| proof.covers(address, size as u32)));
+        let whole =
+            |proof: AddressProof| (address.displacement - proof.anchor) % alignment as i64 == 0;
+        let known = proof
+            .and_then(|slot| self.proofs[slot])
+            .is_some_and(|proof| whole(proof) && proof.alignment >= alignment);
+        if !known {
+            self.require_alignment(address, alignment, slow);
+            // Under MXCSR.MM the interpreter does a misaligned access and comes back, unless it is a
+            // move, so only a move's test says something about the accesses after it.
+            const MOVES: [u16; 6] = [0x128, 0x129, 0x12b, 0x16f, 0x17f, 0x1e7];
+            if MOVES.contains(&insn.op)
+                && let Some(slot) = proof
+                && let Some(proof) = &mut self.proofs[slot]
+                && whole(*proof)
+            {
+                proof.alignment = alignment;
+            }
+        }
+        operand
+    }
+
+    /// Whether a proof covers the `size` bytes at `address`. Its check then has to stay passed.
+    fn relies_on_proof(&mut self, address: GuestAddress, size: u32) -> bool {
+        let held = self.proofs.iter().flatten();
+        let check = held
+            .filter(|proof| proof.covers(address, size))
+            .map(|proof| proof.check)
+            .next();
+        if let Some(check) = check {
+            self.address_checks[check].shared = true;
+        }
+        check.is_some()
+    }
+
+    /// Checks `address` and remembers it for the accesses after this one.
+    fn prove_address(&mut self, address: GuestAddress, slow: Label) -> LinearAddress {
+        let linear = self.linear_address(address);
+        // A lowering that went to `slow` before this point (the CR0 and CR4 bits of an SSE
+        // instruction, say) comes back from there without the check.
+        let passed_by_all = !self.a.is_target(slow);
+        let check = self.check_address(linear.register, linear.operand(), slow);
+        if !passed_by_all {
+            return linear;
+        }
+        let slot = self
+            .proofs
+            .iter()
+            .position(|proof| proof.is_none_or(|proof| proof.key == address.key))
+            .unwrap_or_else(|| {
+                self.oldest_proof = (self.oldest_proof + 1) % PROOFS;
+                self.oldest_proof
+            });
+        self.proofs[slot] = Some(AddressProof {
+            key: address.key,
+            anchor: address
+                .displacement
+                .wrapping_sub(linear.displacement as i64),
+            check,
+            alignment: 1,
+        });
+        linear
+    }
+
+    /// Branches away if `register` has bit 63 set. `address`, near it, is the access's. Clobbers
+    /// the host flags. Returns the check's index.
+    fn check_address(&mut self, register: u8, address: Mem, slow: Label) -> usize {
+        let entry = self.a.label();
+        self.a.test_rr(register, register, true);
+        self.a.jcc(S, entry);
+        self.address_checks.push(AddressCheck {
+            entry,
+            slow,
+            address,
+            shared: false,
+        });
+        self.address_checks.len() - 1
+    }
+
+    /// `address`, which a proof covers, as an operand. Unlike `linear_address` it can have a
+    /// scaled index.
+    fn proven_operand(&mut self, address: GuestAddress, keeps_scratch: bool) -> Mem {
+        if let AddressKey::Registers {
+            base,
+            index: Some((index, scale)),
+        } = address.key
+            && let Ok(displacement) = i32::try_from(address.displacement)
+            && displacement
+                .checked_add(probe_groups::GROUP_BYTES as i32)
+                .is_some()
+            && (!keeps_scratch || pinned_host(index).is_some())
+        {
+            let base = match base {
+                Some(base) => self.address_in_register(base),
+                None => {
+                    self.a.mov_imm(ADDR, 0);
+                    ADDR
+                }
+            };
+            let index = self.guest_register(index, SCRATCH_A);
+            return mem_idx(base, index, scale, displacement);
+        }
+        self.linear_address(address).operand()
+    }
+
+    /// `operand`, whose faults go to `slow`.
+    fn guarded(&mut self, operand: Mem, slow: Label) -> Mem {
+        let recovery = self.a.label();
+        self.direct_accesses.push(DirectAccess {
+            recovery,
+            slow,
+            address: operand,
+        });
+        operand.guarded(recovery)
+    }
+
+    /// In a direct block, reads the ends of `operand`, `bytes` long, for a lowering that writes
+    /// guest state between its accesses: they are in at most two pages, so past this none of them
+    /// faults. `first` too if something is written before the operand's first byte is read. Not
+    /// even an eviction from the VM's page tables in between is seen: the walk that follows it
+    /// finds what it found before. Clobbers the host flags.
+    fn settle_operand(&mut self, operand: Mem, bytes: u32, first: bool) {
+        if !operand.is_guarded() {
+            return;
+        }
+        if first {
+            self.a.cmp_m8_imm(operand, 0);
+        }
+        if bytes > XMM_SIZE as u32 {
+            self.a.cmp_m8_imm(operand.plus(bytes as i32 - 1), 0);
+        }
+    }
+
+    /// In a direct block, jumps to `slow` if the `bytes` at `operand` cross a page: two host stores
+    /// there could leave the first done and the second faulting, which the guest's one store does
+    /// not. Inside a page the first says it for all. Clobbers `SCRATCH_C` and the host flags.
+    fn require_one_page(&mut self, operand: Mem, bytes: u32, slow: Label) {
+        self.a.lea(SCRATCH_C, operand);
+        self.a
+            .alu_ri(AND, SCRATCH_C, PAGE_OFFSET_MASK as i32, false);
+        self.a
+            .alu_ri(CMP, SCRATCH_C, (1 << PAGE_SHIFT) - bytes as i32, false);
+        self.a.jcc(CONDITION_ABOVE, slow);
+    }
+
+    /// The ways of a direct block's accesses to their slow path `slow`, which comes right after
+    /// them. Failed checks that later accesses rely on are not among them
+    /// (`emit_shared_check_exits`).
+    fn emit_direct_ways(&mut self, slow: Label, needs_address: bool) {
+        if !self.addrs.direct {
+            return;
+        }
+        let mut accesses = core::mem::take(&mut self.direct_accesses);
+        let mut ways = Vec::new();
+        accesses.retain(|access| {
+            if access.slow == slow {
+                ways.push((access.recovery, access.address));
+            }
+            access.slow != slow
+        });
+        self.direct_accesses = accesses;
+        for check in &self.address_checks {
+            if check.slow == slow && !check.shared {
+                ways.push((check.entry, check.address));
+            }
+        }
+        let in_place = |address: &Mem| !needs_address || *address == mem(ADDR, 0);
+        while let Some(&(_, address)) = ways.iter().find(|(_, address)| !in_place(address)) {
+            ways.retain(|&(entry, other)| {
+                if other == address {
+                    self.a.bind(entry);
+                }
+                other != address
+            });
+            self.a.count_from(None, "fault recovery");
+            self.a.lea(ADDR, address);
+            if !ways.is_empty() {
+                self.a.jmp(slow);
+            }
+        }
+        for (entry, _) in ways {
+            self.a.bind(entry);
+        }
+    }
+
+    /// The ways out of the checks of `slow`'s accesses that later ones rely on: the interpreter
+    /// runs instruction `insn_index`, and the block ends. The state is the one `slow` is entered
+    /// in.
+    fn emit_shared_check_exits(
+        &mut self,
+        slow: Label,
+        insn_index: u32,
+        rip: u64,
+        prepaid_insns: u32,
+        flags: Option<PendingFlags>,
+        lanes: &LaneState,
+    ) {
+        for check in 0..self.address_checks.len() {
+            let AddressCheck { entry, shared, .. } = self.address_checks[check];
+            if self.address_checks[check].slow != slow || !shared {
+                continue;
+            }
+            self.a.bind(entry);
+            self.a.count_from(None, "kernel-half exit");
+            self.pending_flags = flags;
+            self.flush_flags();
+            self.write_back_lanes(lanes);
+            self.interpret_and_leave(insn_index, rip, prepaid_insns);
+        }
+    }
+
+    /// The interpreter runs instruction `insn_index`, on an out-of-line path entered with
+    /// `prepaid_insns` paid, and the block ends.
+    fn interpret_and_leave(&mut self, insn_index: u32, rip: u64, prepaid_insns: u32) {
+        // The exit reads `prepaid_icount` at run time, so the prepayment can stay.
+        self.prepay_on_slow_path(insn_index, prepaid_insns);
+        let insn = &self.insns[insn_index as usize] as *const Insn as u64;
+        self.a
+            .mov_imm64_relocated(ARGS[1], insn, RelocTarget::Insn(insn_index));
+        self.rip_to(ARGS[2], rip);
+        self.call(self.addrs.exec);
+        let done = self.a.label();
+        self.a.test_rr(ACC, ACC, true);
+        self.a.jcc(E, done);
+        self.fail_exit(insn_index);
+        self.a.bind(done);
+        self.exit_ok(insn_index + 1);
     }
 
     /// Jumps to `slow` unless `address` is a multiple of `alignment`, a power of two up to a zmm
@@ -3339,29 +3732,40 @@ impl<'a> Gen<'a> {
         let written = core::mem::take(&mut self.guest_written);
         if self.full_calls != self.full_calls_before_instruction {
             self.translations = Default::default();
+            self.proofs = Default::default();
             return;
         }
         let step = probe_groups::constant_step(insn);
-        for held in &mut self.translations {
-            let Some(translation) = held else {
-                continue;
-            };
+        // What the instruction added to an address made from `key`, if that is a constant.
+        let moved = |key: AddressKey| {
             let mut moved = Some(0i64);
             for register in 0..u16::BITS as u8 {
-                if written >> register & 1 == 0 || !translation.key.reads(register) {
+                if written >> register & 1 == 0 || !key.reads(register) {
                     continue;
                 }
                 moved = match step {
-                    Some((stepped, step)) if stepped == register => {
-                        Some(translation.key.shift(register, step))
-                    }
+                    Some((stepped, step)) if stepped == register => Some(key.shift(register, step)),
                     _ => None,
                 };
                 if moved.is_none() {
                     break;
                 }
             }
-            let shifted = moved.and_then(|moved| {
+            moved
+        };
+        for held in &mut self.proofs {
+            *held = held.and_then(|proof| {
+                Some(AddressProof {
+                    anchor: proof.anchor.checked_sub(moved(proof.key)?)?,
+                    ..proof
+                })
+            });
+        }
+        for held in &mut self.translations {
+            let Some(translation) = held else {
+                continue;
+            };
+            let shifted = moved(translation.key).and_then(|moved| {
                 Some((
                     translation.low.checked_sub(moved)?,
                     translation.high.checked_sub(moved)?,
@@ -3396,6 +3800,15 @@ impl<'a> Gen<'a> {
     fn stack_run(&mut self, index: usize, run: StackRun, rips: Vec<u64>) {
         /// The register instructions of a run and `flush_flags` use every other scratch register.
         const HOST: u8 = ADDR;
+        // A direct run may begin again after some of its pops, which the record must not notice.
+        if self.addrs.direct
+            && let Some(pending) = self.pending_flags
+            && self.insns[index..index + run.instructions].iter().any(
+                |insn| matches!(stack_step(insn), Some(StackStep::Pop(to)) if pending.reads(to)),
+            )
+        {
+            self.flush_flags();
+        }
         let mut fallback = StackFallback {
             entry: self.a.label(),
             resume: self.a.label(),
@@ -3419,6 +3832,10 @@ impl<'a> Gen<'a> {
         };
         let span = run.span as u8;
         self.lowering = index;
+        if self.addrs.direct {
+            self.direct_stack_run(index, run, address, fallback);
+            return;
+        }
         let outer = self.a.enter_role(Role::Probe);
         // Where `HOST` points, from the register the run starts from.
         let mut host_low = run.low;
@@ -3549,6 +3966,15 @@ impl<'a> Gen<'a> {
         let (inlined, skipped, prepaid) =
             (self.inlined, self.flag_records_skipped, self.prepaid_insns);
         self.emit_displaced_probes(fallback.entry);
+        self.emit_shared_check_exits(
+            fallback.entry,
+            fallback.index as u32,
+            fallback.rips[0],
+            fallback.prepaid_insns,
+            fallback.pending_flags,
+            &fallback.vector_cache.lanes,
+        );
+        self.emit_direct_ways(fallback.entry, false);
         self.a.bind(fallback.entry);
         self.a.count_from(None, "stack run fallback");
         if let Some(slot) = fallback.missed {
@@ -3560,6 +3986,7 @@ impl<'a> Gen<'a> {
         self.prepaid_insns = fallback.prepaid_insns;
         self.vector_cache = fallback.vector_cache;
         self.translations = Default::default();
+        self.proofs = Default::default();
         self.keeps_translation_slots = true;
         for (step, range) in fallback.rips.windows(2).enumerate() {
             let index = fallback.index + step;
@@ -3586,6 +4013,132 @@ impl<'a> Gen<'a> {
         self.prepaid_insns = prepaid;
         self.inlined = inlined;
         self.flag_records_skipped = skipped;
+    }
+
+    /// `stack_run` in a direct block, at `address` from the register it starts from. The slots are
+    /// accessed at guest rsp, which any of them may fault at, back to the start of the run
+    /// (`stack_fallback`): what was done of it by then must bear doing again
+    /// (`accepts_stack_run`).
+    fn direct_stack_run(
+        &mut self,
+        index: usize,
+        run: StackRun,
+        address: GuestAddress,
+        mut fallback: StackFallback,
+    ) {
+        let outer = self.a.enter_role(Role::Probe);
+        let (span, slow) = (run.span as u32, fallback.entry);
+        let low = if self.relies_on_proof(address, span) {
+            self.linear_address(address)
+        } else {
+            self.prove_address(address, slow)
+        };
+        self.live = false;
+        let recovery = self.guarded(low.operand(), slow);
+        self.a.leave_role(outer);
+        let slot = |offset: i64| {
+            recovery.with_address(
+                pinned_host(GUEST_RSP).expect("rsp is pinned"),
+                offset as i32,
+            )
+        };
+        let slows = self.slows.len();
+        // What the steps so far moved rsp by, and how much of it rsp has seen.
+        let (mut offset, mut applied) = (0i64, 0i64);
+        for step in 0..run.instructions {
+            let at = index + step;
+            let insn = self.insns[at];
+            if step > 0 {
+                self.a.count_from(Some(at), "");
+            }
+            self.lowering = at;
+            self.full_calls_before_instruction = self.full_calls;
+            match stack_step(&insn).expect("a run holds only its own steps") {
+                StackStep::PushRegister(register) => {
+                    offset -= stack_run::SLOT;
+                    let value = self.guest_register(register, VALUE);
+                    self.a.st(slot(offset - applied), value, 8);
+                    self.guest_written = 1 << GUEST_RSP;
+                    self.inlined += 1;
+                }
+                StackStep::PushImmediate(value) => {
+                    offset -= stack_run::SLOT;
+                    match i32::try_from(value) {
+                        Ok(value) => self.a.st_imm32_sign_extended(slot(offset - applied), value),
+                        Err(_) => {
+                            self.a.mov_imm(VALUE, value as u64);
+                            self.a.st(slot(offset - applied), VALUE, 8);
+                        }
+                    }
+                    self.guest_written = 1 << GUEST_RSP;
+                    self.inlined += 1;
+                }
+                StackStep::Pop(register) => {
+                    let from = slot(offset - applied);
+                    match self.gpr_target(register) {
+                        Some(target) => self.a.write_pinned(|a| a.ld(target, from)),
+                        None => {
+                            self.a.ld(VALUE, from);
+                            self.st_gpr(register, VALUE);
+                        }
+                    }
+                    offset += stack_run::SLOT;
+                    self.guest_written |= 1 << GUEST_RSP;
+                    self.inlined += 1;
+                }
+                StackStep::Leave => {
+                    let frame = self.guest_register(GUEST_RBP, ACC);
+                    self.a.ld(VALUE, recovery.with_address(frame, 0));
+                    self.a.lea(ACC, mem(frame, PUSH_POP_SIZE));
+                    self.st_gpr(GUEST_RSP, ACC);
+                    self.st_gpr(GUEST_RBP, VALUE);
+                    (offset, applied) = (stack_run::SLOT, stack_run::SLOT);
+                    self.inlined += 1;
+                }
+                StackStep::Compute(_) => {
+                    if stack_run::mentions(&insn, GUEST_RSP) && offset != applied {
+                        self.move_rsp((offset - applied) as i32);
+                        applied = offset;
+                        // The steps that moved it told the proofs.
+                        self.guest_written = 0;
+                    }
+                    if !keeps_pending_flags(&insn) {
+                        self.flush_flags();
+                    }
+                    let inline = self.try_inline(at, fallback.rips[step], fallback.rips[step + 1]);
+                    debug_assert!(inline, "register instructions of a run always lower");
+                }
+            }
+            self.sync_translations(&insn);
+        }
+        if offset != applied {
+            self.move_rsp((offset - applied) as i32);
+            self.guest_written = 0;
+        }
+        debug_assert_eq!(self.slows.len(), slows, "a run has no slow path");
+        self.a.bind(fallback.resume);
+        self.live = false;
+        fallback.pending_at_resume = self.pending_flags;
+        self.stack_fallbacks.push(fallback);
+    }
+
+    /// Whether `stack_run` may lower `run`. In a direct block any of its accesses may fault after
+    /// the others were done, and then the run begins again: that must not do anything else than the
+    /// first time, so no step may use what an earlier one changed.
+    fn accepts_stack_run(&self, index: usize, run: &StackRun) -> bool {
+        !self.addrs.direct
+            || self.insns[index..index + run.instructions]
+                .iter()
+                .all(|insn| match stack_step(insn) {
+                    Some(StackStep::PushRegister(_) | StackStep::PushImmediate(_)) => true,
+                    // Loaded once more. A push of the register could come before it.
+                    Some(StackStep::Pop(_)) => !run.stores,
+                    // This would move rsp in the middle.
+                    Some(StackStep::Compute(None)) => !stack_run::mentions(insn, GUEST_RSP),
+                    Some(StackStep::Compute(Some(_)) | StackStep::Leave) | None => {
+                        run.instructions == 1
+                    }
+                })
     }
 
     fn emit_unmerged_accesses(&mut self) {
@@ -3621,18 +4174,23 @@ impl<'a> Gen<'a> {
         mem_idx(address.register, ADDEND, 0, address.displacement)
     }
 
-    /// `tlb_probe` of the address in `ADDR` that makes it the host pointer. For lowerings that
+    /// `tlb_probe` of the address in `ADDR` that makes it the host pointer, and returns the operand. For lowerings that
     /// need `SCRATCH_A` or every register they can get, and have an `exec_fallback` for `slow`:
     /// the guest address is gone afterwards, and with it the operand's offset in its page and its
     /// alignment, which the host pointer does not have (`require_alignment`).
-    fn host_probe(&mut self, size: u8, kind: i32, slow: Label) {
+    fn host_probe(&mut self, size: u8, kind: i32, slow: Label) -> Mem {
+        if self.addrs.direct {
+            return self.direct_operand(OperandAddress::Computed, size, slow, true);
+        }
         let outer = self.a.enter_role(Role::Probe);
         let entry = self.tlb_entry(LinearAddress::COMPUTED, size as i32, kind, slow);
         self.a.alu_rm(ADD, ADDR, entry.plus(TLB_ADDEND));
         self.a.leave_role(outer);
+        mem(ADDR, 0)
     }
 
     /// The TLB entry, data or displaced, that maps the `size` bytes at `address` for `kind`.
+    /// For soft blocks only: a direct one finds host addresses in it that the VM does not have.
     fn tlb_entry(&mut self, address: LinearAddress, size: i32, kind: i32, slow: Label) -> Mem {
         let displaced = self.a.label();
         let entry = self.tlb_probe_tagged(address, size, kind, displaced, 0);
@@ -3854,6 +4412,7 @@ impl<'a> Gen<'a> {
             kind,
             insn_index,
             rip,
+            prepaid_insns: self.prepaid_insns,
         });
         (slow, resume)
     }
@@ -4171,9 +4730,22 @@ impl<'a> Gen<'a> {
         }
         self.stack_fallbacks = stack_fallbacks;
         self.emit_unmerged_accesses();
+        self.emit_fault_undos();
         let mut slows = core::mem::take(&mut self.slows);
         for slow in slows.drain(..) {
             self.emit_displaced_probes(slow.slow);
+            if self.addrs.direct {
+                self.emit_shared_check_exits(
+                    slow.slow,
+                    slow.insn_index,
+                    slow.rip,
+                    slow.prepaid_insns,
+                    slow.flags,
+                    &slow.lanes,
+                );
+                let needs_address = matches!(slow.kind, SlowKind::Ld { .. } | SlowKind::St { .. });
+                self.emit_direct_ways(slow.slow, needs_address);
+            }
             self.a.bind(slow.slow);
             self.a.count_from(None, "slow path");
             // Stored before anything can fault or read it; the inline code it resumes still
@@ -4191,20 +4763,7 @@ impl<'a> Gen<'a> {
                 continue;
             }
             if let SlowKind::ExecAndLeave { prepaid_insns } = slow.kind {
-                // The block ends here and the exit reads `prepaid_icount` at run time, so the
-                // prepayment can stay.
-                self.prepay_on_slow_path(slow.insn_index, prepaid_insns);
-                let insn = &self.insns[slow.insn_index as usize] as *const Insn as u64;
-                self.a
-                    .mov_imm64_relocated(ARGS[1], insn, RelocTarget::Insn(slow.insn_index));
-                self.rip_to(ARGS[2], slow.rip);
-                self.call(self.addrs.exec);
-                let done = self.a.label();
-                self.a.test_rr(ACC, ACC, true);
-                self.a.jcc(E, done);
-                self.fail_exit(slow.insn_index);
-                self.a.bind(done);
-                self.exit_ok(slow.insn_index + 1);
+                self.interpret_and_leave(slow.insn_index, slow.rip, prepaid_insns);
                 continue;
             }
             if let SlowKind::Exec { prepaid_insns } = slow.kind {
@@ -4259,7 +4818,15 @@ impl<'a> Gen<'a> {
                     stack,
                 } => {
                     self.a.mov_imm(ARGS[2], size as u64);
-                    self.a.lea(ARGS[3], mem(RSP, OUT));
+                    if self.addrs.direct {
+                        // The VM's address of the slot; the helper wants the host's. ACC is not
+                        // an argument.
+                        self.a.lea(ACC, mem(RSP, OUT));
+                        self.a.mov_imm(ARGS[3], HOST_BIAS);
+                        self.a.alu_rr(XOR, ARGS[3], ACC, true);
+                    } else {
+                        self.a.lea(ARGS[3], mem(RSP, OUT));
+                    }
                     self.call(if stack {
                         self.addrs.ld_stack
                     } else {
@@ -4313,9 +4880,29 @@ impl<'a> Gen<'a> {
             self.fail_exit(slow.insn_index);
         }
         debug_assert!(self.displaced_probes.is_empty());
+        debug_assert!(self.direct_accesses.is_empty());
         self.slows = slows;
         self.a.count_end();
         self.a.finish();
+    }
+
+    fn emit_fault_undos(&mut self) {
+        for undo in core::mem::take(&mut self.fault_undos) {
+            let slow = match undo {
+                FaultUndo::RestoreRdi(entry, slow) => {
+                    self.a.bind(entry);
+                    self.a
+                        .write_pinned(|a| a.ld(RDI, mem(RSP, REP_SAVED_RDI_SLOT)));
+                    slow
+                }
+                FaultUndo::ExchangeRbx(entry, slow) => {
+                    self.a.bind(entry);
+                    self.a.write_pinned(|a| a.xchg_rr(RBX, HOST_OF_GUEST_RBX));
+                    slow
+                }
+            };
+            self.a.jmp(slow);
+        }
     }
 
     /// Record the flags of the instruction just emitted: result in `ACC`, second operand in
@@ -4578,6 +5165,11 @@ impl<'a> Gen<'a> {
         let carry_in = matches!(alu_op, ALU_ADC | ALU_SBB);
         let writes = alu_op != ALU_CMP && alu_op != ALU_TEST;
         let loads = matches!(dst, Dst::Mem) || matches!(src, Src::Mem);
+        if self.addrs.direct && carry_in && writes && matches!(dst, Dst::Mem) {
+            // The new carry goes to the frame before the store, which may fault: the record
+            // before must not have its own there any more.
+            self.flush_flags();
+        }
         let carry = carry_in.then(|| self.begin_carry_in(loads));
         // The first operand, in `ACC` unless it is a whole guest register's low part.
         let (left, high) = match dst {
@@ -5835,6 +6427,7 @@ impl<'a> Gen<'a> {
         // The room left in each page, in bytes, then in whole elements: rcx must fit.
         self.read_reg(ADDR, GUEST_RDI, false, 8);
         self.page_room(room);
+        // In a direct block nothing here but the `rep` itself accesses the operands.
         self.host_probe(1, TLB_TAG_WRITE, slow);
         self.a.st(mem(RSP, REP_DESTINATION_SLOT), ADDR, 8);
         if copies {
@@ -5852,8 +6445,14 @@ impl<'a> Gen<'a> {
         }
         self.a.alu_rr(CMP, room, OPERAND, true);
         self.a.jcc(B, slow);
-        self.a.alu_mr(ADD, mem(RSP, ICOUNT_SLOT), OPERAND);
-        self.a.alu_mr(ADD, mem(CPU, PMU_UNRETIRED), OPERAND);
+        let count_elements = |a: &mut Asm, elements: u8| {
+            a.alu_mr(ADD, mem(RSP, ICOUNT_SLOT), elements);
+            a.alu_mr(ADD, mem(CPU, PMU_UNRETIRED), elements);
+        };
+        let direct = self.addrs.direct;
+        if !direct {
+            count_elements(&mut self.a, OPERAND);
+        }
         self.a.mov_rr(elements, OPERAND, true);
         if copies {
             self.a.mov_rr(SCRATCH_A, ADDR, true);
@@ -5861,11 +6460,22 @@ impl<'a> Gen<'a> {
             self.read_reg(ACC, GUEST_RAX, false, 8);
         }
         self.a.st(mem(RSP, REP_SAVED_RDI_SLOT), RDI, 8);
+        let undo = direct.then(|| self.a.label());
+        if let Some(undo) = undo {
+            self.fault_undos.push(FaultUndo::RestoreRdi(undo, slow));
+        }
         self.a.write_pinned(|a| {
             a.ld(RDI, mem(RSP, REP_DESTINATION_SLOT));
+            let start = a.code.len();
             a.rep_string(if copies { 0xa4 } else { 0xaa }, size);
+            if let Some(undo) = undo {
+                a.note_fault(start, mem(RDI, 0).guarded(undo));
+            }
             a.ld(RDI, mem(RSP, REP_SAVED_RDI_SLOT));
         });
+        if direct {
+            count_elements(&mut self.a, elements);
+        }
         if shift > 0 {
             self.a.shift_ri(SHL, elements, shift, true);
         }
@@ -5905,7 +6515,6 @@ impl<'a> Gen<'a> {
         let size = rmw_operand_size(insn);
         let is64 = size == 8;
         let (named, named_high) = Self::named_register(insn, insn.reg, size);
-        let host = mem(ADDR, 0);
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         if matches!(op, RmwOp::BitTest(..)) {
             // Only CF changes, in `Cpu::eflags` (see `bit_test`).
@@ -5922,7 +6531,7 @@ impl<'a> Gen<'a> {
             self.a.test_ri(ADDR, size as i32 - 1, true);
             self.a.jcc(NE, slow);
         }
-        self.host_probe(size, TLB_TAG_WRITE, slow);
+        let host = self.host_probe(size, TLB_TAG_WRITE, slow);
         match op {
             RmwOp::Alu(_, Src::Imm(immediate)) => self.a.mov_imm(OPERAND, immediate),
             RmwOp::Alu(_, Src::Reg(reg, high)) => self.read_reg(OPERAND, reg, high, size),
@@ -6250,6 +6859,12 @@ impl<'a> Gen<'a> {
         self.a.test_ri(ADDR, CMPXCHG16B_BYTES as i32 - 1, true);
         self.a.jcc(NE, slow);
         self.host_probe(CMPXCHG16B_BYTES, TLB_TAG_WRITE, slow);
+        let mut operand = mem(host, 0);
+        if self.addrs.direct {
+            let undo = self.a.label();
+            self.fault_undos.push(FaultUndo::ExchangeRbx(undo, slow));
+            operand = operand.guarded(undo);
+        }
         self.a.test_ri(ADDR, CMPXCHG16B_BYTES as i32 - 1, false);
         self.a.jcc(NE, slow);
         self.a.mov_rr(host, ADDR, true);
@@ -6258,7 +6873,7 @@ impl<'a> Gen<'a> {
         self.ld_gpr(RCX, GUEST_RCX);
         self.a.write_pinned(|a| {
             a.xchg_rr(RBX, HOST_OF_GUEST_RBX);
-            a.lock_cmpxchg16b(mem(host, 0));
+            a.lock_cmpxchg16b(operand);
             a.xchg_rr(RBX, HOST_OF_GUEST_RBX);
         });
         self.a.setcc(E, zero);
@@ -7534,6 +8149,11 @@ impl<'a> Gen<'a> {
             } else {
                 Default::default()
             },
+            proofs: if self.full_calls == self.full_calls_before_instruction {
+                self.proofs
+            } else {
+                Default::default()
+            },
         }
     }
 
@@ -7607,7 +8227,9 @@ impl<'a> Gen<'a> {
         self.take_checked_state(&state);
     }
 
-    /// Goes on from what `state` says about vector registers and the checks they need.
+    /// Goes on from what `state` says about vector registers, the checks they need, and guest
+    /// addresses. The last is wrong for a way in that `state` was not made from (`Gen::enter_join`
+    /// has them all, `vector_loop` does not).
     fn take_checked_state(&mut self, state: &JoinState) {
         self.sse_gated = state.sse_gated;
         self.mmx_gated = state.mmx_gated;
@@ -7618,6 +8240,7 @@ impl<'a> Gen<'a> {
         // `JoinState::fits` does not compare it.
         self.vector_cache.lanes.sha256_state = [None; 2];
         self.translations = state.translations;
+        self.proofs = state.proofs;
     }
 
     /// `record_replaced_later` in this block.
@@ -7718,6 +8341,9 @@ impl<'a> Gen<'a> {
                 self.pushf(insn_index, next, rip);
             }
             0xfb if !insn.lock => self.sti(insn_index, next, rip),
+            // The VM does not map what `Cpu::task_priority_address` points to: the interpreter does
+            // CR8 in a direct block.
+            0x120 | 0x122 if self.addrs.direct && insn.reg == CR8 => return false,
             0x122 if insn.mode == CodeMode::Long64 && !insn.lock && insn.reg == CR8 => {
                 self.write_task_priority(&insn, insn_index, rip)
             }
@@ -8733,7 +9359,7 @@ impl<'a> Gen<'a> {
         (slow, resume)
     }
 
-    /// Leaves in `ADDR` the host pointer to the memory operand
+    /// The host's memory operand, by `ADDR` or a pinned guest register, for that
     /// of an inline AVX-512 instruction, `bytes` long and inside one page; an `aligned`
     /// operand off a `bytes` boundary, a TLB miss or a page crossing jumps to `slow`, the
     /// interpreter. The compressed disp8 is scaled by the vector length, as in
@@ -8746,7 +9372,7 @@ impl<'a> Gen<'a> {
         write: bool,
         next: u64,
         slow: Label,
-    ) {
+    ) -> Mem {
         let mut insn = *insn;
         if insn.evex_disp8 {
             insn.disp *= bytes as i64;
@@ -8754,9 +9380,13 @@ impl<'a> Gen<'a> {
         let tag = if write { TLB_TAG_WRITE } else { TLB_TAG_READ };
         let alignment = if aligned { bytes as i32 } else { 1 };
         let operand = self.host_operand(&insn, next, bytes as u8, tag, alignment, slow);
+        if self.addrs.direct {
+            return operand;
+        }
         if operand != mem(ADDR, 0) {
             self.a.lea(ADDR, operand);
         }
+        mem(ADDR, 0)
     }
 
     /// Per byte, `predicate` (the vpcmp immediate) of xmm0 against xmm1 into xmm0, all ones where
@@ -8819,6 +9449,11 @@ impl<'a> Gen<'a> {
         self.a
             .ld(ACC, mem(CPU, OPMASK + OPMASK_SIZE * insn.evex_mask as i32));
         if !self.addrs.vector_features.avx512 {
+            if let Some(tables) = self.addrs.opmask_expansion {
+                let row = size_of_val(&OPMASK_EXPANSION[0]) as u64 * element_log2 as u64;
+                self.a.lea_abs(OPERAND, tables + row);
+                return;
+            }
             let table = OPMASK_EXPANSION[element_log2 as usize].as_ptr() as u64;
             self.a
                 .mov_imm64_relocated(OPERAND, table, RelocTarget::Address(table));
@@ -9048,14 +9683,15 @@ impl<'a> Gen<'a> {
         if form.op == ScalarFloatOp::Narrow {
             self.require_mxcsr(MXCSR_HOST_EXACT_BITS, slow);
         }
+        let mut operand = mem(ADDR, 0);
         if memory {
-            self.evex_memory(insn, form.memory_bytes(), false, false, next, slow);
+            operand = self.evex_memory(insn, form.memory_bytes(), false, false, next, slow);
         }
         // The source operand's bits into `VALUE`, zero-extended: a general register for
         // cvtsi2ss/sd, element 0 of a vector register, or memory.
         let source_bytes = form.memory_bytes() as u8;
         if memory {
-            self.a.ld_ext(VALUE, mem(ADDR, 0), source_bytes, false);
+            self.a.ld_ext(VALUE, operand, source_bytes, false);
         } else if form.op == ScalarFloatOp::FromInteger {
             self.read_reg(VALUE, insn.rm & GENERAL_REGISTER_MASK, false, source_bytes);
         } else {
@@ -9306,9 +9942,10 @@ impl<'a> Gen<'a> {
             ConvertOp::IntToSingle | ConvertOp::IntToDouble | ConvertOp::SingleToDouble => {}
         }
         let memory = insn.md != MODRM_MOD_REGISTER;
+        let mut operand = mem(ADDR, 0);
         if memory {
             let aligned = form.legacy() && form.source_bytes == XMM_SIZE as u32;
-            self.evex_memory(insn, form.source_bytes, aligned, false, next, slow);
+            operand = self.evex_memory(insn, form.source_bytes, aligned, false, next, slow);
         }
         let source_is_double = matches!(
             form.op,
@@ -9367,7 +10004,7 @@ impl<'a> Gen<'a> {
         }
         let source_piece = |index: u32, bytes: u32| {
             if memory {
-                mem(ADDR, (index * bytes) as i32)
+                operand.plus((index * bytes) as i32)
             } else {
                 let byte = index * bytes;
                 let lane = byte / XMM_SIZE as u32;
@@ -9646,9 +10283,11 @@ impl<'a> Gen<'a> {
             form.memory_bytes()
         };
         if memory && broadcast {
-            self.broadcast_memory(insn, form.element_log2(), form.bytes, next, slow);
+            self.vector_operand =
+                self.broadcast_memory(insn, form.element_log2(), form.bytes, next, slow);
         } else if memory {
-            self.evex_memory(insn, memory_bytes, form.aligned_memory(), false, next, slow);
+            let aligned = form.aligned_memory();
+            self.vector_operand = self.evex_memory(insn, memory_bytes, aligned, false, next, slow);
         }
         let staging = |lane: u32| mem(RSP, LANE_STAGING_SLOT + lane as i32 * XMM_SIZE);
         if host_flags {
@@ -9814,7 +10453,7 @@ impl<'a> Gen<'a> {
         let fused = matches!(form.op, FloatOp::Fused { .. });
         let lane_of = |register: u8, lane: u32| vector_lane_offset(register, lane) as i32;
         let staging = |lane: u32| mem(RSP, LANE_STAGING_SLOT + lane as i32 * XMM_SIZE);
-        let operand_memory = mem(ADDR, 0);
+        let operand_memory = self.vector_operand;
         for lane in (0..lanes).step_by(if wide { 2 } else { 1 }) {
             // Register operands are read where they are, in their cache slots, and never
             // written; the three of a lane stay in their slots (`lane_source`).
@@ -10001,9 +10640,7 @@ impl<'a> Gen<'a> {
             form.memory_bytes = form.bytes;
         }
         let operand_memory = |this: &mut Self| match broadcast {
-            Some(element_log2) => {
-                this.broadcast_memory(insn, element_log2, form.bytes, next, slow);
-            }
+            Some(element_log2) => this.broadcast_memory(insn, element_log2, form.bytes, next, slow),
             None => this.evex_memory(
                 insn,
                 element_bytes,
@@ -10015,7 +10652,8 @@ impl<'a> Gen<'a> {
         };
         let lanes = form.bytes / XMM_SIZE as u32;
         let lane_offset = |register: u8, lane: u32| vector_lane_offset(register, lane) as i32;
-        let lane_in_memory = |lane: u32| mem(ADDR, (lane * XMM_SIZE as u32) as i32);
+        let lane_in_memory =
+            |operand: Mem, lane: u32| operand.plus((lane * XMM_SIZE as u32) as i32);
         let writes_vector = matches!(
             form.kind,
             EvexKind::Alu { .. }
@@ -10033,7 +10671,8 @@ impl<'a> Gen<'a> {
         match form.kind {
             EvexKind::Shuffle(_) | EvexKind::Shift { .. } | EvexKind::Absolute { .. } => {
                 if insn.md != MODRM_MOD_REGISTER {
-                    operand_memory(self);
+                    self.vector_operand = operand_memory(self);
+                    self.settle_operand(self.vector_operand, form.memory_bytes, lanes > 1);
                 }
                 self.lane_rearrange(insn, &form, lanes);
                 if !form.keeps_upper_lanes() {
@@ -10121,24 +10760,29 @@ impl<'a> Gen<'a> {
                     }
                     self.zero_vector_lanes(to, lanes);
                 } else if load {
-                    self.evex_memory(insn, form.bytes, aligned, false, next, slow);
+                    let operand = self.evex_memory(insn, form.bytes, aligned, false, next, slow);
+                    self.settle_operand(operand, form.bytes, false);
                     for lane in 0..lanes {
                         let out = self.lane_result(insn, insn.reg, lane);
-                        self.a.xmm_ld(out, lane_in_memory(lane));
+                        self.a.xmm_ld(out, lane_in_memory(operand, lane));
                         self.commit_lane_result(insn, form.element_log2, insn.reg, lane);
                     }
                     self.zero_vector_lanes(insn.reg, lanes);
                 } else {
-                    self.evex_memory(insn, form.bytes, aligned, true, next, slow);
+                    let operand = self.evex_memory(insn, form.bytes, aligned, true, next, slow);
+                    if self.addrs.direct && lanes > 1 {
+                        self.require_one_page(operand, form.bytes, slow);
+                    }
                     for lane in 0..lanes {
                         let source = self.lane_source(lane_offset(insn.reg, lane));
-                        self.a.xmm_st(lane_in_memory(lane), source);
+                        self.a.xmm_st(lane_in_memory(operand, lane), source);
                     }
                 }
             }
             EvexKind::Alu { op, lane_log2 } => {
                 if insn.md != MODRM_MOD_REGISTER {
-                    operand_memory(self);
+                    self.vector_operand = operand_memory(self);
+                    self.settle_operand(self.vector_operand, form.memory_bytes, false);
                 }
                 for lane in 0..lanes {
                     // First is vvvv (ModRM.reg for legacy SSE), second r/m, as the guest names
@@ -10168,7 +10812,7 @@ impl<'a> Gen<'a> {
             | EvexKind::CompareBytes { .. } => {
                 let memory = insn.md != MODRM_MOD_REGISTER;
                 if memory {
-                    operand_memory(self);
+                    self.vector_operand = operand_memory(self);
                 }
                 // Two lanes at a time on an AVX2 host, through ymm0 and ymm1, where a memory
                 // operand is a whole vector.
@@ -10183,7 +10827,8 @@ impl<'a> Gen<'a> {
                 for lane in (0..lanes).step_by(step) {
                     self.load_lanes(HOST_XMM_DST, form.first(insn), lane);
                     if memory {
-                        self.load_memory_lanes(HOST_XMM_SRC, lane_in_memory(lane));
+                        let operand = lane_in_memory(self.vector_operand, lane);
+                        self.load_memory_lanes(HOST_XMM_SRC, operand);
                     } else {
                         self.load_lanes(HOST_XMM_SRC, insn.rm, lane);
                     }
@@ -10663,12 +11308,11 @@ impl<'a> Gen<'a> {
         bytes: u32,
         next: u64,
         slow: Label,
-    ) {
+    ) -> Mem {
         const SPLAT: u8 = HOST_XMM_SRC;
         const QUADWORDS: u32 = 3;
         const FIRST_DWORD_EVERYWHERE: u8 = 0;
-        self.evex_memory(insn, 1 << element_log2, false, false, next, slow);
-        let element = mem(ADDR, 0);
+        let element = self.evex_memory(insn, 1 << element_log2, false, false, next, slow);
         let slot = |offset: u32| mem(RSP, BROADCAST_SLOT + offset as i32);
         if self.addrs.vector_features.avx2 {
             // 32-byte stores, which a wide load of a lane pair can be forwarded from whole: one
@@ -10697,6 +11341,7 @@ impl<'a> Gen<'a> {
             }
         }
         self.a.lea(ADDR, mem(RSP, BROADCAST_SLOT));
+        mem(ADDR, 0)
     }
 
     /// `ACC` = `bits`, the mask bits of lane 0 (`elements_per_lane` of them), or for a later
@@ -10742,10 +11387,11 @@ impl<'a> Gen<'a> {
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
         let element_bytes = 1u8 << form.element_log2;
         let memory = insn.md != MODRM_MOD_REGISTER;
+        let mut operand = mem(ADDR, 0);
         if memory {
-            self.evex_memory(insn, element_bytes as u32, false, !form.insert, next, slow);
+            let bytes = element_bytes as u32;
+            operand = self.evex_memory(insn, bytes, false, !form.insert, next, slow);
         }
-        let operand = mem(ADDR, 0);
         let vector = vector_lane_offset(form.vector_source(insn), 0) as i32;
         let index = form.index as u8;
         if form.insertps {
@@ -10813,8 +11459,10 @@ impl<'a> Gen<'a> {
         let lanes = form.bytes / XMM_SIZE as u32;
         let per_lane = XMM_SIZE as u32 >> form.ratio_log2();
         let memory = insn.md != MODRM_MOD_REGISTER;
+        let mut operand = mem(ADDR, 0);
         if memory {
-            self.evex_memory(insn, form.source_bytes(), false, false, next, slow);
+            operand = self.evex_memory(insn, form.source_bytes(), false, false, next, slow);
+            self.settle_operand(operand, form.source_bytes(), lanes > 1);
         }
         // The guest's opcode byte is the host's: 66 0f 38 20-25 (signed) and 30-35.
         let opcode = insn.op as u8;
@@ -10825,7 +11473,7 @@ impl<'a> Gen<'a> {
             let start = lane * per_lane;
             if memory {
                 let out = self.lane_result(insn, insn.reg, lane);
-                self.a.xmm_op38_mem(opcode, out, mem(ADDR, start as i32));
+                self.a.xmm_op38_mem(opcode, out, operand.plus(start as i32));
             } else {
                 let piece = start / XMM_SIZE as u32;
                 let offset = start % XMM_SIZE as u32;
@@ -10869,16 +11517,18 @@ impl<'a> Gen<'a> {
         let size = form.element_log2;
         let lanes = form.bytes / XMM_SIZE as u32;
         let memory = insn.md != MODRM_MOD_REGISTER;
+        let mut operand = mem(ADDR, 0);
         if memory && form.broadcast {
-            self.broadcast_memory(insn, size, form.bytes, next, slow);
+            operand = self.broadcast_memory(insn, size, form.bytes, next, slow);
         } else if memory {
-            self.evex_memory(insn, form.bytes, false, false, next, slow);
+            operand = self.evex_memory(insn, form.bytes, false, false, next, slow);
         }
-        let operand_lane = |lane: u32| mem(ADDR, (lane * XMM_SIZE as u32) as i32);
+        let operand_lane = |lane: u32| operand.plus((lane * XMM_SIZE as u32) as i32);
         let on_host = self.addrs.vector_features.avx2
             && size != WORDS
             && !(form.shift == ElementShift::RightArithmetic && size == QUADWORDS);
         if on_host {
+            self.settle_operand(operand, form.bytes, false);
             let op = match form.shift {
                 ElementShift::Left => VEX_PSLLVD,
                 ElementShift::RightLogical => VEX_PSRLVD,
@@ -10905,7 +11555,7 @@ impl<'a> Gen<'a> {
                 self.commit_lane_result(insn, size, insn.reg, lane);
             }
         } else {
-            self.element_shifts(insn, form, memory);
+            self.element_shifts(insn, form, memory.then_some(operand));
             if insn.evex_mask != 0 {
                 self.begin_masked_write(insn, size);
             }
@@ -10927,7 +11577,7 @@ impl<'a> Gen<'a> {
     /// memory operand. A count past `width - 1` makes a logical shift's value zero first and an
     /// arithmetic one's count `width - 1`; within that range the 64-bit host shift's low bits
     /// are the element's result. The cmov comes before the shift, which changes the flags.
-    fn element_shifts(&mut self, insn: &Insn, form: VariableShiftForm, memory: bool) {
+    fn element_shifts(&mut self, insn: &Insn, form: VariableShiftForm, memory: Option<Mem>) {
         const LARGEST_COUNT: u8 = SCRATCH_A;
         const ZERO: u8 = SCRATCH_C;
         let size = form.element_log2;
@@ -10938,7 +11588,7 @@ impl<'a> Gen<'a> {
         self.a.mov_imm(ZERO, 0);
         for lane in 0..form.bytes / XMM_SIZE as u32 {
             self.lane_in_memory(vector_lane_offset(insn.vex_v, lane) as i32);
-            if !memory {
+            if memory.is_none() {
                 self.lane_in_memory(vector_lane_offset(insn.rm, lane) as i32);
             }
         }
@@ -10948,11 +11598,7 @@ impl<'a> Gen<'a> {
             let at = |register: u8| mem(CPU, vector_lane_offset(register, lane) as i32 + within);
             self.a
                 .ld_ext(VALUE, at(insn.vex_v), element_bytes, arithmetic);
-            let count = if memory {
-                mem(ADDR, byte as i32)
-            } else {
-                at(insn.rm)
-            };
+            let count = memory.map_or_else(|| at(insn.rm), |operand| operand.plus(byte as i32));
             self.a.ld_ext(OPERAND, count, element_bytes, false);
             self.a.alu_rr(CMP, OPERAND, LARGEST_COUNT, true);
             let host_shift = match form.shift {
@@ -11095,10 +11741,15 @@ impl<'a> Gen<'a> {
         let lanes = form.bytes / XMM_SIZE as u32;
         let size = form.element_log2;
         let memory = insn.md != MODRM_MOD_REGISTER;
+        let mut operand = mem(ADDR, 0);
         if memory && form.broadcast {
-            self.broadcast_memory(insn, size, form.bytes, next, slow);
+            operand = self.broadcast_memory(insn, size, form.bytes, next, slow);
         } else if memory {
-            self.evex_memory(insn, form.bytes, false, false, next, slow);
+            operand = self.evex_memory(insn, form.bytes, false, false, next, slow);
+        }
+        if host_float {
+            // An earlier lane's exception flags are the guest's at once.
+            self.settle_operand(operand, form.bytes, false);
         }
         let double = size == 3;
         let checked = float && !host_float;
@@ -11115,7 +11766,7 @@ impl<'a> Gen<'a> {
         for lane in 0..lanes {
             let b = if memory {
                 self.a
-                    .xmm_ld(HOST_XMM_SRC, mem(ADDR, (lane * XMM_SIZE as u32) as i32));
+                    .xmm_ld(HOST_XMM_SRC, operand.plus((lane * XMM_SIZE as u32) as i32));
                 HOST_XMM_SRC
             } else {
                 self.lane_source(vector_lane_offset(insn.rm, lane) as i32)
@@ -11322,10 +11973,12 @@ impl<'a> Gen<'a> {
         let (slow, resume) = self.evex_entry(VectorGate::Avx512, insn_index, rip);
         let lanes = form.bytes / XMM_SIZE as u32;
         let memory = insn.md != MODRM_MOD_REGISTER;
+        let mut operand = mem(ADDR, 0);
         if memory && form.broadcast {
-            self.broadcast_memory(insn, form.element_log2, form.bytes, next, slow);
+            operand = self.broadcast_memory(insn, form.element_log2, form.bytes, next, slow);
         } else if memory {
-            self.evex_memory(insn, form.bytes, false, false, next, slow);
+            operand = self.evex_memory(insn, form.bytes, false, false, next, slow);
+            self.settle_operand(operand, form.bytes, false);
         }
         if insn.evex_mask != 0 {
             self.begin_masked_write(insn, form.element_log2);
@@ -11333,7 +11986,7 @@ impl<'a> Gen<'a> {
         for lane in 0..lanes {
             let c = if memory {
                 self.a
-                    .xmm_ld(HOST_XMM_SRC, mem(ADDR, (lane * XMM_SIZE as u32) as i32));
+                    .xmm_ld(HOST_XMM_SRC, operand.plus((lane * XMM_SIZE as u32) as i32));
                 HOST_XMM_SRC
             } else {
                 self.lane_source(vector_lane_offset(insn.rm, lane) as i32)
@@ -11377,14 +12030,16 @@ impl<'a> Gen<'a> {
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
         let legacy = form.gate == VectorGate::Sse;
         let memory = insn.md != MODRM_MOD_REGISTER;
+        let mut operand = mem(ADDR, 0);
         if memory {
             let bytes = form.lanes * XMM_SIZE as u32;
-            self.evex_memory(insn, bytes, legacy, false, next, slow);
+            operand = self.evex_memory(insn, bytes, legacy, false, next, slow);
+            self.settle_operand(operand, bytes, false);
         }
         let first = if legacy { insn.reg } else { insn.vex_v };
         for lane in 0..form.lanes {
             let second = if memory {
-                self.packed_source(Source::Memory(mem(ADDR, lane as i32 * XMM_SIZE)))
+                self.packed_source(Source::Memory(operand.plus(lane as i32 * XMM_SIZE)))
             } else {
                 Source::Register(self.lane_source(vector_lane_offset(insn.rm, lane) as i32))
             };
@@ -11444,6 +12099,7 @@ impl<'a> Gen<'a> {
             self.a.count_from(Some(index), "");
             if let Some(run) = stack_run::stack_run(self.insns, &self.plan, index)
                 && run.accesses > 1
+                && self.accepts_stack_run(index, &run)
             {
                 index_after_run = index + run.instructions;
                 let mut run_rips = rips[index..index_after_run].to_vec();
@@ -11609,6 +12265,8 @@ mod tests {
         pure_call: 0,
         flags: 0,
         arm_float: 0,
+        direct: false,
+        opmask_expansion: None,
     };
 
     /// `extern "C" fn(page_base) -> rip_to(offset)`, with the frame slot set up as the

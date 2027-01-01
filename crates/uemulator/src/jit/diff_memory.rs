@@ -1330,6 +1330,10 @@ fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
         ("movd load", &[0x66, 0x0f, 0x6e, 0x07]),
         ("movq store", &[0x66, 0x0f, 0xd6, 0x07]),
     ]);
+    // Direct blocks have no use for the TLB this looks into.
+    if crate::testkit::test_host_mmu_mode() == crate::HostMmuMode::On {
+        return;
+    }
     for (name, access) in accesses {
         let mut code = [access, &TURN].concat();
         code.extend([0x75, (-(code.len() as i64 + 2)) as u8, 0xf4]);
@@ -1380,6 +1384,9 @@ fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
                     pages.contains(&(held.tag << 12 | 0x100)),
                     "{name}: the stack entry has {held:x?}"
                 );
+                0..=8
+            } else if test_host_mmu_mode() == crate::HostMmuMode::On {
+                // Direct blocks do not read the TLB, so there is no slot to fight for.
                 0..=8
             } else {
                 swaps / 2..=swaps + 8

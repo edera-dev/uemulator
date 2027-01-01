@@ -64,6 +64,31 @@ pub enum JitMode {
     On,
 }
 
+/// Whether the JIT's code may run in a small VM whose page tables translate guest addresses
+/// (`docs/plans/53-host-mmu-vm.md`). Needs the `host-mmu` feature, a JIT, and a hypervisor this
+/// process may use: KVM, Hypervisor.framework or the Windows Hypervisor Platform. Without one the
+/// machine says why in its log and runs as with `Off`; what the guest sees is the same either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostMmuMode {
+    /// For the code that gains from it, by measurement as the guest runs.
+    Auto,
+    Off,
+    /// For all code that can run this way, however slow that makes it: tests and measurements.
+    On,
+}
+
+impl Default for HostMmuMode {
+    /// `Off` on Apple silicon, where a mistake in what is mapped into the VM (executable memory)
+    /// is reported to panic the whole Mac and the backend has yet to run on one; `Auto` elsewhere.
+    fn default() -> Self {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Self::Off
+        } else {
+            Self::Auto
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClockMode {
     /// Guest time is the instruction count (one nanosecond each) plus the time skipped while
@@ -249,6 +274,7 @@ pub struct MachineConfig {
     tpm: bool,
     secure_boot: bool,
     jit: JitMode,
+    host_mmu: HostMmuMode,
     clock: ClockMode,
     smp: SmpMode,
     thread_spawner: Option<ThreadSpawner>,
@@ -308,6 +334,10 @@ impl Default for MachineConfig {
             tpm: false,
             secure_boot: false,
             jit: JitMode::Auto,
+            #[cfg(not(test))]
+            host_mmu: HostMmuMode::default(),
+            #[cfg(test)]
+            host_mmu: crate::testkit::test_host_mmu_mode(),
             clock: ClockMode::Realtime,
             smp: SmpMode::Auto,
             thread_spawner: None,
@@ -638,6 +668,12 @@ impl MachineConfig {
 
     pub fn jit(mut self, mode: JitMode) -> Self {
         self.jit = mode;
+        self
+    }
+
+    /// See `HostMmuMode`, whose `Default` is the default here.
+    pub fn host_mmu(mut self, mode: HostMmuMode) -> Self {
+        self.host_mmu = mode;
         self
     }
 
@@ -992,6 +1028,8 @@ impl StopHandle {
 
 /// Everything the vCPU thread owns once `start` moves it off the caller's thread.
 struct Vcpu {
+    #[cfg(host_mmu)]
+    host_mmu: (HostMmuMode, Arc<crate::jit::host_mmu::MachineStatus>),
     ram: GuestRam,
     boot: BootState,
     /// What the host poll hook receives: the first configured console.
@@ -1722,6 +1760,12 @@ impl Vcpu {
             if let Some(jit) = &cpu.jit {
                 jit.set_persistent_cache(self.jit_cache.clone());
             }
+            // Before the secondaries are made from it: their policies share its status.
+            #[cfg(host_mmu)]
+            {
+                let (mode, status) = &self.host_mmu;
+                cpu.host_mmu_policy = crate::jit::host_mmu::Policy::new(*mode, status.clone());
+            }
         }
         if self.debug {
             cpu.trace = Some(Default::default());
@@ -1878,7 +1922,11 @@ impl Vcpu {
             &self.log,
             self.debug || matches!(reason, ExitReason::TripleFault | ExitReason::Internal(_)),
         ) {
-            l(&format!("{vcpu_summary}{}", cpu.dump()));
+            #[cfg(host_mmu)]
+            let host_mmu = format!("\n{}", self.host_mmu.1.report(self.host_mmu.0));
+            #[cfg(not(host_mmu))]
+            let host_mmu = "";
+            l(&format!("{vcpu_summary}{}{host_mmu}", cpu.dump()));
         }
         #[cfg(not(freestanding))]
         {
@@ -1934,12 +1982,35 @@ pub struct EmulatedMachine {
     requests: Arc<HostRequests>,
     debugger: Option<Arc<crate::gdb::DebugLink>>,
     jit_cache: Option<Arc<crate::jit_cache::PersistentCache>>,
+    #[cfg(host_mmu)]
+    host_mmu: (HostMmuMode, Arc<crate::jit::host_mmu::MachineStatus>),
+    #[cfg(not(host_mmu))]
+    host_mmu_unavailable: Option<String>,
+}
+
+/// What in the configuration keeps every vCPU out of the host MMU's VM (`Cpu::runs_direct`).
+fn host_mmu_obstacle(cfg: &MachineConfig) -> Option<&'static str> {
+    let realtime = cfg.clock == ClockMode::Realtime;
+    if !cfg!(host_mmu) {
+        Some("this build has no support for a hypervisor of this host")
+    } else if cfg.jit == JitMode::Off {
+        Some("only the JIT's code runs in it, and the JIT is off")
+    } else if cfg.verify {
+        Some("the JIT is being verified, which compares the soft TLB's code")
+    } else if cfg.gdb_stub.is_some() {
+        Some("a debugger is attached")
+    } else if cfg.cpus > 1 && (cfg.smp == SmpMode::Timeshare || !realtime) {
+        Some("the vCPUs take turns on one thread")
+    } else {
+        None
+    }
 }
 
 impl EmulatedMachine {
     /// Validates the configuration and loads the kernel into guest RAM. Nothing executes until
     /// `start`.
     pub fn new(mut cfg: MachineConfig) -> Result<Self, Error> {
+        let host_mmu_obstacle = host_mmu_obstacle(&cfg);
         if !(MIN_MEMORY_MIB..=MAX_MEMORY_MIB).contains(&cfg.memory_mib) {
             return Err(Error::BadConfig(format!(
                 "memory_mib must be between {MIN_MEMORY_MIB} and {MAX_MEMORY_MIB}"
@@ -2395,8 +2466,40 @@ impl EmulatedMachine {
                 halt_at_start,
             )
         });
+        #[cfg(host_mmu)]
+        let host_mmu = (
+            cfg.host_mmu,
+            Arc::new(crate::jit::host_mmu::MachineStatus::default()),
+        );
+        // Whoever asks for the VM by name is told now if there is none; `Auto` finds out when it
+        // would use one.
+        let mut host_mmu_unavailable = None;
+        if cfg.host_mmu == HostMmuMode::On {
+            host_mmu_unavailable = host_mmu_obstacle.map(String::from);
+            #[cfg(host_mmu)]
+            if host_mmu_unavailable.is_none()
+                && let Err(why) = crate::jit::host_mmu::HostMmu::new()
+            {
+                #[cfg(test)]
+                crate::testkit::missing_host_mmu(&why.0);
+                host_mmu_unavailable = Some(why.0);
+            }
+        }
+        #[cfg(host_mmu)]
+        if let Some(why) = host_mmu_unavailable {
+            host_mmu.1.give_up(&why);
+            if let Some(log) = &cfg.log {
+                log(&host_mmu.1.report(cfg.host_mmu));
+            }
+        }
         Ok(Self {
+            #[cfg(host_mmu)]
+            host_mmu: host_mmu.clone(),
+            #[cfg(not(host_mmu))]
+            host_mmu_unavailable,
             vcpu: Some(Vcpu {
+                #[cfg(host_mmu)]
+                host_mmu,
                 ram,
                 boot,
                 primary_console: consoles[0].clone(),
@@ -2445,6 +2548,30 @@ impl EmulatedMachine {
         self.jit_cache
             .clone()
             .map(|cache| crate::jit_cache::JitCacheHandle { cache })
+    }
+
+    /// A line for a log on the VM that translates guest addresses (`MachineConfig::host_mmu`):
+    /// the hypervisor, why it is not used or what ran in it so far. Its wording may change.
+    pub fn host_mmu_status(&self) -> String {
+        #[cfg(host_mmu)]
+        return self.host_mmu.1.report(self.host_mmu.0);
+        #[cfg(not(host_mmu))]
+        return "host MMU: not in this build".into();
+    }
+
+    #[cfg(all(test, host_mmu))]
+    pub(crate) fn host_mmu_runs(&self) -> u64 {
+        self.host_mmu.1.runs()
+    }
+
+    /// Why the host MMU's VM is not used, if that is known: with `HostMmuMode::On` right after
+    /// `new`, whether the host or the configuration is in the way; with `Auto` once the machine
+    /// wanted a VM and got none.
+    pub fn host_mmu_unavailable(&self) -> Option<String> {
+        #[cfg(host_mmu)]
+        return self.host_mmu.1.unavailable();
+        #[cfg(not(host_mmu))]
+        return self.host_mmu_unavailable.clone();
     }
 
     /// The GDB stub, with `MachineConfig::gdb_stub`.

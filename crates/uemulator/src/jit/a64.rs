@@ -303,6 +303,13 @@ pub(crate) struct Asm {
     reserved_slots: Vec<(u32, core::ops::Range<u32>)>,
 }
 
+/// The fields that name system register `S<op0>_<op1>_C<n>_C<m>_<op2>` in `mrs` and `msr`.
+#[cfg(host_mmu)]
+pub(crate) const fn system_register(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {
+    // Bit 20 is part of the opcode and stands for op0's high bit, which is always set.
+    (op0 & 1) << 19 | op1 << 16 | crn << 12 | crm << 8 | op2 << 5
+}
+
 /// The operation of an LSE `ld<op>al` atomic (`Asm::ld_atomic`), as its opc field. `Clear` is
 /// and-not: memory gets `old & !rs`.
 #[derive(Clone, Copy)]
@@ -729,6 +736,18 @@ impl Asm {
         } else {
             self.fixes.push((self.code.len(), label, Fixup::Imm14));
             self.put(TBZ | fields, Writes::Nothing);
+        }
+    }
+
+    /// Goes to `label` when bit `bit` of `rt` is 1. Touches no flags.
+    pub fn branch_if_bit_set(&mut self, rt: u32, bit: u32, label: Label) {
+        if self.far_test_branches {
+            let over = self.label();
+            self.tbz(rt, bit, over);
+            self.b(label);
+            self.bind(over);
+        } else {
+            self.tbnz(rt, bit, label);
         }
     }
 
@@ -1731,6 +1750,22 @@ impl Asm {
     }
     pub fn msr_nzcv(&mut self, rt: u32) {
         self.put(0xd51b_4200 | rt, Writes::Nothing);
+    }
+    /// Reads the system register whose fields are `register` (`system_register`).
+    #[cfg(host_mmu)]
+    pub fn mrs(&mut self, rt: u32, register: u32) {
+        self.put(0xd530_0000 | register | rt, Writes::Gp(rt));
+    }
+    /// Writes it. Not for NZCV: `writes_nzcv` looks for `msr_nzcv`'s own encoding.
+    #[cfg(host_mmu)]
+    pub fn msr(&mut self, register: u32, rt: u32) {
+        self.put(0xd510_0000 | register | rt, Writes::Nothing);
+    }
+    /// A barrier, TLB maintenance, `hvc` or `eret` (`jit/host_mmu/monitor_a64.rs`): an
+    /// instruction that writes no general register and not NZCV.
+    #[cfg(host_mmu)]
+    pub fn system(&mut self, word: u32) {
+        self.put(word, Writes::Nothing);
     }
     /// Read/write the floating-point control and status registers.
     pub fn mrs_fpcr(&mut self, rt: u32) {
