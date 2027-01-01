@@ -25,6 +25,8 @@ pub(crate) mod exception;
 pub(crate) mod exec;
 pub(crate) mod flags;
 mod fpu;
+#[cfg(feature = "jit")]
+pub(crate) use fpu::FSW_ERROR_SUMMARY;
 pub(crate) mod gdb;
 #[cfg(test)]
 pub(crate) mod hwcorpus;
@@ -223,6 +225,8 @@ pub(crate) const CR0_ET: u64 = 1 << 4;
 pub(crate) const CR0_NE: u64 = 1 << 5;
 /// Supervisor writes honor read-only PTEs (consulted by the page walk).
 pub(crate) const CR0_WP: u64 = 1 << 16;
+/// Lets RFLAGS.AC turn on alignment checks in ring 3.
+pub(crate) const CR0_AM: u64 = 1 << 18;
 pub(crate) const CR0_PG: u64 = 1 << 31;
 pub(crate) const CR4_PAE: u64 = 1 << 5;
 pub(crate) const EFER_LME: u64 = 1 << 8;
@@ -304,6 +308,22 @@ impl Seg {
     pub fn descriptor_type(&self) -> u64 {
         ((self.flags >> 8) & 0xf) as u64
     }
+}
+
+/// Where the last x87 instruction that was not a control instruction is, and its memory operand:
+/// FIP, FCS, FOP, FDP and FDS in the state images, for an exception handler. Updated by every such
+/// instruction, as AMD's do; Intel's now leave FOP and FDP alone but for an unmasked exception
+/// (CPUID.7:EBX[6]) and have no selectors (EBX[13]).
+#[derive(Clone, Copy, Default, PartialEq, Debug, Snapshot)]
+pub(crate) struct X87Pointers {
+    /// The instruction's first byte, prefixes included, as an offset into its code segment.
+    pub instruction: u64,
+    pub instruction_selector: u16,
+    /// The low 3 bits of the first opcode byte, then ModRM.
+    pub opcode: u16,
+    /// An offset into its segment. Instructions without a memory operand leave it alone.
+    pub data: u64,
+    pub data_selector: u16,
 }
 
 #[derive(Clone, Copy, Default, Snapshot)]
@@ -871,6 +891,11 @@ pub(crate) struct Cpu {
     /// the start of every instruction there.
     #[snapshot(skip)]
     pub pending_operand: core::cell::Cell<Option<(u8, u64)>>,
+    /// Whether every guest access is to be checked against the segment of `pending_operand`
+    /// (`Cpu::check_within_segment`): set while an instruction runs outside 64-bit mode that knows
+    /// nothing of segments, the x87 and vector ones.
+    #[snapshot(skip)]
+    pub checks_segment: bool,
     pub mxcsr: u32,
     pub fcw: u16,
     /// TOP is in bits 11-13.
@@ -880,6 +905,7 @@ pub(crate) struct Cpu {
     /// x87 registers as raw 80-bit values, indexed by physical register; ST(i) is
     /// `st[(TOP + i) & 7]`.
     pub st: [[u8; 10]; 8],
+    pub x87_pointers: X87Pointers,
     /// Set by HLT, cleared when an interrupt is delivered.
     pub halted: bool,
     /// One-instruction interrupt inhibit after `mov ss` and after an `sti` that turned IF on.
@@ -1047,6 +1073,11 @@ pub(crate) struct Cpu {
     /// `jit::helpers::histogram_key`), counted only when debugging: what is left to lower.
     #[snapshot(skip)]
     pub helper_histogram: Option<alloc::collections::BTreeMap<u64, u64>>,
+    /// Test knob: the instructions a JIT block may have, below `jit::blocks::MAX_INSNS`. With 1,
+    /// `Harness::run(1)` is one instruction on the JIT too (`hwcorpus::trace`).
+    #[cfg(test)]
+    #[snapshot(skip)]
+    pub test_block_insns: usize,
     /// How many #VMEXITs of each exit code (with the port number for I/O exits, see
     /// `svm::exit_histogram_key`) the guest hypervisor took, counted only when debugging.
     #[snapshot(skip)]
@@ -1403,11 +1434,13 @@ impl Cpu {
             sha256_next_rounds: 0,
             fp_lane_flags: None,
             pending_operand: core::cell::Cell::new(None),
+            checks_segment: false,
             mxcsr: MXCSR_RESET,
             fcw: FCW_RESET,
             fsw: 0,
             ftw: 0,
             st: [[0; 10]; 8],
+            x87_pointers: X87Pointers::default(),
             halted: false,
             interrupt_shadow: false,
             software_interrupt: None,
@@ -1497,6 +1530,8 @@ impl Cpu {
             slow_access_insn: 0,
             trace: None,
             helper_histogram: None,
+            #[cfg(test)]
+            test_block_insns: usize::MAX,
             svm_exit_histogram: None,
             #[cfg(jit_stats)]
             jit_transitions: [0; crate::jit::transitions::TRANSITION_KINDS],
@@ -1605,7 +1640,7 @@ impl Cpu {
     /// Whether the next step runs a JIT block: code in a mode the JIT compiles (`jit_mode`) with a
     /// JIT, unless a performance
     /// counter or the branch record has to see every instruction (`pmu.rs`) or something may
-    /// raise a #DB (`debug.rs`). Shadow stacks do not matter: generated near calls and returns
+    /// raise a #DB or #AC (`debug.rs`). Shadow stacks do not matter: generated near calls and returns
     /// use them when `shadow_stack_on` says so. The one predicate for interpreter or JIT:
     /// `dispatch_step` and `--verify` decide by it.
     pub(crate) fn uses_jit(&self) -> bool {

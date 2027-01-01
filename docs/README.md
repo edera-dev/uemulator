@@ -68,7 +68,8 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 ## Testing
 
 - [08-testing.md](plans/08-testing.md): unit, instruction and differential (JIT against interpreter) tests.
-- [37-hardware-corpus.md](plans/37-hardware-corpus.md): 44,361 instruction and compiled-program cases recorded on real hardware, every encoding among them, and replayed on the interpreter and the JIT, with the emulator bugs they found (implemented).
+- [37-hardware-corpus.md](plans/37-hardware-corpus.md): 58,077 instruction and compiled-program cases recorded on real hardware, every encoding among them, and replayed on the interpreter and the JIT, with the emulator bugs they found (implemented).
+- [spec/hardware-corpus-format.md](spec/hardware-corpus-format.md): the corpus's file formats, the starting state and the environment a case ran in, enough to use the data without the emulator; `lean/` has a reader and a small model that do.
 - [38-qemu-fork-lessons.md](plans/38-qemu-fork-lessons.md): lessons from the QEMU TCG fork in `../ext/qemu-workspace`, triaged against this JIT: ported, already here, measured and deferred, or not applicable, with the fork's numbers and the hazards checked.
 - [39-vector-jit.md](plans/39-vector-jit.md): vector instructions on the host's vector unit on every backend: the lane engine, host-exact floating point and its domain, AES/CLMUL, the vector register cache, benchmarks, what was measured and dropped, what is open.
 - [40-jit-persistence.md](plans/40-jit-persistence.md): the persistent JIT translation cache: content-keyed blocks relocated on load, the file per machine and its size, the CLI, UEFI and Apple settings, warm against cold boots, and why the WebAssembly build has none.
@@ -82,6 +83,7 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 - [49-jit-one-to-one.md](plans/49-jit-one-to-one.md): toward one host instruction per guest instruction: how expansion is measured, how parallel measurements share the machine, the baseline, the results, what was dropped and what is left.
 - [50-jit-three-backends.md](plans/50-jit-three-backends.md): the same goal on aarch64, x86-64 and WebAssembly together: the rules parallel work follows, the workstreams, the baseline and the results.
 - [51-jit-x86-host.md](plans/51-jit-x86-host.md): the x86-64 JIT measured on a real x86-64 host for the first time: what became the host's own instruction, the counts and what is left.
+- [52-formal-corpus.md](plans/52-formal-corpus.md): the hardware corpus extended into an oracle for a formal x86-64 model in Lean, and that model (implemented for user mode).
 - [30-gdb-stub.md](plans/30-gdb-stub.md): the GDB remote stub, a sans-I/O protocol engine in the library that gdb and lldb attach to.
 - [`CLAUDE.md`](../CLAUDE.md): the project's test rules and the real-guest checks to run after touching particular subsystems.
 

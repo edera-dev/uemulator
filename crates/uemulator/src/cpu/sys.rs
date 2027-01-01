@@ -534,8 +534,14 @@ impl Cpu {
         const OP_MOV_FROM_DR: u16 = 0x121;
         const OP_MOV_TO_CR: u16 = 0x122;
         const CR8: usize = 8;
-        // A control register that does not exist is #UD at any CPL.
-        if matches!(i.op, OP_MOV_FROM_CR | OP_MOV_TO_CR) && !matches!(i.reg, 0 | 2..=4 | 8) {
+        const DR_LAST: u8 = 7;
+        // A register that does not exist is #UD at any CPL.
+        let exists = if matches!(i.op, OP_MOV_FROM_CR | OP_MOV_TO_CR) {
+            matches!(i.reg, 0 | 2..=4 | 8)
+        } else {
+            i.reg <= DR_LAST
+        };
+        if !exists {
             return Err(Exception::invalid_opcode());
         }
         self.need_cpl0()?;
@@ -1190,6 +1196,7 @@ impl Cpu {
     /// lgdt, lidt, smsw, lmsw, invlpg, swapgs), selected by ModRM.reg.
     pub fn sys_group(&mut self, i: &Insn, next: u64) -> ExecResult<()> {
         const OP_GROUP6: u16 = 0x100;
+        const GROUP6_LAST: u8 = 5;
         const MODRM_SWAPGS: u8 = 0xf8;
         const MODRM_XGETBV: u8 = 0xd0;
         const MODRM_XSETBV: u8 = 0xd1;
@@ -1221,6 +1228,10 @@ impl Cpu {
         if i.op == OP_GROUP6 {
             // Not recognized in real-address and virtual-8086 mode (SDM vol. 2, SLDT to VERW).
             if self.cr0 & CR0_PE == 0 || self.eflags & VM != 0 {
+                return Err(Exception::invalid_opcode());
+            }
+            // Before the operand's segment is checked: #UD, not #GP.
+            if reg > GROUP6_LAST {
                 return Err(Exception::invalid_opcode());
             }
             let loc = self.modrm_location(i, next)?;
@@ -1316,6 +1327,13 @@ impl Cpu {
             self.rip = next;
             return Ok(());
         }
+        if reg == GROUP7_RSTORSSP {
+            // Before the operand's segment is checked: #UD, not #GP.
+            if i.rep != REP_F3 {
+                return Err(Exception::invalid_opcode());
+            }
+            self.need_shadow_stack()?;
+        }
         let loc = self.modrm_location(i, next)?;
         match reg {
             // sgdt, sidt: 2-byte limit then 8-byte base
@@ -1387,7 +1405,7 @@ impl Cpu {
                     return Err(Exception::invalid_opcode());
                 }
             }
-            GROUP7_RSTORSSP if i.rep == REP_F3 => {
+            GROUP7_RSTORSSP => {
                 let Loc::Mem(addr) = loc else {
                     return Err(Exception::invalid_opcode());
                 };
@@ -1527,20 +1545,25 @@ impl Cpu {
             if matches!(reg, 2 | 3) {
                 self.sse_gate()?;
             }
+            if reg == GROUP_AE_CLRSSBSY && i.rep == REP_REPE {
+                self.supervisor_token_instruction()?;
+            }
             let addr = self.linear_address(i, self.effective_address(i, next))?;
+            // REX.W selects 64-bit x87 pointers in the images.
+            let wide = i.opsize == 8;
             match reg {
                 GROUP_AE_CLRSSBSY if i.rep == REP_REPE => self.clrssbsy(addr)?,
-                0 => self.fxsave(addr)?,
-                1 => self.fxrstor(addr)?,
-                // xsave, xrstor, xsaveopt (REX.W selects the 64-bit pointer layout, identical here)
-                4 => self.xsave(addr)?,
-                5 => self.xrstor(addr)?,
+                0 => self.fxsave(addr, wide)?,
+                1 => self.fxrstor(addr, wide)?,
+                // xsave, xrstor, xsaveopt
+                4 => self.xsave(addr, wide)?,
+                5 => self.xrstor(addr, wide)?,
                 // 66 0F AE /6 is clwb, not xsaveopt: a cache-line write back, which like clflush
                 // only needs the access check here
                 6 if i.p66 => {
                     self.read(addr, 1)?;
                 }
-                6 => self.xsave(addr)?,
+                6 => self.xsave(addr, wide)?,
                 2 => {
                     let v = self.read(addr, 4)? as u32;
                     if v & !MXCSR_VALID_BITS != 0 {

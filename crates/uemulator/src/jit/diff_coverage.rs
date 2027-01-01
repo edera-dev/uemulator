@@ -1845,6 +1845,33 @@ fn mmx_instructions_match_the_interpreter() {
     }
 }
 
+/// The first MMX instruction leaves no x87 register empty, so fld1 overflows the stack, unmasked,
+/// and the second one is #MF: the check cannot be made once for the block.
+#[test]
+fn an_mmx_instruction_takes_an_exception_pending_from_its_own_block() {
+    const CR0_NE: u64 = 1 << 5;
+    const VECTOR_X87_FLOATING_POINT: u8 = 16;
+    const FCW_INVALID_UNMASKED: u16 = 0x037e;
+    let code = [
+        0x0f, 0x6f, 0xca, // movq mm1, mm2
+        0xd9, 0xe8, // fld1
+        0x0f, 0x6f, 0xdc, // movq mm3, mm4
+        0xf4,
+    ];
+    let pending = |harness: &mut Harness| {
+        mmx_setup(harness, 0);
+        harness.cpu.fcw = FCW_INVALID_UNMASKED;
+        harness.cpu.fsw = 0;
+        harness.cpu.cr0 |= CR0_NE;
+    };
+    let expected = Stop::Fault {
+        vector: VECTOR_X87_FLOATING_POINT,
+        error_code: None,
+        software: false,
+    };
+    check_stop_with(&warmed(&code), pending, expected);
+}
+
 #[test]
 #[cfg(feature = "jit")]
 fn mmx_instructions_run_without_the_interpreter() {

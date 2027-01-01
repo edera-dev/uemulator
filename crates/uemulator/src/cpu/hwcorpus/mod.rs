@@ -20,27 +20,53 @@ use crate::cpu::sys::{CR4_OSFXSR, CR4_OSXMMEXCPT, CR4_OSXSAVE};
 use crate::cpu::xsave::XCR0_SUPPORTED;
 use crate::testkit::{CODE_BASE, HLT, Harness, SCRATCH, SCRATCH_BYTES, STACK_TOP, Stop};
 
+use segment_state::{
+    NOT_COMPARED, OVERRIDE_LAST, OVERRIDE_SELECTORS, SegmentEnd, SegmentStart, linear_rip,
+};
+
 mod addressing;
 mod alu;
+mod approx;
+mod approx_forms;
 mod avx;
 mod avx512;
 mod bits;
 mod bmi;
+mod code16;
+mod compiled32;
+mod compiled64;
 mod crypto;
+mod decode_strings;
+mod decoding;
 mod environment;
 mod faults;
+mod float_images;
+mod float_sequences;
+mod float_tables;
 mod flow;
+mod footprint;
 mod hunt;
+mod integer;
 mod lanes;
+mod litmus;
 mod mmx;
 mod moves;
 mod muldiv;
 mod opcode_map;
+mod priority;
 mod programs;
+mod programs32;
+mod segment_state;
+mod segments;
+mod sequences;
+mod sequences_hunt;
+mod sequences_x87;
 mod shifts;
+mod smc;
 mod sse_fp;
 mod sse_int;
 mod state;
+mod stepping;
 mod strings;
 mod sweep32;
 mod sweep64;
@@ -49,6 +75,11 @@ mod sweep_evex32;
 mod sweep_vex;
 mod sweep_vex32;
 mod system;
+mod tables;
+mod trace;
+mod undefined;
+mod undefined_state;
+mod vector;
 mod x87;
 
 /// The bytes of scratch memory the seed fills; the rest of `SCRATCH_BYTES` starts zero.
@@ -63,8 +94,16 @@ const OVERRIDE_FCW: u8 = 18;
 /// How the case runs: absent, at CPL 0 on the harness's identity map; otherwise as the
 /// recorder's user process did (`environment`), in one of these modes.
 const OVERRIDE_MODE: u8 = 19;
+/// Not part of the starting state: the general register an instruction leaves undefined, and which
+/// of its bits, so that they are not compared.
+const OVERRIDE_UNDEFINED_REGISTER: u8 = 40;
+const OVERRIDE_UNDEFINED_BITS: u8 = 41;
+/// The general registers, a bit each, that hold what another processor may answer differently.
+const OVERRIDE_PROCESSOR_REGISTERS: u8 = 42;
 const MODE_USER64: u64 = 1;
 const MODE_COMPAT32: u64 = 2;
+/// Where the code is mapped a second time, in ring 3 (`environment::map_code_alias`).
+const OVERRIDE_CODE_ALIAS: u8 = 60;
 const MXCSR_RESET: u32 = 0x1f80;
 const FCW_RESET: u16 = 0x37f;
 const FSW_TOP_SHIFT: u16 = 11;
@@ -86,27 +125,37 @@ const STOP_FAULT: u8 = 1;
 #[cfg(feature = "jit")]
 const MAX_INSN_BYTES: usize = 15;
 
-/// Every category, for walking the whole corpus (`Corpus::take_census`).
-#[cfg(feature = "jit")]
-pub(crate) static CORPORA: [&Corpus; 27] = [
+/// Every category, for walking the whole corpus (`Corpus::take_census`) and finding one by name.
+pub(crate) static CORPORA: &[&Corpus] = &[
     &addressing::CORPUS,
     &alu::CORPUS,
+    &approx_forms::CORPUS,
     &avx::CORPUS,
     &avx512::CORPUS,
     &bits::CORPUS,
     &bmi::CORPUS,
+    &code16::CORPUS,
+    &compiled32::CORPUS,
+    &compiled64::CORPUS,
     &crypto::CORPUS,
     &faults::CORPUS,
+    &float_sequences::CORPUS,
     &flow::CORPUS,
     &lanes::CORPUS,
     &mmx::CORPUS,
     &moves::CORPUS,
     &muldiv::CORPUS,
     &programs::CORPUS,
+    &programs32::CORPUS,
+    &segments::CORPUS,
+    &sequences::CORPUS,
+    &sequences_x87::CORPUS,
     &shifts::CORPUS,
+    &smc::CORPUS,
     &sse_fp::CORPUS,
     &sse_int::CORPUS,
     &state::CORPUS,
+    &stepping::CORPUS,
     &strings::CORPUS,
     &sweep32::CORPUS,
     &sweep64::CORPUS,
@@ -115,6 +164,8 @@ pub(crate) static CORPORA: [&Corpus; 27] = [
     &sweep_vex::CORPUS,
     &sweep_vex32::CORPUS,
     &system::CORPUS,
+    &undefined::CORPUS,
+    &undefined_state::CORPUS,
     &x87::CORPUS,
 ];
 
@@ -155,6 +206,22 @@ struct Case {
     expected: Expected,
 }
 
+impl Case {
+    /// The bits of general register `register` that the case leaves undefined, or to the processor.
+    fn undefined_bits(&self, register: usize) -> u64 {
+        let label = |key| self.overrides.iter().find(|label| label.0 == key);
+        if label(OVERRIDE_PROCESSOR_REGISTERS).is_some_and(|label| label.1 >> register & 1 != 0) {
+            return u64::MAX;
+        }
+        match label(OVERRIDE_UNDEFINED_REGISTER) {
+            Some(&(_, undefined)) if undefined == register as u64 => {
+                label(OVERRIDE_UNDEFINED_BITS).unwrap().1
+            }
+            _ => 0,
+        }
+    }
+}
+
 struct Expected {
     /// 0: halted at the final `hlt`; 1: faulted with `vector`.
     stop: u8,
@@ -170,6 +237,8 @@ struct Expected {
     regions: Vec<Region>,
     /// Recorded for page faults only.
     cr2: Option<u64>,
+    /// Recorded for segmented cases only.
+    segments: Option<SegmentEnd>,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -189,6 +258,33 @@ struct Region {
     /// The bytes that differ from the initial contents, as (offset, bytes); `None` when the
     /// recorder found too many to keep.
     runs: Option<Vec<(usize, &'static [u8])>>,
+}
+
+impl Region {
+    /// Whether memory is as recorded, without copying it. Says no when there are no runs.
+    fn matches(&self, h: &Harness, state: &State, blob: &[u8]) -> bool {
+        static ZEROS: [u8; (STACK_MAP_END - STACK_MAP) as usize] =
+            [0; (STACK_MAP_END - STACK_MAP) as usize];
+        let Some(runs) = &self.runs else {
+            return false;
+        };
+        let start = self.base as usize;
+        let actual = &h.cpu.ram[start..start + self.len];
+        let initial = match self.base {
+            SCRATCH => &state.scratch[..],
+            CODE_BASE => blob,
+            _ => &ZEROS[..self.len],
+        };
+        let mut at = 0;
+        for &(offset, bytes) in runs {
+            let end = offset + bytes.len();
+            if actual[at..offset] != initial[at..offset] || &actual[offset..end] != bytes {
+                return false;
+            }
+            at = end;
+        }
+        actual[at..] == initial[at..self.len]
+    }
 }
 
 struct Reader {
@@ -240,11 +336,12 @@ fn parse(bytes: &'static [u8]) -> Parsed {
         let entry = r.u32();
         let seed = r.u64();
         let override_count = r.u8();
-        let overrides = (0..override_count).map(|_| (r.u8(), r.u64())).collect();
+        let overrides: Vec<(u8, u64)> = (0..override_count).map(|_| (r.u8(), r.u64())).collect();
+        let segmented = overrides.iter().any(|&(o, _)| o == OVERRIDE_SELECTORS);
         let flags_mask = r.u32() as u64;
         let expected_len = r.u32() as usize;
         let end = r.at + expected_len;
-        let expected = parse_expected(&mut r);
+        let expected = parse_expected(&mut r, segmented);
         assert_eq!(r.at, end, "{name}: expected-state record length");
         cases.push(Case {
             name,
@@ -261,7 +358,7 @@ fn parse(bytes: &'static [u8]) -> Parsed {
     Parsed { blobs, cases }
 }
 
-fn parse_expected(r: &mut Reader) -> Expected {
+fn parse_expected(r: &mut Reader, segmented: bool) -> Expected {
     let stop = r.u8();
     let vector = r.u8();
     let error_code = r.u32();
@@ -307,6 +404,7 @@ fn parse_expected(r: &mut Reader) -> Expected {
         })
         .collect();
     let cr2 = (stop == STOP_FAULT && vector == VECTOR_PAGE_FAULT).then(|| r.u64());
+    let segments = segmented.then(|| SegmentEnd::parse(r));
     Expected {
         stop,
         vector,
@@ -320,6 +418,7 @@ fn parse_expected(r: &mut Reader) -> Expected {
         opmask,
         regions,
         cr2,
+        segments,
     }
 }
 
@@ -451,6 +550,8 @@ struct State {
     mxcsr: u32,
     fcw: u16,
     mode: Option<u64>,
+    segments: Option<SegmentStart>,
+    code_alias: Option<u64>,
     scratch: Vec<u8>,
 }
 
@@ -475,6 +576,8 @@ impl State {
         let mut mxcsr = MXCSR_RESET;
         let mut fcw = FCW_RESET;
         let mut mode = None;
+        let mut segments = None;
+        let mut code_alias = None;
         for &(register, value) in overrides {
             match register {
                 0..16 => gpr[register as usize] = value,
@@ -482,6 +585,13 @@ impl State {
                 OVERRIDE_MXCSR => mxcsr = value as u32,
                 OVERRIDE_FCW => fcw = value as u16,
                 OVERRIDE_MODE => mode = Some(value),
+                OVERRIDE_SELECTORS..=OVERRIDE_LAST => segments
+                    .get_or_insert_with(SegmentStart::default)
+                    .apply(register, value),
+                OVERRIDE_UNDEFINED_REGISTER
+                | OVERRIDE_UNDEFINED_BITS
+                | OVERRIDE_PROCESSOR_REGISTERS => {}
+                OVERRIDE_CODE_ALIAS => code_alias = Some(value),
                 _ => panic!("unknown override {register}"),
             }
         }
@@ -493,6 +603,8 @@ impl State {
             mxcsr,
             fcw,
             mode,
+            segments,
+            code_alias,
             scratch,
         }
     }
@@ -658,7 +770,6 @@ impl Corpus {
         }
     }
 
-    #[cfg(feature = "jit")]
     pub(crate) fn category(&self) -> &'static str {
         self.category
     }
@@ -695,9 +806,13 @@ impl Corpus {
     fn failure(&self, index: usize) -> Option<String> {
         let parsed = self.parsed();
         let case = &parsed.cases[index];
+        if case.source.starts_with(NOT_COMPARED) {
+            return None;
+        }
+        let state = State::derive(case.seed, &case.overrides);
         let mut report = String::new();
         for engine in [Engine::Interpreter, Engine::Jit] {
-            if let Some(differences) = self.replay(parsed, case, engine)
+            if let Some(differences) = Self::replay(parsed, case, &state, engine)
                 && !differences.is_empty()
             {
                 let _ = writeln!(report, "  {engine:?}:");
@@ -709,7 +824,6 @@ impl Corpus {
         if report.is_empty() {
             return None;
         }
-        let state = State::derive(case.seed, &case.overrides);
         Some(format!(
             "{}/{} differs from hardware (seed {:#x}):\n{}\ninitial operands:\n{}{report}",
             self.category,
@@ -751,6 +865,12 @@ impl Corpus {
             }
             Some(mode) => panic!("unknown mode {mode}"),
         }
+        if let Some(segments) = &state.segments {
+            segments.enter(&mut h);
+        }
+        if let Some(alias) = state.code_alias {
+            environment::map_code_alias(&mut h, alias);
+        }
         Some(h)
     }
 
@@ -774,7 +894,7 @@ impl Corpus {
             let mut interpreted = Self::harness(parsed, case, &state, Engine::Interpreter).unwrap();
             let mut retired = 0;
             while retired < INSTRUCTION_LIMIT {
-                let at = interpreted.cpu.rip as usize;
+                let at = linear_rip(&interpreted);
                 let Some(bytes) = interpreted.cpu.ram.get(at..at + MAX_INSN_BYTES) else {
                     break;
                 };
@@ -797,14 +917,24 @@ impl Corpus {
 
     /// The differences between one engine's run and the hardware's, or `None` when the engine
     /// is not available on this host.
-    fn replay(&self, parsed: &Parsed, case: &Case, engine: Engine) -> Option<Vec<String>> {
-        let state = State::derive(case.seed, &case.overrides);
-        let mut h = Self::harness(parsed, case, &state, engine)?;
+    fn replay(parsed: &Parsed, case: &Case, state: &State, engine: Engine) -> Option<Vec<String>> {
+        let mut h = Self::harness(parsed, case, state, engine)?;
+        Some(Self::run_and_compare(parsed, case, state, &mut h))
+    }
+
+    /// Runs `h`, which is in `case`'s initial state, and describes how it differs from the hardware
+    /// at the end.
+    fn run_and_compare(
+        parsed: &Parsed,
+        case: &Case,
+        state: &State,
+        h: &mut Harness,
+    ) -> Vec<String> {
         let mut stop = h.run(INSTRUCTION_LIMIT);
         // In ring 3 the hlt that ends a case is a #GP; the recorder reports it as the end too.
         if state.mode.is_some()
             && matches!(stop, Stop::Fault { vector, .. } if vector == VECTOR_GENERAL_PROTECTION)
-            && h.cpu.ram.get(h.cpu.rip as usize..h.cpu.rip as usize + 1) == Some(&[HLT])
+            && h.cpu.ram.get(linear_rip(h)..linear_rip(h) + 1) == Some(&[HLT])
         {
             h.cpu.rip += 1;
             stop = Stop::Halted;
@@ -848,9 +978,12 @@ impl Corpus {
         {
             differences.push(format!("cr2: hardware {cr2:#x}, emulator {:#x}", h.cpu.cr2));
         }
+        if let Some(segments) = &expected.segments {
+            segments.compare(h, &mut differences);
+        }
         for (i, name) in GPR_NAMES.iter().enumerate() {
             let want = expected.gpr[i].unwrap_or(state.gpr[i]);
-            if h.cpu.gpr[i] != want {
+            if (h.cpu.gpr[i] ^ want) & !case.undefined_bits(i) != 0 {
                 differences.push(format!(
                     "{name}: hardware {want:#018x}, emulator {:#018x}",
                     h.cpu.gpr[i]
@@ -877,7 +1010,7 @@ impl Corpus {
             ftw: 0,
             st: [[0; 10]; X87_REGISTERS],
         });
-        let mut x87 = x87_of(&h);
+        let mut x87 = x87_of(h);
         // C0-C3 the generator says are undefined after the last x87 instruction.
         let fsw_ignored = (case.flags_mask >> FSW_IGNORE_SHIFT) as u16;
         if (x87.fsw ^ want_x87.fsw) & !fsw_ignored == 0 {
@@ -914,7 +1047,7 @@ impl Corpus {
         }
         for register in 0..32 {
             let want = expected.zmm[register].unwrap_or(state.zmm[register]);
-            let have = zmm_of(&h, register);
+            let have = zmm_of(h, register);
             if have != want {
                 differences.push(format!(
                     "zmm{register} (bytes little-endian): hardware {}, emulator {}",
@@ -930,6 +1063,9 @@ impl Corpus {
             }
         }
         for region in &expected.regions {
+            if region.matches(h, state, parsed.blobs[case.blob]) {
+                continue;
+            }
             let actual = h.read(region.base, region.len);
             // The hash is only for what has no runs: it takes much longer than the comparison.
             if region.runs.is_none() && fnv(&actual) == region.hash {
@@ -978,7 +1114,7 @@ impl Corpus {
                 )),
             }
         }
-        Some(differences)
+        differences
     }
 }
 
